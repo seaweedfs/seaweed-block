@@ -420,7 +420,7 @@ One command starts a single-host setup on loopback, the way `weed mini` does for
 sw-block mini --dir ./swb-mini          # blockmaster and blockvolume next to sw-block; weed from PATH or --weed
 ```
 
-- **With a `weed` binary** (`--weed PATH`, or on PATH), mini starts `weed mini` and runs volume `v1` as `walstore-chunk`, with the chunk control endpoint on. This is the supported configuration: snapshots of `v1` work at once. mini creates only `v1`; restoring a snapshot into a new volume follows [Restoring a snapshot into a new volume](#restoring-a-snapshot-into-a-new-volume) (the target's placement, a blockmaster restart, the target's blockvolume).
+- **With a `weed` binary** (`--weed PATH`, or on PATH), mini starts `weed mini` and runs volume `v1` as `walstore-chunk`, with the chunk control endpoint on. This is the supported configuration: snapshots of `v1` work at once. A restore into a new volume is **not possible inside a mini trial yet**: mini's blockmaster is its own child and mini stops everything when a child exits (so it cannot be restarted to read a new placement), its cluster spec has the one volume `v1`, and the command that creates a volume online is not released yet. It comes with `volume restore`. To restore today, use the standalone setup: [Restoring a snapshot into a new volume](#restoring-a-snapshot-into-a-new-volume).
 - **Without `weed`,** it runs `walstore` and says so in its first lines: no snapshots, not the supported configuration.
 - **Visibility:** it prints every command before it runs it, and each process logs to `<dir>/<name>.log`.
 - **It does not connect the volume.** It never runs `sudo` or `nvme connect`; it prints the connect command, the status URL and the next commands (snapshot, checks).
