@@ -2,40 +2,66 @@ package master
 
 import (
 	"fmt"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
 )
 
-// waitRebuiltAfter waits until the observation host's own rebuild has built
-// (and so submitted) r2's fact observed at or after since.
-func waitRebuiltAfter(t *testing.T, h *Host, since time.Time) {
-	t.Helper()
-	deadline := time.Now().Add(3 * time.Second)
-	seen := "no build"
-	for time.Now().Before(deadline) {
-		if b, ok := h.ObservationHost().LastBuild(); ok {
-			seen = fmt.Sprintf("volumes %d, pending %v, unsupported %v", len(b.Snapshot.Volumes), b.Report.Pending, b.Report.Unsupported)
-			for _, v := range b.Snapshot.Volumes {
-				for _, s := range v.Slots {
-					if v.VolumeID == "vol-rf3" && s.ReplicaID == "r2" {
-						seen += fmt.Sprintf("; r2 observed %s (since %s)", s.ObservedAt.Format(time.RFC3339Nano), since.Format(time.RFC3339Nano))
-						if !s.ObservedAt.Before(since) {
-							time.Sleep(50 * time.Millisecond) // its submission follows its build
-							return
-						}
-					}
+// r2BuiltAt reports whether the observation host's last build carries r2's
+// fact observed at or after since, and what it saw.
+func r2BuiltAt(h *Host, since time.Time) (bool, string) {
+	b, ok := h.ObservationHost().LastBuild()
+	if !ok {
+		return false, "no build"
+	}
+	seen := fmt.Sprintf("volumes %d, unsupported %v", len(b.Snapshot.Volumes), b.Report.Unsupported)
+	for _, v := range b.Snapshot.Volumes {
+		for _, s := range v.Slots {
+			if v.VolumeID == "vol-rf3" && s.ReplicaID == "r2" {
+				seen += "; r2 observed " + s.ObservedAt.Format(time.RFC3339Nano)
+				if !s.ObservedAt.Before(since) {
+					return true, seen
 				}
 			}
 		}
-		time.Sleep(5 * time.Millisecond)
 	}
-	t.Fatalf("the observation host never rebuilt with the heartbeat ingested during the probe: last build %s", seen)
+	return false, seen
+}
+
+// heartbeatSubmitted ingests a heartbeat with ingest and returns once the
+// observation host's own rebuild of it has been SUBMITTED to the
+// controller. The host rebuilds one at a time on one goroutine (build, then
+// submit), so a later build of a second heartbeat (ingested again) proves
+// the first build's submission returned; no elapsed time is assumed.
+func heartbeatSubmitted(t *testing.T, h *Host, ingest func()) {
+	t.Helper()
+	wait := func(since time.Time) {
+		deadline := time.Now().Add(3 * time.Second)
+		seen := ""
+		for time.Now().Before(deadline) {
+			var ok bool
+			if ok, seen = r2BuiltAt(h, since); ok {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+		t.Fatalf("the observation host never rebuilt with the heartbeat: last build %s", seen)
+	}
+	time.Sleep(2 * time.Millisecond) // a strictly newer observation
+	since := time.Now().UTC()
+	ingest()
+	wait(since)
+	time.Sleep(2 * time.Millisecond)
+	marker := time.Now().UTC()
+	ingest() // the same facts again: its build follows the first one's submission
+	wait(marker)
 }
 
 // heldSupportedTick runs one product tick on a supported volume (every slot
-// fresh) whose promotion probe is held while during() runs.
+// fresh) whose promotion probe is held while during() runs. The probe is
+// released on every path (cleanup), and the tick is joined within a bound.
 func heldSupportedTick(t *testing.T, h *Host, during func()) {
 	t.Helper()
 	p := probeOf(t, h)
@@ -46,6 +72,9 @@ func heldSupportedTick(t *testing.T, h *Host, during func()) {
 	p.currentUnknown = true
 	p.mu.Unlock()
 	p.holdNext()
+	var once sync.Once
+	release := func() { once.Do(func() { close(p.release) }) }
+	t.Cleanup(release)
 	done := make(chan error, 1)
 	go func() {
 		_, err := h.RunLifecycleProductTick()
@@ -57,9 +86,14 @@ func heldSupportedTick(t *testing.T, h *Host, during func()) {
 		t.Fatal("promotion probe never entered")
 	}
 	during()
-	close(p.release)
-	if err := <-done; err != nil {
-		t.Fatalf("product tick: %v", err)
+	release()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("product tick: %v", err)
+		}
+	case <-time.After(30 * time.Second):
+		t.Fatal("the product tick did not end after the probe was released")
 	}
 }
 
@@ -86,10 +120,7 @@ func TestGateEvidenceSurvivesASameProcessHeartbeatDuringItsProbe(t *testing.T) {
 	ingestRF3Incarnations(t, h, notReadyR1, readySlot("r2-a"), readySlot("r3-a"))
 	time.Sleep(10 * time.Millisecond)
 	heldSupportedTick(t, h, func() {
-		time.Sleep(5 * time.Millisecond) // a strictly newer observation
-		since := time.Now().UTC()
-		ingestRF3Incarnations(t, h, notReadyR1, readySlot("r2-a"), readySlot("r3-a"))
-		waitRebuiltAfter(t, h, since)
+		heartbeatSubmitted(t, h, func() { ingestRF3Incarnations(t, h, notReadyR1, readySlot("r2-a"), readySlot("r3-a")) })
 	})
 	expectFailoverToR2(t, h, "a heartbeat of the same processes landed during the probe")
 }
@@ -103,10 +134,7 @@ func TestGateEvidenceOfARestartedSurvivorIsDropped(t *testing.T) {
 	ingestRF3Incarnations(t, h, notReadyR1, readySlot("r2-a"), readySlot("r3-a"))
 	time.Sleep(10 * time.Millisecond)
 	heldSupportedTick(t, h, func() {
-		time.Sleep(5 * time.Millisecond)
-		since := time.Now().UTC()
-		ingestRF3Incarnations(t, h, notReadyR1, readySlot("r2-b"), readySlot("r3-a"))
-		waitRebuiltAfter(t, h, since)
+		heartbeatSubmitted(t, h, func() { ingestRF3Incarnations(t, h, notReadyR1, readySlot("r2-b"), readySlot("r3-a")) })
 	})
 	expectLineStaysR1(t, h, "r2 restarted during the probe")
 }
@@ -119,11 +147,8 @@ func TestGateEvidenceOfASurvivorNowNotReadyIsDropped(t *testing.T) {
 	ingestRF3Incarnations(t, h, notReadyR1, readySlot("r2-a"), readySlot("r3-a"))
 	time.Sleep(10 * time.Millisecond)
 	heldSupportedTick(t, h, func() {
-		time.Sleep(5 * time.Millisecond)
-		since := time.Now().UTC()
 		notReady := rf3Slot{incarnation: "r2-a", reachable: true, eligible: true}
-		ingestRF3Incarnations(t, h, notReadyR1, notReady, readySlot("r3-a"))
-		waitRebuiltAfter(t, h, since)
+		heartbeatSubmitted(t, h, func() { ingestRF3Incarnations(t, h, notReadyR1, notReady, readySlot("r3-a")) })
 	})
 	expectLineStaysR1(t, h, "r2 reported not ready during the probe")
 }
