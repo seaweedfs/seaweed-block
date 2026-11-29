@@ -6,11 +6,11 @@ import "github.com/seaweedfs/seaweed-block/core/adapter"
 // snapshot the gate probed) onto fresh (built again from the store after the
 // probe, SubmitFresh): fresh keeps its newer slot facts, and each CANDIDATE
 // slot (every slot but the line's current primary, whose fresh fact stands
-// as it is) takes the gate's decisions, which may only NARROW it: it is
-// promotion-ready (with the gate's PromotionEvidence and PlannedMoveAllowed)
-// only when the gate allowed it and its fresh fact still reports ready, and
-// a Reachable the gate cleared stays cleared; all only while what the gate
-// probed still holds:
+// as it is) takes the gate's decisions (ReadyForPrimary, PromotionEvidence,
+// PlannedMoveAllowed: the probe's answer stands over a lagging heartbeat
+// ready bit), keeps its fresh exclusions (Eligible, Withdrawn: an explicit
+// fault the process reports) and loses a Reachable the gate cleared, never
+// gaining one; all only while what the gate probed still holds:
 //   - the volume's line is the one the gate probed (same replica and epoch),
 //     else no slot of it is promotion-ready;
 //   - the slot's process is the one the gate probed (the same, non-empty
@@ -51,19 +51,17 @@ func CarryGateDecisions(fresh *ClusterSnapshot, gated ClusterSnapshot) {
 				fs.PlannedMoveAllowed = false
 				continue
 			}
-			// The carry only narrows: the slot stays promotion-ready only when
-			// the gate allowed it AND the same process's fresh fact still
-			// reports ready (a newer not-ready report wins); its evidence
-			// and planned-move permission go with that; a Reachable the gate
-			// cleared stays cleared, never set.
-			ready := gs.ReadyForPrimary && fs.ReadyForPrimary
-			fs.ReadyForPrimary = ready
-			fs.PlannedMoveAllowed = gs.PlannedMoveAllowed && ready
-			if ready {
-				fs.PromotionEvidence = gs.PromotionEvidence
-			} else {
-				fs.PromotionEvidence = adapter.PrimaryEvidence{}
-			}
+			// The gate's probe is the later, direct question to the same
+			// process: its readiness, evidence and planned-move permission
+			// stand (a heartbeat's ready bit lags by design and adds nothing
+			// the probe lacks). The carry narrows only by exclusion: the
+			// fresh Eligible and Withdrawn are kept as they are (an explicit
+			// fault the process reports, unhealthy, a refused rebuild, a
+			// retained base, travels as Eligible false), the controller
+			// judges them, and a Reachable the gate cleared stays cleared.
+			fs.ReadyForPrimary = gs.ReadyForPrimary
+			fs.PromotionEvidence = gs.PromotionEvidence
+			fs.PlannedMoveAllowed = gs.PlannedMoveAllowed
 			if !gs.Reachable {
 				fs.Reachable = false
 			}

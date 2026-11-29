@@ -139,16 +139,35 @@ func TestGateEvidenceOfARestartedSurvivorIsDropped(t *testing.T) {
 	expectLineStaysR1(t, h, "r2 restarted during the probe")
 }
 
-// The carry only narrows: the same process reporting NOT ready during the
-// probe (a newer fact) is not promoted on the gate's earlier allowance.
-func TestGateEvidenceOfASurvivorNowNotReadyIsDropped(t *testing.T) {
+// A heartbeat ready bit LAGS by design (the probe is the later, direct
+// question to the same process): the same r2 process's heartbeat saying
+// not ready during the probe does not undo the probe's answer, and the
+// volume fails over (as TestMountedFailover_ProductLoopRF3ProbeCanAuthorize
+// StaleHeartbeatReadiness pins for the plain path).
+func TestGateEvidenceSurvivesALaggingNotReadyHeartbeat(t *testing.T) {
 	h := newBootGraceMaster(t, Config{Topology: rf3Topology, ControllerConfig: authority.TopologyControllerConfig{PrimaryBootGrace: time.Millisecond}})
 	defer closeTestMaster(t, h)
 	ingestRF3Incarnations(t, h, notReadyR1, readySlot("r2-a"), readySlot("r3-a"))
 	time.Sleep(10 * time.Millisecond)
 	heldSupportedTick(t, h, func() {
-		notReady := rf3Slot{incarnation: "r2-a", reachable: true, eligible: true}
-		heartbeatSubmitted(t, h, func() { ingestRF3Incarnations(t, h, notReadyR1, notReady, readySlot("r3-a")) })
+		lagging := rf3Slot{incarnation: "r2-a", reachable: true, eligible: true}
+		heartbeatSubmitted(t, h, func() { ingestRF3Incarnations(t, h, notReadyR1, lagging, readySlot("r3-a")) })
 	})
-	expectLineStaysR1(t, h, "r2 reported not ready during the probe")
+	expectFailoverToR2(t, h, "a lagging not-ready heartbeat of the probed process during the probe")
+}
+
+// An explicit fault the process reports travels as an exclusion (Eligible
+// false), which the carry never overrides: the same r2 process turning
+// ineligible during the probe is not promoted.
+func TestGateEvidenceOfAnExcludedSurvivorIsDropped(t *testing.T) {
+	h := newBootGraceMaster(t, Config{Topology: rf3Topology, ControllerConfig: authority.TopologyControllerConfig{PrimaryBootGrace: time.Millisecond}})
+	defer closeTestMaster(t, h)
+	ingestRF3Incarnations(t, h, notReadyR1, readySlot("r2-a"), readySlot("r3-a"))
+	time.Sleep(10 * time.Millisecond)
+	heldSupportedTick(t, h, func() {
+		ineligible := readySlot("r2-a")
+		ineligible.eligible = false
+		heartbeatSubmitted(t, h, func() { ingestRF3Incarnations(t, h, notReadyR1, ineligible, readySlot("r3-a")) })
+	})
+	expectLineStaysR1(t, h, "r2 reported an explicit fault (ineligible) during the probe")
 }

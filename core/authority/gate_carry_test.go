@@ -95,3 +95,36 @@ func TestCarryGateDecisionsReachableAndScope(t *testing.T) {
 		t.Fatalf("the gate's reachable overrode a fresh unreachable fact: %+v", got)
 	}
 }
+
+// The carry never touches the fresh exclusions: an explicit fault the
+// process reports (Eligible false) or a withdrawal stays as reported; the
+// gate's readiness stands over a lagging not-ready heartbeat bit.
+func TestCarryGateDecisionsKeepsExclusionsAndTheProbesReadiness(t *testing.T) {
+	line := AuthorityBasis{Assigned: true, ReplicaID: "r1", Epoch: 3}
+	g := candidate("r2", "s2", "d2", "c2", 70)
+	g.Incarnation = "r2-a"
+	for _, c := range []struct {
+		name   string
+		mutate func(*ReplicaCandidate)
+		check  func(ReplicaCandidate) bool
+	}{
+		{"lagging not-ready heartbeat: the probe's readiness stands", func(f *ReplicaCandidate) { f.ReadyForPrimary = false },
+			func(r ReplicaCandidate) bool {
+				return r.ReadyForPrimary && r.PromotionEvidence.Kind == adapter.PrimaryKindPromotion
+			}},
+		{"explicit fault (ineligible): kept", func(f *ReplicaCandidate) { f.Eligible = false },
+			func(r ReplicaCandidate) bool { return !r.Eligible }},
+		{"withdrawn: kept", func(f *ReplicaCandidate) { f.Withdrawn = true },
+			func(r ReplicaCandidate) bool { return r.Withdrawn }},
+	} {
+		f := candidate("r2", "s2", "d2", "c2", 0)
+		f.Incarnation = "r2-a"
+		c.mutate(&f)
+		gated := ClusterSnapshot{Volumes: []VolumeTopologySnapshot{clusterVolume("v1", line, g)}}
+		fresh := ClusterSnapshot{Volumes: []VolumeTopologySnapshot{clusterVolume("v1", line, f)}}
+		CarryGateDecisions(&fresh, gated)
+		if got, _ := candidateByReplica(fresh.Volumes[0], "r2"); !c.check(got) {
+			t.Errorf("%s: %+v", c.name, got)
+		}
+	}
+}
