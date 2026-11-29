@@ -336,10 +336,12 @@ delete means this case; retrying the delete alone does not help. Until the relea
 `snapshot_has_dependents` ("has 1").
 
 Deleting a restore target: if its holder has not restarted since the restore filled its chunks, the first cut
-compares only the chunks written since, and the delete is quick. After a holder restart, the first cut compares every
-chunk the target filled by reading (about 1.4 GiB/s measured). The default `--timeout` of 120 s covers up to about
-84 GiB; above that, pass `--timeout 5m` (the server's limit for one request). At 256 GiB the first cut takes about
-3 min; at 1 TiB fully filled, about 12 min, so about three 5-minute requests. While the holder keeps running, a first
+compares only the chunks written since, and the delete is quick. After a holder restart, the first cut compares up to
+every chunk the target filled by reading (about 1.4 GiB/s measured; about 12 min at 1 TiB, so about three 5-minute
+requests): those whose fill reached disk, which happens when the volume attaches, at a checkpoint advance after a guest
+write, and when a chunk is evicted. A holder that crashed with no guest write since the fills compares none. The
+default `--timeout` of 120 s covers up to about 84 GiB; above that, pass `--timeout 5m` (the server's limit for one
+request). At 256 GiB a full first cut takes about 3 min. While the holder keeps running, a first
 cut that runs out of time keeps the chunks it compared: rerun the same delete until it answers, and each rerun
 compares only the rest (if the holder restarts in between, the next first cut starts over). An `outcome_unknown`
 answer means the volume has stopped I/O while its holder settles the outcome in the background; it resumes serving
