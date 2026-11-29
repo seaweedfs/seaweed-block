@@ -335,12 +335,13 @@ that never served (step 4 of
 delete means this case; retrying the delete alone does not help. Until the release, the source's delete answers
 `snapshot_has_dependents` ("has 1").
 
-Deleting a restore target: its first cut compares every restored chunk locally (about 1.4 GiB/s measured). The
-default `--timeout` of 120 s covers up to about 84 GiB; above that, pass `--timeout 5m` (the server's limit for one
-request). At 256 GiB the first cut takes about 3 min. An `outcome_unknown` answer there means the volume
-has stopped I/O while its holder settles the outcome in the background; it resumes serving when that settles (the
-holder logs it), and nothing acknowledged is lost. Then retry the delete with `--timeout 5m`. A restore target's
-filled size must be at most about 4 min x your disk's read rate for its first cut to finish. On disks slower than NVMe the 256 GiB figure does not hold; see the v1.0.0 Known limits.
+Deleting a restore target: after a holder restart, the target's first cut compares every chunk it filled by reading
+(about 1.4 GiB/s measured). The default `--timeout` of 120 s covers up to about 84 GiB; above that, pass
+`--timeout 5m` (the server's limit for one request). At 256 GiB the first cut takes about 3 min. A first cut that
+runs out of time keeps the chunks it compared: rerun the same delete until it answers, and each rerun compares only
+the rest. An `outcome_unknown` answer means the volume has stopped I/O while its holder settles the outcome in the
+background; it resumes serving when that settles (the holder logs it), and nothing acknowledged is lost. Then rerun
+the delete with `--timeout 5m`.
 
 
 [Standalone deployment: snapshots, restore and space](standalone-deployment.md#snapshots-restore-and-space-walstore-chunk):
