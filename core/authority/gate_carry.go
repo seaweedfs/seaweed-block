@@ -4,10 +4,11 @@ import "github.com/seaweedfs/seaweed-block/core/adapter"
 
 // CarryGateDecisions carries the promotion gate's decisions from gated (the
 // snapshot the gate probed) onto fresh (built again from the store after the
-// probe, SubmitFresh): fresh keeps its newer slot facts, and gains the gate's
-// per-slot decisions, ReadyForPrimary, PromotionEvidence and
-// PlannedMoveAllowed (and a Reachable the gate cleared), only while what the
-// gate probed still holds:
+// probe, SubmitFresh): fresh keeps its newer slot facts, and each CANDIDATE
+// slot (every slot but the line's current primary, whose fresh fact stands
+// as it is) gains the gate's decisions, ReadyForPrimary, PromotionEvidence
+// and PlannedMoveAllowed (and a Reachable the gate cleared), only while what
+// the gate probed still holds:
 //   - the volume's line is the one the gate probed (same replica and epoch),
 //     else no slot of it is promotion-ready;
 //   - the slot's process is the one the gate probed (same incarnation), else
@@ -30,6 +31,13 @@ func CarryGateDecisions(fresh *ClusterSnapshot, gated ClusterSnapshot) {
 		sameLine := fv.Authority.ReplicaID == gv.Authority.ReplicaID && fv.Authority.Epoch == gv.Authority.Epoch
 		for si := range fv.Slots {
 			fs := &fv.Slots[si]
+			if fs.ReplicaID == fv.Authority.ReplicaID {
+				// The current primary's slot keeps its facts as they are now:
+				// the gate decides on candidates, never on the current
+				// primary, whose fresh fact (recovered, restarted, excluded)
+				// the controller must judge as it is.
+				continue
+			}
 			gs, found := candidateByReplica(gv, fs.ReplicaID)
 			if !sameLine || !found || gs.Incarnation != fs.Incarnation {
 				fs.ReadyForPrimary = false
