@@ -111,8 +111,9 @@ host: `not checked here: run on <server_id>`.
 Snapshots require a walstore-chunk backend: configure --durable-impl=walstore-chunk with its chunk store before taking snapshots.
 
 **What you see:** on a volume that runs on the local engine only (`walstore`, for example a `sw-block mini` trial
-without `weed`), this check prints `ok` with `local engine only: no snapshots`, and the exit code does not change:
-such a volume is a valid choice, it just has no chunk store, so no cut, no snapshot and no restore. `volume.cut`
+without `weed`), this check prints `ok: local engine only: no snapshots; not the supported configuration (start with a filer, see
+sw-block mini --weed)`, and the exit code does not change. Such a volume runs, but it has no chunk store, so no cut,
+no snapshot and no restore, and it is not the supported configuration. `volume.cut`
 and `volume.cleaning` then print `not applicable: no chunk store`.
 
 **Fix:** if you want snapshots, run the volume with `--durable-impl=walstore-chunk` and its chunk store (`--chunk-filer`, and
