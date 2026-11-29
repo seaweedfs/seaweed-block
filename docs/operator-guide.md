@@ -338,8 +338,8 @@ delete means this case; retrying the delete alone does not help. Until the relea
 Deleting a restore target: if its holder has not restarted since the restore filled its chunks, the first cut
 compares only the chunks written since, and the delete is quick. After a holder restart, the first cut compares up to
 every chunk the target filled by reading (about 1.4 GiB/s measured; about 12 min at 1 TiB, so about three 5-minute
-requests): those whose fill reached disk, which happens when the volume attaches, at a checkpoint advance after a guest
-write, and when a chunk is evicted. A holder that crashed with no guest write since the fills compares none. The
+requests): those whose fill reached disk, which happens at a checkpoint advance after a guest write and when a chunk is
+evicted. A holder that crashed with no guest write since the fills compares none. The
 default `--timeout` of 120 s covers up to about 84 GiB; above that, pass `--timeout 5m` (the server's limit for one
 request). At 256 GiB a full first cut takes about 3 min. While the holder keeps running, a first
 cut that runs out of time keeps the chunks it compared: rerun the same delete until it answers, and each rerun
