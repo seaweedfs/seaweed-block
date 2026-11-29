@@ -106,6 +106,16 @@ host: `not checked here: run on <server_id>`.
 
 **Fix:** act on the reason it names; `lease_not_held` is the section above.
 
+## volume.chunkstore
+
+Snapshots require a walstore-chunk backend: configure --durable-impl=walstore-chunk with its chunk store before taking snapshots.
+
+**What you see:** the volume runs on the local engine only (`walstore`, for example a `sw-block mini` trial
+without `weed`), so it has no chunk store: no cut, no snapshot and no restore.
+
+**Fix:** run the volume with `--durable-impl=walstore-chunk` and its chunk store (`--chunk-filer`, and
+`--chunk-path` when not the default); see [standalone deployment](standalone-deployment.md#blockvolume-settings).
+
 ## volume.cut
 
 Cuts are behind or failing: read `lastFailure.code` and the holder's log for `capture` errors; a cut that needs more
