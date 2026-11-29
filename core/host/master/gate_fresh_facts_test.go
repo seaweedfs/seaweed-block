@@ -110,3 +110,20 @@ func TestGateEvidenceOfARestartedSurvivorIsDropped(t *testing.T) {
 	})
 	expectLineStaysR1(t, h, "r2 restarted during the probe")
 }
+
+// The carry only narrows: the same process reporting NOT ready during the
+// probe (a newer fact) is not promoted on the gate's earlier allowance.
+func TestGateEvidenceOfASurvivorNowNotReadyIsDropped(t *testing.T) {
+	h := newBootGraceMaster(t, Config{Topology: rf3Topology, ControllerConfig: authority.TopologyControllerConfig{PrimaryBootGrace: time.Millisecond}})
+	defer closeTestMaster(t, h)
+	ingestRF3Incarnations(t, h, notReadyR1, readySlot("r2-a"), readySlot("r3-a"))
+	time.Sleep(10 * time.Millisecond)
+	heldSupportedTick(t, h, func() {
+		time.Sleep(5 * time.Millisecond)
+		since := time.Now().UTC()
+		notReady := rf3Slot{incarnation: "r2-a", reachable: true, eligible: true}
+		ingestRF3Incarnations(t, h, notReadyR1, notReady, readySlot("r3-a"))
+		waitRebuiltAfter(t, h, since)
+	})
+	expectLineStaysR1(t, h, "r2 reported not ready during the probe")
+}
