@@ -335,12 +335,15 @@ that never served (step 4 of
 delete means this case; retrying the delete alone does not help. Until the release, the source's delete answers
 `snapshot_has_dependents` ("has 1").
 
-Deleting a restore target: after a holder restart, the target's first cut compares every chunk it filled by reading
-(about 1.4 GiB/s measured). The default `--timeout` of 120 s covers up to about 84 GiB; above that, pass
-`--timeout 5m` (the server's limit for one request). At 256 GiB the first cut takes about 3 min. A first cut that
-runs out of time keeps the chunks it compared: rerun the same delete until it answers, and each rerun compares only
-the rest. An `outcome_unknown` answer means the volume has stopped I/O while its holder settles the outcome in the
-background; it resumes serving when that settles (the holder logs it), and nothing acknowledged is lost. Then rerun
+Deleting a restore target: if its holder has not restarted since the restore filled its chunks, the first cut
+compares only the chunks written since, and the delete is quick. After a holder restart, the first cut compares every
+chunk the target filled by reading (about 1.4 GiB/s measured). The default `--timeout` of 120 s covers up to about
+84 GiB; above that, pass `--timeout 5m` (the server's limit for one request). At 256 GiB the first cut takes about
+3 min; at 1 TiB fully filled, about 12 min, so about three 5-minute requests. While the holder keeps running, a first
+cut that runs out of time keeps the chunks it compared: rerun the same delete until it answers, and each rerun
+compares only the rest (if the holder restarts in between, the next first cut starts over). An `outcome_unknown`
+answer means the volume has stopped I/O while its holder settles the outcome in the background; it resumes serving
+when that settles (the holder logs it), as [after a crash](volume-lifecycle.md#after-a-crash) describes. Then rerun
 the delete with `--timeout 5m`.
 
 
