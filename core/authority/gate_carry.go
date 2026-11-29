@@ -13,9 +13,10 @@ import "github.com/seaweedfs/seaweed-block/core/adapter"
 // probed still holds:
 //   - the volume's line is the one the gate probed (same replica and epoch),
 //     else no slot of it is promotion-ready;
-//   - the slot's process is the one the gate probed (same incarnation), else
-//     that slot is not promotion-ready: a restart during the probe blocks its
-//     promotion, and the next tick probes again.
+//   - the slot's process is the one the gate probed (the same, non-empty
+//     incarnation), else that slot is not promotion-ready: a restart during
+//     the probe blocks its promotion, an unknown identity (an older binary
+//     reports none) proves nothing, and the next tick probes again.
 //
 // Only the volumes the gate saw are kept: a volume it did not decide is not
 // submitted with its own store-reported readiness.
@@ -41,7 +42,10 @@ func CarryGateDecisions(fresh *ClusterSnapshot, gated ClusterSnapshot) {
 				continue
 			}
 			gs, found := candidateByReplica(gv, fs.ReplicaID)
-			if !sameLine || !found || gs.Incarnation != fs.Incarnation {
+			// The same process only on a KNOWN identity: an empty incarnation
+			// (an older binary reports none) proves nothing, so it clears.
+			sameProcess := found && gs.Incarnation != "" && gs.Incarnation == fs.Incarnation
+			if !sameLine || !sameProcess {
 				fs.ReadyForPrimary = false
 				fs.PromotionEvidence = adapter.PrimaryEvidence{}
 				fs.PlannedMoveAllowed = false
