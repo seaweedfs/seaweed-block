@@ -1,0 +1,50 @@
+package authority
+
+import "github.com/seaweedfs/seaweed-block/core/adapter"
+
+// CarryGateDecisions carries the promotion gate's decisions from gated (the
+// snapshot the gate probed) onto fresh (built again from the store after the
+// probe, SubmitFresh): fresh keeps its newer slot facts, and gains the gate's
+// per-slot decisions, ReadyForPrimary, PromotionEvidence and
+// PlannedMoveAllowed (and a Reachable the gate cleared), only while what the
+// gate probed still holds:
+//   - the volume's line is the one the gate probed (same replica and epoch),
+//     else no slot of it is promotion-ready;
+//   - the slot's process is the one the gate probed (same incarnation), else
+//     that slot is not promotion-ready: a restart during the probe blocks its
+//     promotion, and the next tick probes again.
+//
+// Only the volumes the gate saw are kept: a volume it did not decide is not
+// submitted with its own store-reported readiness.
+func CarryGateDecisions(fresh *ClusterSnapshot, gated ClusterSnapshot) {
+	byID := make(map[string]VolumeTopologySnapshot, len(gated.Volumes))
+	for _, v := range gated.Volumes {
+		byID[v.VolumeID] = v
+	}
+	kept := fresh.Volumes[:0]
+	for _, fv := range fresh.Volumes {
+		gv, ok := byID[fv.VolumeID]
+		if !ok {
+			continue
+		}
+		sameLine := fv.Authority.ReplicaID == gv.Authority.ReplicaID && fv.Authority.Epoch == gv.Authority.Epoch
+		for si := range fv.Slots {
+			fs := &fv.Slots[si]
+			gs, found := candidateByReplica(gv, fs.ReplicaID)
+			if !sameLine || !found || gs.Incarnation != fs.Incarnation {
+				fs.ReadyForPrimary = false
+				fs.PromotionEvidence = adapter.PrimaryEvidence{}
+				fs.PlannedMoveAllowed = false
+				continue
+			}
+			fs.ReadyForPrimary = gs.ReadyForPrimary
+			fs.PromotionEvidence = gs.PromotionEvidence
+			fs.PlannedMoveAllowed = gs.PlannedMoveAllowed
+			if !gs.Reachable {
+				fs.Reachable = false
+			}
+		}
+		kept = append(kept, fv)
+	}
+	fresh.Volumes = kept
+}

@@ -273,7 +273,16 @@ func (h *Host) submitPlacementSnapshots(placements []lifecycle.PlacementIntent) 
 			}
 		}
 	}
-	return true, probeCount, blockedCount, directAsks, h.ctrl.SubmitObservedState(build.Snapshot, build.Report)
+	// The gate probed on build, built before its probe. Its decisions are
+	// carried onto the store's facts as they are now, read and submitted
+	// under the observation host's lock: a heartbeat that landed during the
+	// probe does not make this submission stale (the controller would discard
+	// it, and the evidence with it, on every tick), and a replica restarted
+	// during the probe loses its evidence (the next tick probes again).
+	gated := build.Snapshot
+	return true, probeCount, blockedCount, directAsks, h.obs.SubmitFresh(topology, h.Publisher(), h.ctrl, func(fresh *authority.BuildResult) {
+		authority.CarryGateDecisions(&fresh.Snapshot, gated)
+	})
 }
 
 func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int, int, []authority.AssignmentAsk) {

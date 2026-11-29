@@ -59,6 +59,13 @@ type ObservationHost struct {
 	lastBuild  *BuildResult
 	sinkErrors []error
 
+	// submitMu orders the submissions built from the store: a rebuild here
+	// (rebuildOnce) and a caller's SubmitFresh never interleave between their
+	// store read and their submission, so a submission's slot facts are never
+	// older than facts another submission recorded meanwhile (#128's
+	// staleness rule would discard it).
+	submitMu sync.Mutex
+
 	wake     chan struct{}
 	stop     chan struct{}
 	done     chan struct{}
@@ -248,6 +255,8 @@ func (h *ObservationHost) run(ctx context.Context) {
 // AND no report entries is a genuine no-op (e.g. start-up
 // before any ingest) and is skipped.
 func (h *ObservationHost) rebuildOnce() {
+	h.submitMu.Lock()
+	defer h.submitMu.Unlock()
 	snap := h.store.Snapshot()
 	result := BuildSnapshot(snap, h.topology, h.reader)
 
@@ -268,4 +277,20 @@ func (h *ObservationHost) rebuildOnce() {
 		h.sinkErrors = append(h.sinkErrors, err)
 		h.mu.Unlock()
 	}
+}
+
+// SubmitFresh builds a snapshot of topology from the store as it is now and
+// submits it to sink after decorate has adjusted it, all under the lock that
+// orders this host's own rebuilds: no other submission records newer slot
+// facts between the read and the submission. A caller that probed on an
+// earlier snapshot (the promotion gate) carries its decisions onto this one
+// in decorate (CarryGateDecisions), so its submission is never stale.
+func (h *ObservationHost) SubmitFresh(topology AcceptedTopology, reader AuthorityBasisReader, sink ControllerSink, decorate func(*BuildResult)) error {
+	h.submitMu.Lock()
+	defer h.submitMu.Unlock()
+	result := BuildSnapshot(h.store.Snapshot(), topology, reader)
+	if decorate != nil {
+		decorate(&result)
+	}
+	return sink.SubmitObservedState(result.Snapshot, result.Report)
 }
