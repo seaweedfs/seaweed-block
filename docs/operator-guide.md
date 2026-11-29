@@ -337,7 +337,7 @@ delete means this case; retrying the delete alone does not help. Until the relea
 
 Deleting a restore target: its first cut compares every restored chunk locally (about 1.4 GiB/s measured). The
 default `--timeout` of 120 s covers up to about 84 GiB; above that, pass `--timeout 5m` (the server's limit for one
-request). At the 256 GiB maximum the first cut takes about 3 min. An `outcome_unknown` answer there means the volume
+request). At 256 GiB the first cut takes about 3 min. An `outcome_unknown` answer there means the volume
 has stopped I/O while its holder settles the outcome in the background; it resumes serving when that settles (the
 holder logs it), and nothing acknowledged is lost. Then retry the delete with `--timeout 5m`. A restore target's
 filled size must be at most about 4 min x your disk's read rate for its first cut to finish. On disks slower than NVMe the 256 GiB figure does not hold; see the v1.0.0 Known limits.
@@ -380,7 +380,7 @@ After `outcome_unknown`, the commit may have landed with the name.
 Rerun the snapshot with the same name and a larger `--timeout`: a name already in HEAD is answered with the
 snapshot it names, so a rerun never takes a second one. A rerun keeps what a timed-out request already
 uploaded: it finds those chunks and sends only the rest. More than about 150 GiB changed needs more than one 5-minute
-request: at the 256 GiB maximum a snapshot published on its second request, after about 9 minutes in all, so rerun
+request: at 256 GiB a snapshot published on its second request, after about 9 minutes in all, so rerun
 until it answers. A scheduled snapshot retries by itself (after 1 minute, doubling to 1 hour). A longer or derived
 default is planned for a later release.
 

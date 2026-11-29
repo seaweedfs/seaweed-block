@@ -16,13 +16,11 @@ const MaxVolumeBytes uint64 = (16 << 40) - 4096
 // created, so a volume that already exists keeps opening under
 // MaxVolumeBytes. A restore target takes its source's size.
 //
-// 256 GiB is 65,536 chunks of 4 MiB. A cut's commit checks the chunks it
-// names within one 2 s conditional update of HEAD; the worst of five
-// measured runs verified about 188,000 chunks in that time at 32 requests
-// in flight. Halved for the rest of the update (the HEAD write, the
-// manifest segments, a loaded or remote filer) and rounded down to a power
-// of two, that is 65,536 chunks.
-const MaxNewVolumeBytes uint64 = 256 << 30
+// 1 TiB is 262,144 chunks of 4 MiB. A cut's commit checks its chunks
+// before the HEAD update, under the cut's own time limit, and the bounded
+// HEAD step does constant work whatever the chunk count (the fixed-limits
+// table in docs/design/invariants.md); the 1 TiB run measures it.
+const MaxNewVolumeBytes uint64 = 1 << 40
 
 // ErrVolumeTooLarge refuses a new volume above MaxNewVolumeBytes.
 var ErrVolumeTooLarge = errors.New("volume too large")
