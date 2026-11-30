@@ -949,6 +949,9 @@ func ingestRF3ObservationForServersWithReady(t *testing.T, h *Host, volumeID, r1
 				ReadyForPrimary: obs.ready,
 				Eligible:        obs.reachable,
 				EvidenceScore:   uint64(30 - i),
+				// One process per replica for the whole test, as a volume
+				// binary names itself in every heartbeat.
+				Incarnation: obs.replicaID + "-a",
 			}},
 		}); err != nil {
 			t.Fatalf("ingest RF3 observation: %v", err)
