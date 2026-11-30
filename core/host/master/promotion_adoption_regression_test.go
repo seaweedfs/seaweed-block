@@ -158,8 +158,19 @@ func TestPromotionRefusesReplicaMissingAcknowledgedWrite(t *testing.T) {
 				t.Fatal(err)
 			}
 			target.Start()
+			// The decision named the process the master observed; this is a
+			// new process of the promoted replica (its own incarnation), which
+			// adopts only a line the master re-issues for it after its
+			// heartbeat. The product ticks below are that re-issue.
 			deadline := time.Now().Add(5 * time.Second)
+			nextTick := time.Now()
 			for time.Now().Before(deadline) {
+				if time.Now().After(nextTick) {
+					if _, err := h.RunLifecycleProductTick(); err != nil {
+						t.Fatal(err)
+					}
+					nextTick = time.Now().Add(200 * time.Millisecond)
+				}
 				if refused, reason := target.RoleAdmissionFailure(); refused {
 					if !replace {
 						t.Fatalf("retained-store control refused: %s", reason)
