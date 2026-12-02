@@ -23,6 +23,7 @@ type cutProgressWindow struct {
 	cancel   context.CancelCauseFunc
 	stopped  bool
 	sequence uint64
+	changed  chan struct{}
 }
 
 // WithCutProgressWindow bounds silence, never total cut duration. Nested
@@ -35,7 +36,7 @@ func WithCutProgressWindow(ctx context.Context, window time.Duration) (context.C
 		window = DefaultCutProgressWindow
 	}
 	c, cancel := context.WithCancelCause(ctx)
-	w := &cutProgressWindow{last: time.Now(), window: window, cancel: cancel}
+	w := &cutProgressWindow{last: time.Now(), window: window, cancel: cancel, changed: make(chan struct{}, 1)}
 	w.timer = time.AfterFunc(window, func() { w.expire() })
 	return context.WithValue(c, cutWindowKey{}, w), func() {
 		w.mu.Lock()
@@ -92,6 +93,10 @@ func reportCompletedCutStep(ctx context.Context) {
 	}
 	w.last = now
 	w.sequence++
+	select {
+	case w.changed <- struct{}{}:
+	default:
+	}
 	w.timer.Reset(w.window)
 	w.mu.Unlock()
 }
@@ -139,4 +144,18 @@ func CutProgressSequence(ctx context.Context) uint64 {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	return w.sequence
+}
+
+// CutProgressSignal wakes the initial observer after completed work. The
+// single buffered notification coalesces rises; the sequence is authoritative.
+// Reading it never renews the watchdog and GET status does not consume it.
+func CutProgressSignal(ctx context.Context) <-chan struct{} {
+	if ctx == nil {
+		return nil
+	}
+	w, _ := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
+	if w == nil {
+		return nil
+	}
+	return w.changed
 }

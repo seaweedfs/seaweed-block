@@ -589,6 +589,7 @@ func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
 		defer timer.Stop()
 		select {
 		case <-h.done:
+		case <-storage.CutProgressSignal(h.ctx):
 		case <-timer.C:
 		case <-r.Context().Done():
 			return

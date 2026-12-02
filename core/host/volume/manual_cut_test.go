@@ -98,10 +98,11 @@ func TestManualCutHTTPReturnsHandleAndCloseJoinsWorker(t *testing.T) {
 			}
 		}}
 		c := cutControlForHandles(p)
+		defer c.closeSnapshotOperations(context.Background())
 		server := chunkServer(t, c, true)
 		start := time.Now()
 		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
-		if w.Code != 202 || time.Since(start) != time.Second {
+		if w.Code != 202 || time.Since(start) != 400*time.Millisecond {
 			t.Fatalf("admission HTTP=%d elapsed=%s body=%s", w.Code, time.Since(start), w.Body.String())
 		}
 		var h *manualCutHandle
@@ -109,7 +110,7 @@ func TestManualCutHTTPReturnsHandleAndCloseJoinsWorker(t *testing.T) {
 			h = x
 		}
 		poll := serve(t, server, http.MethodGet, "/chunk/cut?volumeID=v1&cutID="+h.id, "", "")
-		if poll.Code != 202 || storage.CutProgressSequence(h.ctx) != 2 {
+		if poll.Code != 202 || storage.CutProgressSequence(h.ctx) != 1 {
 			t.Fatalf("poll=%d sequence=%d", poll.Code, storage.CutProgressSequence(h.ctx))
 		}
 		if err := c.closeSnapshotOperations(context.Background()); err != nil {

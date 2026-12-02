@@ -447,13 +447,15 @@ stateDiagram-v2
     Polling --> Polling: same sequence or unanswered / do not renew
     Polling --> Success: terminal result
     Success --> Retained: terminal reply may be lost
+    Failed --> Retained: terminal error reply may be lost
     Retained --> Retired: Wc since cut ended
     Retained --> Retained: read-only terminal replay
     Polling --> Failed: cut_stalled
     Polling --> Unknown: Wc silent, holder restart or absolute deadline
 ```
 
-The control owns and joins each admitted worker. The initial call returns
+Intended projection, not yet qualified (INV-CUT-HANDLE-LIFETIME-001 is STUB):
+the control owns and joins each admitted worker. The initial call returns
 within W_cut, and polls read the completed-step sequence without renewing it.
 Four handles per volume remain until Wc after their terminal result; sending
 an answer does not retire it. At capacity admission returns cut_busy with
