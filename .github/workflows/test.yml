@@ -252,6 +252,7 @@ jobs:
           go version
 
       - name: Five isolated rate trials
+        if: matrix.suite == 'process' && steps.scope.outputs.docs_only != '1'
         env:
           BISECT_PRODUCT_PIN: 72654e55795f4a67ffbff3e560a180bd3a384b9e
           KZ_RUN: "1"
