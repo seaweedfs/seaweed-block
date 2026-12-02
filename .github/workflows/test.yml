@@ -245,15 +245,15 @@ jobs:
 
       - name: Verify pinned product tree
         env:
-          BISECT_PRODUCT_72654e55795f4a67ffbff3e560a180bd3a384b9e: 72654e55795f4a67ffbff3e560a180bd3a384b9e
+          BISECT_PRODUCT_PIN: 72654e55795f4a67ffbff3e560a180bd3a384b9e
         run: |
-          git diff --exit-code "$BISECT_PRODUCT_72654e55795f4a67ffbff3e560a180bd3a384b9e" HEAD -- . ':!.github'
-          echo "product_pin=$BISECT_PRODUCT_72654e55795f4a67ffbff3e560a180bd3a384b9e head=$(git rev-parse HEAD) runner=$RUNNER_NAME class=tp04-seaweed-block"
+          git diff --exit-code "$BISECT_PRODUCT_PIN" HEAD -- . ':!.github'
+          echo "product_pin=$BISECT_PRODUCT_PIN head=$(git rev-parse HEAD) runner=$RUNNER_NAME class=tp04-seaweed-block"
           go version
 
       - name: Five isolated rate trials
         env:
-          BISECT_PRODUCT_72654e55795f4a67ffbff3e560a180bd3a384b9e: 72654e55795f4a67ffbff3e560a180bd3a384b9e
+          BISECT_PRODUCT_PIN: 72654e55795f4a67ffbff3e560a180bd3a384b9e
           KZ_RUN: "1"
           KZ_SIZE: 1G
           F1_RUN: "1"
