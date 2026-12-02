@@ -1,0 +1,54 @@
+package sample
+
+import (
+	"context"
+	"errors"
+	"net"
+	"net/http"
+	"time"
+)
+
+func timeouts(ctx context.Context) {
+	_, c1 := context.WithTimeout(ctx, time.Second)
+	_, c2 := context.WithDeadline(ctx, time.Now().Add(time.Second))
+	_, c3 := context.WithTimeoutCause(ctx, time.Second, errors.New("x"))
+	_, c4 := context.WithDeadlineCause(ctx, time.Now(), errors.New("x"))
+	c1()
+	c2()
+	c3()
+	c4()
+}
+
+func timers() {
+	t := time.NewTimer(time.Second)
+	t.Stop()
+	time.AfterFunc(time.Second, func() {})
+}
+
+func deadlines(c net.Conn) {
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	_ = c.SetReadDeadline(time.Now().Add(time.Second))
+	_ = c.SetWriteDeadline(time.Now().Add(time.Second))
+	_ = c.SetDeadline(time.Time{}) // clears: not a bound
+}
+
+func httpBounds() {
+	c := &http.Client{Timeout: time.Second}
+	_ = &http.Server{ReadHeaderTimeout: time.Second}
+	c.Timeout = 2 * time.Second
+}
+
+func passes(p *P) {
+	boundedPass(time.Second)
+	p.boundedPass(time.Second)
+}
+
+type S struct{ chunks []int }
+
+func (s *S) sized(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	for range s.chunks {
+		_ = ctx
+	}
+}
