@@ -28,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [unit, process]
+        suite: [process]
     name: ${{ matrix.suite == 'unit' && 'go test (linux)' || 'process-level tests (real binaries)' }}
     # The suite writes heavily to the runner disk (real files, fsync), so a
     # Draft PR skips it; its author tests locally until the PR is ready.
@@ -41,7 +41,7 @@ jobs:
     # it 30-55 minutes before it started. A PR from a fork never runs there.
     runs-on: ${{ (github.event_name == 'push' || (github.event.pull_request.head.repo.full_name == github.repository)) && 'tp04-seaweed-block' || 'ubuntu-latest' }}
     # process: 44 tests in 4 parallel shards of about 13 min each (55 min in sequence).
-    timeout-minutes: ${{ matrix.suite == 'unit' && 40 || 90 }}
+    timeout-minutes: 120
     env:
       # Pure-Go build: no package in the default build needs cgo, and the
       # hosted runner should not depend on a C toolchain being present.
@@ -53,7 +53,8 @@ jobs:
           persist-credentials: false
           # Two commits: the PR merge commit and its base parent, so the test
           # step can see which packages the PR touches.
-          fetch-depth: 2
+          fetch-depth: 0
+          ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Docs-only pull request
         id: scope
@@ -242,51 +243,28 @@ jobs:
           echo "SWBLOCK_TEST_BINS=$bins" >>"$GITHUB_ENV"
           echo "KZ_HOLD_BIN=$RUNNER_TEMP/blockvolume-kzhold" >>"$GITHUB_ENV"
 
-      - name: Run the named process-level tests
-        if: matrix.suite == 'process' && steps.scope.outputs.docs_only != '1'
-        # Each named test in its own process of the one test binary, in
-        # sequence, so a panic or a hang in one cannot hide the others; each
-        # is bounded (TEST_TIMEOUT, then killed) and its exit status is kept:
-        # the gate needs a PASS event AND exit 0 for every named test. The known-zero acceptance
-        # runs its small shape (1 GiB, user-space client, no device); the
-        # 1 TiB run is lab only.
+      - name: Verify pinned product tree
         env:
+          BISECT_PRODUCT_PIN: a8bd9950dfcfba065ea5261ced69069f04c8ceac
+        run: |
+          git diff --exit-code "$BISECT_PRODUCT_PIN" HEAD -- . ':!.github'
+          echo "product_pin=$BISECT_PRODUCT_PIN head=$(git rev-parse HEAD) runner=$RUNNER_NAME class=tp04-seaweed-block"
+          go version
+
+      - name: Five isolated rate trials
+        env:
+          BISECT_PRODUCT_PIN: a8bd9950dfcfba065ea5261ced69069f04c8ceac
           KZ_RUN: "1"
           KZ_SIZE: 1G
           F1_RUN: "1"
           TEST_TIMEOUT: 15m
-        run: |
-          set -euo pipefail
-          # SHARDS parallel shards, balanced by their last measured times
-          # (.github/process-level-seconds.txt). Each shard is its own sequence
-          # of test processes with its own slice of the test port ranges
-          # (SWBLOCK_TEST_PORT_SHARD) and its own TMPDIR; the gate judges every
-          # named test from all the shards together.
-          names=.github/process-level-tests.txt
-          # The manifest tags CSI entries; every other name uses blockvolume.test.
-          # The final checker still requires the complete, unsplit manifest.
-          awk '!/# package=blockcsi/' "$names" > "$RUNNER_TEMP/blockvolume-names.txt"
-          awk '/# package=blockcsi/ {sub(/#.*/, ""); if ($0 ~ /[^[:space:]]/) print}' "$names" > "$RUNNER_TEMP/blockcsi-names.txt"
-          test -s "$RUNNER_TEMP/blockcsi-names.txt"
-          shards=4
-          python3 -I .github/scripts/shard-named-tests.py "$RUNNER_TEMP/blockvolume-names.txt" .github/process-level-seconds.txt "$shards" "$RUNNER_TEMP/shard"
-          pids=()
-          for k in $(seq 1 "$shards"); do
-            mkdir -p "$RUNNER_TEMP/tmp-$k"
-            SWBLOCK_TEST_PORT_SHARD=$k SWBLOCK_TEST_PORT_SHARDS=$shards TMPDIR="$RUNNER_TEMP/tmp-$k" \
-              bash .github/scripts/run-named-tests.sh "$SWBLOCK_TEST_BINS/blockvolume.test" "$RUNNER_TEMP/shard/$k.txt" \
-              "$RUNNER_TEMP/process-level-$k.json" "$RUNNER_TEMP/process-level-$k.status" "$TEST_TIMEOUT" cmd/blockvolume \
-              >"$RUNNER_TEMP/process-level-$k.log" 2>&1 &
-            pids+=($!)
-          done
-          for p in "${pids[@]}"; do wait "$p" || true; done
-          for k in $(seq 1 "$shards"); do sed "s/^/[shard $k] /" "$RUNNER_TEMP/process-level-$k.log"; done
-          # CSI uses the same per-case isolation, timeout and verdict as the shards.
-          TEST_PKG=github.com/seaweedfs/seaweed-block/cmd/blockcsi \
-            bash .github/scripts/run-named-tests.sh "$SWBLOCK_TEST_BINS/blockcsi.test" "$RUNNER_TEMP/blockcsi-names.txt" \
-            "$RUNNER_TEMP/process-level-csi.json" "$RUNNER_TEMP/process-level-csi.status" "$TEST_TIMEOUT" cmd/blockcsi \
-            >"$RUNNER_TEMP/process-level-csi.log" 2>&1 || true
-          cat "$RUNNER_TEMP/process-level-csi.log"
-          cat "$RUNNER_TEMP"/process-level-*.status >"$RUNNER_TEMP/process-level.status"
-          python3 -I .github/scripts/required-tests-check.py --status "$RUNNER_TEMP/process-level.status" \
-            "$names" "$RUNNER_TEMP"/process-level-*.json
+        run: bash .github/scripts/run-bisect-rate.sh
+
+      - name: Preserve every trial and child log
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bisect-rate-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/bisect-rate
+          retention-days: 14
+          if-no-files-found: warn
