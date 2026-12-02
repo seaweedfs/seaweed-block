@@ -111,11 +111,22 @@ func TestIntegration_VolumeDeletePageCrashResume(t *testing.T) {
 				t.Fatal(err)
 			}
 			commitSnapshot(t, cat, v, []byte("durable delete payload"), "daily")
-			keeper := newRef(t, "keeper")
+			keeper := newRef(t, v.Name)
+			if keeper.ID == v.ID || keeper.Dir() == v.Dir() {
+				t.Fatal("keeper must be a different full identity under the same name")
+			}
 			if _, err := cat.CreateVolume(ctx, keeper, layout.Geometry{SizeBytes: 64 * 4096, BlockSize: 4096, ChunkBytes: 4 * 4096}); err != nil {
 				t.Fatal(err)
 			}
 			commitSnapshot(t, cat, keeper, []byte("keeper payload"), "daily")
+			keeperHeadBefore, _, err := cat.ReadHead(ctx, keeper)
+			if err != nil {
+				t.Fatal(err)
+			}
+			keeperBytesBefore, err := keeperHeadBefore.Encode()
+			if err != nil {
+				t.Fatal(err)
+			}
 			store, err := cat.Store(v)
 			if err != nil {
 				t.Fatal(err)
@@ -241,7 +252,8 @@ func TestIntegration_VolumeDeletePageCrashResume(t *testing.T) {
 				t.Fatalf("control identity changed: found=%v err=%v head=%+v", found, err, h)
 			}
 			kh, _, err := cat.ReadHead(ctx, keeper)
-			if err != nil || kh.VolumeDelete != nil {
+			keeperBytesAfter, encodeErr := kh.Encode()
+			if err != nil || encodeErr != nil || kh.VolumeDelete != nil || string(keeperBytesAfter) != string(keeperBytesBefore) {
 				t.Fatalf("another volume changed: %+v %v", kh, err)
 			}
 			_, reader, err := cat.open(keeper)
