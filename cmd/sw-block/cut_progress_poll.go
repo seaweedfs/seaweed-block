@@ -75,6 +75,7 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 		resp, err := client.Do(req)
 		var raw []byte
 		if err != nil && id == "" {
+			cancel()
 			return unknown("cut admission answer was not received; no second cut was started")
 		}
 		if err == nil {

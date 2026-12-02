@@ -241,8 +241,8 @@ func chunkCut(args []string, stdout, stderr io.Writer) int {
 	if deadlineText != "" {
 		var err error
 		deadline, err = time.Parse(time.RFC3339Nano, deadlineText)
-		if err != nil {
-			return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, "--deadline must be an absolute RFC3339 time", false)
+		if err != nil || deadline.IsZero() || !time.Unix(0, deadline.UnixNano()).Equal(deadline) {
+			return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, "--deadline must be a nonzero absolute RFC3339 time representable as Unix nanoseconds", false)
 		}
 	}
 	return chunkObserveCut(statusAddr, timeout, deadline, map[string]any{"volumeID": volumeID, "minLSN": minLSN}, stdout, stderr)
