@@ -252,6 +252,7 @@ core/frontend/chunkstore/layout_store.go	CleanBatch.Publish
 core/frontend/chunkstore/layout/head.go	CleanBatch.Request
 core/frontend/chunkstore/layout/head.go	CleanBatch.Publish
 core/storage/cut_progress_window.go	CutWindow.Complete
+core/storage/cut_progress_window.go	CutTime.Complete
 core/storage/cut_progress_window.go	CutWindow.Tick
 core/storage/cut_progress_window.go	CutWindow.Fail
 core/storage/chunk_upload.go	CutWindow.Start
@@ -266,3 +267,5 @@ cmd/sw-block/cut_progress_poll.go	CutTime.CliSilent
 cmd/sw-block/cut_progress_poll.go	CutTime.CliGiveUp
 cmd/sw-block/cut_progress_poll.go	CutTime.HolderRestart
 cmd/sw-block/chunk.go	CutTime.Resend
+core/frontend/chunkstore/layout/commit.go	CutTime.Complete
+core/frontend/chunkstore/cut_verification_window.go	CutTime.Complete

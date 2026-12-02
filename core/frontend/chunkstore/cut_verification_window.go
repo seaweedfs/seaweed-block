@@ -16,6 +16,12 @@ import (
 // object count. Conditional adoption and all identity checks are unchanged.
 type cutVerificationObjects struct{ layout.ObjectStore }
 
+// The layout verifier calls this only after ownership/adoption is proved.
+// Its plan contains each object once; retries of Stat/Reuse do not report.
+func (s cutVerificationObjects) CommitObjectVerified(ctx context.Context, _ string) {
+	storage.ReportCutObjectVerified(ctx)
+}
+
 func (s cutVerificationObjects) Stat(ctx context.Context, rel string) (meta layout.ObjectMeta, found bool, err error) {
 	err = storage.RunCutRequest(ctx, func(step context.Context) error {
 		var callErr error

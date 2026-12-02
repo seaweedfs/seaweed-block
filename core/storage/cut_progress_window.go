@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-// ErrCutStalled means the cut completed no payload upload during its window.
+// ErrCutStalled means the cut completed no per-object step during its window.
 // It grants neither publication nor readiness; retries retain immutable work.
 var ErrCutStalled = errors.New("storage: cut_stalled")
 
@@ -61,6 +61,17 @@ func (w *cutProgressWindow) expire() {
 	w.cancel(ErrCutStalled)
 }
 func reportCompletedCutUpload(ctx context.Context) {
+	reportCompletedCutStep(ctx)
+}
+
+// ReportCutObjectVerified renews progress after a cut's object verifier has
+// proved ownership or completed adoption of one object in its own plan. The
+// verifier reports once per object per attempt, never for a failed lookup.
+func ReportCutObjectVerified(ctx context.Context) {
+	reportCompletedCutStep(ctx)
+}
+
+func reportCompletedCutStep(ctx context.Context) {
 	w, _ := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
 	if w == nil {
 		return

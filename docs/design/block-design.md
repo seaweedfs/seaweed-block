@@ -402,9 +402,10 @@ stateDiagram-v2
 
 ### Cut progress window
 
-The cut's transfer work follows CutWindow r1. The provider and HTTP control
-use an inactivity window, not a total duration limit. Only a completed payload
-upload renews it. A per-call deadline cancels an unanswered upload or verification
+The cut's transfer work follows CutWindow r1 and CutTime r5. The provider and
+HTTP control use an inactivity window, not a total duration limit. Completed
+payload uploads and successful ownership/adoption checks of own-plan objects
+renew it. A per-call deadline cancels an unanswered upload or verification
 read; retrying the same immutable payload does not renew progress. A silent
 cut returns `cut_stalled` and retains completed immutable work for retry.
 
@@ -412,10 +413,13 @@ cut returns `cut_stalled` and retains completed immutable work for retry.
 stateDiagram-v2
     [*] --> Uploading
     Uploading --> Uploading: completed upload / keep payload, renew W
+    Uploading --> Verifying: last upload completed
+    Verifying --> Verifying: own-plan object verified or adopted / renew W
+    Verifying --> Stalled: W without a completed object step
     Uploading --> Uploading: per-call timeout / cancel call, retry without renewal
     Uploading --> Stalled: W without completed upload
     Stalled --> Uploading: retry / keep completed payloads
-    Uploading --> Published: all uploads proved, HEAD publication confirmed
+    Verifying --> Published: all objects proved, HEAD publication confirmed
 ```
 
 Caller cancellation and explicitly selected absolute deadlines still end work;

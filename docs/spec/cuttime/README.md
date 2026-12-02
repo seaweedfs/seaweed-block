@@ -13,6 +13,10 @@ invariants and all witnesses were reached; recorded rule coverage exited 0.
 These are supplied results, not a new run performed by this change. Only
 provenance comments in the source header were edited for this repository.
 
-The current CLI projection is covered by `TestCutCLI*`. Server-side operation
+The CLI projection is covered by `TestCutCLI*`. Verification completion projects
+`Complete` after the existing own-plan ownership/adoption proof, once per
+object per attempt. The 262,144-object controls cover already-owned and adopted
+objects; the conditional-conflict control proves attempts do not renew silence.
+Server-side operation
 ownership, terminal-handle retention and restart integration remain incomplete;
 the PR stays Draft until those projections and their resource cells are closed.
