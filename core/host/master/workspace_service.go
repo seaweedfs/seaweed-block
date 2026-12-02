@@ -11,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -168,6 +169,9 @@ func (s *services) RenewWorkspaceLease(ctx context.Context, q *control.Workspace
 		return nil, status.Error(codes.FailedPrecondition, text)
 	}
 	l, err := s.host.Publisher().RenewWorkspaceLease(ctx, q.GetVolumeId(), q.GetReplicaId(), q.GetEpoch())
+	if errors.Is(err, authority.ErrWorkspaceRevoked) {
+		return nil, leaseRefusal(fmt.Sprintf("volume %s was moved or revoked; inspect sw-block ops workspace show --master MASTER --volume %s, complete the intended move, and leave this old unit stopped", q.GetVolumeId(), q.GetVolumeId()), control.WorkspaceLeaseRefusal_FINAL, 0)
+	}
 	var barrier *authority.LeaseBarrierError
 	if errors.As(err, &barrier) {
 		return nil, leaseRefusal(err.Error(), control.WorkspaceLeaseRefusal_BARRIER, barrier.RetryAfter)
@@ -240,7 +244,7 @@ func (s *services) AckWorkspaceRevoked(ctx context.Context, q *control.Workspace
 		return nil, workspaceError(err)
 	}
 	recorded = time.Now()
-	if err := s.host.reconcileWorkspaceBindings(); err != nil {
+	if err := s.host.reconcileWorkspaceCall(id.GetVolumeId()); err != nil {
 		return nil, workspaceError(err)
 	}
 	return &control.WorkspaceEmpty{}, nil
@@ -365,8 +369,12 @@ func (s *services) MoveWorkspace(ctx context.Context, q *control.WorkspaceMove) 
 	if err != nil {
 		return nil, workspaceError(err)
 	}
-	if refusal = why; refusal != "" {
-		return nil, status.Error(codes.FailedPrecondition, refusal)
+	if refusal = why.text; refusal != "" {
+		st := status.New(codes.FailedPrecondition, refusal)
+		if why.reason != "" {
+			st = lifecycleclient.WithReason(st, why.reason)
+		}
+		return nil, st.Err()
 	}
 	if err = s.host.workspaceEndpointsAvailable(lifecycle.WorkspaceBinding{VolumeID: q.GetVolumeId(), ServerID: target.ServerID, DataAddr: q.GetTargetDataAddr(), CtrlAddr: q.GetTargetCtrlAddr()}); err != nil {
 		return nil, workspaceError(err)
@@ -385,7 +393,7 @@ func (s *services) MoveWorkspace(ctx context.Context, q *control.WorkspaceMove) 
 	// The move is issued from here on: record it for the audit log before
 	// anything else can fail.
 	issued = s.grantWithLostRange(r)
-	if err = s.host.reconcileWorkspaceBindings(); err != nil {
+	if err = s.host.reconcileWorkspaceCall(q.GetVolumeId()); err != nil {
 		postIssue = err
 		return nil, postIssueError(q, err)
 	}
@@ -416,12 +424,12 @@ func (s *services) issuedRecord(req authority.WorkspaceMoveRequest) *control.Wor
 // blockmaster's own refusal of it ("" when none): endpoints, source host,
 // target node and binding. It reads and writes nothing else; MoveWorkspace
 // and PreviewWorkspaceMove share it. Caller holds workspaceMu.
-func (s *services) workspaceMoveCheckLocked(q *control.WorkspaceMove) (req authority.WorkspaceMoveRequest, target lifecycle.NodeRegistration, replay bool, refusal string, err error) {
+func (s *services) workspaceMoveCheckLocked(q *control.WorkspaceMove) (req authority.WorkspaceMoveRequest, target lifecycle.NodeRegistration, replay bool, refusal moveRefusal, err error) {
 	oldHost := s.host.workspaceSourceHost(q.GetVolumeId(), q.GetExpectedReplicaId(), q.GetExpectedEpoch())
 	target, ok := s.host.lifecycle.Nodes.GetNode(q.GetTargetServerId())
 	bindings, explicit, err := s.host.lifecycle.WorkspaceBindings.Get(q.GetVolumeId())
 	if err != nil {
-		return authority.WorkspaceMoveRequest{}, lifecycle.NodeRegistration{}, false, "", err
+		return authority.WorkspaceMoveRequest{}, lifecycle.NodeRegistration{}, false, moveRefusal{}, err
 	}
 	// A volume without per-volume bindings may move to any port on the
 	// target node's registered hosts (a host runs several slots): the host
@@ -443,20 +451,28 @@ func (s *services) workspaceMoveCheckLocked(q *control.WorkspaceMove) (req autho
 	replay = ok && s.host.Publisher().IssuedWorkspaceMove(req)
 	switch {
 	case endpointErr != nil:
-		refusal = fmt.Sprintf("move target endpoints invalid: %v", endpointErr)
+		refusal.text = fmt.Sprintf("move target endpoints invalid: %v", endpointErr)
 	case oldHost == "":
-		refusal = fmt.Sprintf("move source unknown: no issued move or placement names replica %q at epoch %d", q.GetExpectedReplicaId(), q.GetExpectedEpoch())
+		refusal.text = fmt.Sprintf("move source unknown: no issued move or placement names replica %q at epoch %d", q.GetExpectedReplicaId(), q.GetExpectedEpoch())
 	case !ok:
-		refusal = fmt.Sprintf("move target node %q is not registered", q.GetTargetServerId())
+		refusal.text = fmt.Sprintf("move target node %q is not registered", q.GetTargetServerId())
 	// The authority still checks the clean seal/ACK or forced lease barrier
 	// after these endpoint and binding checks, also for a same-host target.
 	case !replay && s.host.colocatedTargetRefused(target.ServerID):
-		refusal = fmt.Sprintf("move target node %q shares the authority store's file system (strict journal isolation)", target.ServerID)
+		refusal.text = fmt.Sprintf("move target node %q shares the authority store's file system (strict journal isolation)", target.ServerID)
+	case !replay && s.host.placementTooOld(target.ServerID) != "":
+		// Only a known-old report refuses a move target (r2.875); the
+		// target's line is granted only after its own report.
+		refusal = moveRefusal{"move target " + s.host.placementTooOld(target.ServerID), s.host.formatTooOldReason(target.ServerID)}
 	case !matched:
-		refusal = fmt.Sprintf("move target endpoints %s/%s on %q are not registered (%s)", q.GetTargetDataAddr(), q.GetTargetCtrlAddr(), target.ServerID, registeredTargetEndpoints(target, bindings, explicit))
+		refusal.text = fmt.Sprintf("move target endpoints %s/%s on %q are not registered (%s)", q.GetTargetDataAddr(), q.GetTargetCtrlAddr(), target.ServerID, registeredTargetEndpoints(target, bindings, explicit))
 	}
 	return req, target, replay, refusal, nil
 }
+
+// moveRefusal is blockmaster's own refusal of a move: its text and, when
+// one applies, its typed reason (an ErrorInfo detail on the error).
+type moveRefusal struct{ text, reason string }
 
 // sameHost reports whether two host:port addresses name the same host:
 // canonical host parts (equivalent IP spellings equal), no name resolution.
@@ -544,11 +560,17 @@ func (s *services) QueryWorkspaceLostRange(ctx context.Context, q *control.Works
 // only once admitted, the HEAD read and HEAD rule, as the move does. A
 // refusal is an answer (admitted false, reason), not an RPC error.
 func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.WorkspaceMove) (*control.WorkspaceMovePreview, error) {
-	out := &control.WorkspaceMovePreview{}
+	out := &control.WorkspaceMovePreview{Code: codes.FailedPrecondition.String()}
+	defer func() {
+		if out.Admitted {
+			out.Code = ""
+		}
+	}()
 	if !s.host.cfg.WorkspaceRPC {
 		return nil, status.Error(codes.FailedPrecondition, "workspace RPC disabled")
 	}
 	if q.GetKind() != "forced" || !q.GetForce() {
+		out.Code = codes.InvalidArgument.String()
 		out.Reason = "workspace move preview: forced moves only (kind forced, force true)"
 		out.MasterTimeNs = time.Now().UnixNano()
 		return out, nil
@@ -560,6 +582,8 @@ func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.Workspac
 		defer s.host.workspaceMu.Unlock()
 		if err := s.workspaceVolume(q.GetVolumeId()); err != nil {
 			out.Reason = status.Convert(err).Message()
+			out.Code = status.Code(err).String()
+			out.ReasonCode = lifecycleclient.Reason(err)
 			return nil
 		}
 		r, target, _, why, err := s.workspaceMoveCheckLocked(q)
@@ -570,8 +594,8 @@ func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.Workspac
 		pv := s.host.Publisher().PreviewWorkspaceForcedMove(req)
 		out.Admitted, out.LostUntilNs, out.MasterTimeNs = pv.Admitted, pv.LostUntilNS, pv.NowNS
 		switch {
-		case why != "":
-			out.Admitted, out.Reason = false, why
+		case why.text != "":
+			out.Admitted, out.Reason, out.ReasonCode = false, why.text, why.reason
 		case !pv.Admitted:
 			out.Reason = pv.Reason
 		case pv.Replay:
@@ -579,6 +603,8 @@ func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.Workspac
 		default:
 			if err := s.host.workspaceEndpointsAvailable(lifecycle.WorkspaceBinding{VolumeID: q.GetVolumeId(), ServerID: target.ServerID, DataAddr: q.GetTargetDataAddr(), CtrlAddr: q.GetTargetCtrlAddr()}); err != nil {
 				out.Admitted, out.Reason = false, err.Error()
+				out.Code = status.Code(workspaceError(err)).String()
+				out.ReasonCode = lifecycleclient.Reason(workspaceError(err))
 			}
 		}
 		return nil
@@ -598,6 +624,8 @@ func (s *services) PreviewWorkspaceMove(ctx context.Context, q *control.Workspac
 	head, err := s.host.cfg.WorkspaceHeadReader(readCtx, q.GetVolumeId())
 	if err != nil {
 		out.Admitted, out.HeadError = false, err.Error()
+		out.Code = status.Code(workspaceError(err)).String()
+		out.ReasonCode = lifecycleclient.Reason(workspaceError(err))
 		out.Reason = "workspace move: HEAD read failed: " + err.Error()
 		return out, nil
 	}

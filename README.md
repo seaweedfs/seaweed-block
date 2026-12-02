@@ -15,6 +15,9 @@ snapshot a day), not a guaranteed bound; `--chunk-capture-interval` (5 minutes o
   <img src="docs/assets/seaweed-block-hero.svg" alt="Seaweed Block. Write path: an agent sandbox or microVM writes over NVMe/TCP or iSCSI to blockvolume, which completes the write and fsync on its local WAL and acknowledges; a write does not wait on SeaweedFS, except that a restored volume fetches each chunk from its snapshot once, on its first read or write. Background path: a cut (by default one scheduled snapshot a day; periodic cuts are optional) uploads only the changed 4 MiB chunks to your SeaweedFS, then updates the HEAD root with a conditional update on generation and epoch. blockmaster issues epochs and leases. Snapshots name a root and share chunks; a restore reads the snapshot's chunks on first use; a move hands the volume to another host at a higher epoch, and a stale holder's update is refused." width="100%">
 </p>
 
+**Branches.** `main` is v1.1 in development: it is not a release, and the store format it writes may change
+before v1.1. Do not run it for data you keep. v1.0.x releases ship from the `release-1.0` branch.
+
 ## Install
 
 The binaries are `blockmaster`, `blockvolume` and the `sw-block` CLI. The commands on this page are for v1.0.0.
@@ -46,12 +49,12 @@ not format or write the attached device; it only creates local backing files
 and logs. It needs Linux, bash, `nvme-cli`, `sudo` and the binaries
 above. To format and write, use the [write test](docs/standalone-deployment.md#write-test-scratch-host-only) (scratch host only).
 
-### On main, coming in v1.0.1: `sw-block mini`
+### `sw-block mini`
 
-`main` is unreleased: use it for a trial on a scratch host, not for data you keep. One command starts a single-host
+A trial on a scratch host, not for data you keep. One command starts a single-host
 trial on loopback, with SeaweedFS's `weed mini` as the chunk store (run against SeaweedFS 4.53). Build all three
-binaries from `main` and run the one you built, so that `mini` finds its matching `blockmaster` and `blockvolume`
-next to it:
+binaries from the same checkout and run the one you built, so that `mini` finds its matching `blockmaster` and
+`blockvolume` next to it:
 
 ```bash
 git clone https://github.com/seaweedfs/seaweed-block && cd seaweed-block
@@ -144,23 +147,14 @@ measured.
 Seaweed Block is block storage for AI agent workspaces: one local-speed disk per sandbox or microVM, with its history
 (snapshots, restores, moves) in your own SeaweedFS. The same core serves Kubernetes block volumes (alpha).
 
-- **Works today (v1.0.0):** single-replica volumes up to 256 GiB over NVMe/TCP or iSCSI; scheduled and manual
+- **Works today (v1.0.1):** single-replica volumes up to 256 GiB over NVMe/TCP or iSCSI; scheduled and manual
   snapshots; restore into a new volume; a planned hand-over to another machine (run across two machines on the
   release candidate); a forced move after a host is lost, from the volume's last cut (tested with two server
   identities on one machine); volume delete. Each is a documented sequence of `sw-block ops` commands and systemd
-  units.
-- **Next, planned for v1.0.1** (still single replica):
-  - `sw-block mini`: one command that starts a single-host trial;
-  - volumes up to 1 TiB;
-  - whole-job volume commands, each one command: `sw-block volume start`, `stop` (it publishes the volume's changes
-    first), `backup` and `restore`;
-  - `sw-block shell` for inspection: status, lists, and `cluster.check`, a fixed list of checks whose troubleshooting
-    page says what to do for each;
-  - a log bundle without secrets, for bug reports;
-  - a working `ops chunk verify`.
-
-  The recovery point above does not change in v1.0.1.
-- **After that, planned:** replicated volumes beyond the preview; export of a snapshot to another object store, and
+  units. v1.0.1 adds `sw-block mini`, a single-host trial; whole-job volume commands (`sw-block volume start`,
+  `stop`, `backup`, `restore`); `sw-block shell` for inspection, with `cluster.check` and a troubleshooting page; a
+  log bundle without secrets; and a working `ops chunk verify` (see the [v1.0.1 note](docs/releases/v1.0.1.md)).
+- **After that, planned:** volumes up to 1 TiB (v1.1); replicated volumes beyond the preview; export of a snapshot to another object store, and
   import from it; `volume fork` and `volume move` commands.
 
 ## Agent workspace disks: chunk lifecycle
@@ -254,9 +248,9 @@ Secrets first ([quickstart](docs/quickstart-kubernetes.md)).
   control broker, which is not done.
 - Crash-restart recovery of a ublk server. A crashed server fails closed.
 - Multi-replica workspaces combined with chunk snapshots.
-- The `smartwal` engine, which is experimental: no rollback for a torn
-  in-place overwrite, no per-block CRC once its ring record recycles, open
-  handling of a corrupted committed record, and no chunk snapshots.
+- The experimental engines `smartwal` and `parallel-walstore`: removed in
+  v1.1; their volumes are refused (copy the data to a walstore volume with
+  v1.0.x first).
 - Kubernetes: backup and restore, a production operator, automatic failback
   or cleanup, upgrade execution, broad compatibility, and more: see
   [what you should not expect yet](docs/kubernetes-status.md#what-you-should-not-expect-yet).

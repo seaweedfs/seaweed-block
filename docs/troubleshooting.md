@@ -1,6 +1,6 @@
 # Troubleshooting
 
-**Coming in v1.0.1 (on `main`, not in v1.0.0).** `cluster.check` in `sw-block shell` runs the checks below in the order a start-up fails and prints
+`cluster.check` in `sw-block shell` runs the checks below in the order a start-up fails and prints
 one line per check: `ok`, `FAIL`, `not checked here` or `not applicable`. A `FAIL` line names its section on this page. Each section
 begins with the same one-sentence cure the command prints, then says what you see and how to fix it.
 
@@ -130,8 +130,13 @@ than one 5-minute request is retried by the schedule.
 prove a new failure, so read the holder's log. Off the host: `not checked here: run on <server_id>`. On a
 local-engine volume: `not applicable: no chunk store`.
 
-**Fix:** a retryable code (`remote_unavailable`) clears when SeaweedFS answers again; keep free capacity in
-SeaweedFS. See [recovery point and sync policy](operator-guide.md#recovery-point-and-sync-policy).
+**Fix:** the holder's `Chunk.Stats.LastCutFailure` names the last failed cut, whatever requested it, with its `Code`
+and `Cause`; the holder logs one `cuts failing` WARN each time the code changes. `remote_full`: SeaweedFS has no
+writable volume and no free volume slot; add capacity (see [size a host](operator-guide.md#size-a-host)), and cuts
+resume on their next retry. A full store behind a follower master, or a master with volume growth disabled, still
+answers `remote_unavailable`: check SeaweedFS's free volume count too. A retryable `remote_unavailable` clears when
+SeaweedFS answers again. `remote_unavailable` also follows a request that ran out of its own 5-minute bound while SeaweedFS was
+still answering (a long first cut); rerun it: the work already done is kept. See [recovery point and sync policy](operator-guide.md#recovery-point-and-sync-policy).
 
 ## volume.cleaning
 

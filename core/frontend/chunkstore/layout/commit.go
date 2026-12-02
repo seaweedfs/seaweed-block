@@ -55,6 +55,27 @@ type CommitRequest struct {
 	// lookups unless ObjectsChecked), so no attempt of the commit rebuilds
 	// it. The caller keys it to exactly this request.
 	Plan *CommitPlan
+	// Delta, when set, is the commit by change: Prev and Next are unused,
+	// and the plan builds and checks only the changed shards and the root.
+	Delta *CommitDelta
+	// ManifestBytes, when set, is the size of the committed root's manifest
+	// (the root and every segment it names): HEAD's CurrentBytes after the
+	// commit, and the named snapshot's size. nil writes neither (unknown).
+	ManifestBytes *uint64
+	// V11: the commit writes a v1.1 HEAD. HEAD is then version 1 whether or
+	// not ManifestBytes is known (an upgraded volume's first commit by change
+	// does not know it).
+	V11 bool
+}
+
+// CommitDelta is a commit by change (cost table K3): HEAD's current root,
+// the previous segment of every changed shard it names, and the changes.
+// Base is nil only when HEAD has no current root (BaseRoot is then empty).
+type CommitDelta struct {
+	Base     *RootName
+	BaseRoot Root
+	Prev     map[uint64]Segment // by shard; only the changed shards Base names
+	Changes  map[uint64]*Ref    // by chunk index; nil = the index reads as zeros
 }
 
 // CommitRoot is the root a commit of next names.
@@ -140,7 +161,20 @@ func (h Head) Commit(me HolderID, session string, root RootName, position uint64
 			if err := meta.check(snapshot); err != nil {
 				return Head{}, false, err
 			}
-			next.Snapshots[snapshot] = Snapshot{Root: root, Position: position, Meta: meta.clone()}
+			meta = meta.clone()
+			if meta.Operation != nil {
+				meta.Operation.Generation = h.Gen + 1
+				meta.Operation.Epoch = h.Epoch
+				next.Version = 1
+			}
+			var publishingGen uint64
+			if next.Version == HeadVersion1 {
+				if h.Gen == ^uint64(0) {
+					return Head{}, false, ErrHeadGenerationExhausted
+				}
+				publishingGen = h.Gen + 1
+			}
+			next.Snapshots[snapshot] = Snapshot{Root: root, Position: position, Gen: publishingGen, Meta: meta}
 		}
 	}
 	rn := root
@@ -158,6 +192,7 @@ func (h Head) Commit(me HolderID, session string, root RootName, position uint64
 // request, outside the conditional HEAD update, so that update's step does no
 // work that grows with the chunk count, on any attempt.
 type CommitPlan struct {
+	rootObj   Root // a commit by change's new root (PrepareRootDelta writes it)
 	root      RootName
 	segs      map[SegName][]byte
 	base      RootName
@@ -179,6 +214,9 @@ type changedOwner struct {
 // the objects to look up (RunCommitPlanned refuses an unchecked request
 // without them).
 func PlanCommit(vol string, req CommitRequest, lookups bool) (CommitPlan, error) {
+	if req.Delta != nil {
+		return planDelta(vol, *req.Delta, lookups)
+	}
 	root, segs, err := rootOf(req.Next)
 	if err != nil {
 		return CommitPlan{}, err
@@ -229,8 +267,93 @@ func PlanCommit(vol string, req CommitRequest, lookups bool) (CommitPlan, error)
 	return p, nil
 }
 
+// planDelta is PlanCommit of a commit by change. Its work grows with the
+// change: it builds the changed shards' segments and the root
+// (BuildDelta), and its lookups are the new chunks of this volume, the new
+// segments and the root. An unchanged segment is not looked up: its name is
+// in HEAD's current root, as an unchanged chunk's is (newOwn).
+func planDelta(vol string, d CommitDelta, lookups bool) (CommitPlan, error) {
+	if d.Base == nil && len(d.BaseRoot.Segments) > 0 {
+		return CommitPlan{}, fmt.Errorf("%w: a base root without its name", ErrMalformed)
+	}
+	if d.Base != nil {
+		bn, _, err := NameRoot(d.BaseRoot)
+		if err != nil {
+			return CommitPlan{}, err
+		}
+		if bn != *d.Base {
+			return CommitPlan{}, fmt.Errorf("%w: base root %s does not hash to its name %s", ErrMalformed, bn, *d.Base)
+		}
+	}
+	root, segs, err := BuildDelta(d.BaseRoot, d.Prev, d.Changes)
+	if err != nil {
+		return CommitPlan{}, err
+	}
+	rn, _, err := NameRoot(root)
+	if err != nil {
+		return CommitPlan{}, err
+	}
+	p := CommitPlan{rootObj: root, root: rn, segs: segs, prevEmpty: d.Base == nil, lookups: lookups}
+	if d.Base != nil {
+		p.base = *d.Base
+	}
+	type key struct {
+		owner string
+		id    VolumeID
+	}
+	first := map[key]uint64{}
+	var own []uint64
+	for i, r := range d.Changes {
+		if r == nil {
+			continue
+		}
+		if was, ok := d.Prev[Shard(i)].Chunks[i]; ok && was == *r {
+			continue
+		}
+		k := key{r.Owner, r.OwnerID}
+		if at, ok := first[k]; !ok || i < at {
+			first[k] = i
+		}
+		if r.Owner == vol {
+			own = append(own, i)
+		}
+	}
+	for k, at := range first {
+		p.owners = append(p.owners, changedOwner{owner: k.owner, id: k.id, first: at})
+	}
+	sort.Slice(p.owners, func(a, b int) bool { return p.owners[a].first < p.owners[b].first })
+	if lookups {
+		sort.Slice(own, func(a, b int) bool { return own[a] < own[b] })
+		for _, i := range own {
+			p.rels = append(p.rels, d.Changes[i].Chunk.Path())
+		}
+		names := make([]SegName, 0, len(segs))
+		for n := range segs {
+			names = append(names, n)
+		}
+		sort.Slice(names, func(a, b int) bool { return names[a].Shard < names[b].Shard })
+		for _, n := range names {
+			p.rels = append(p.rels, n.Path())
+		}
+		p.rels = append(p.rels, rn.Path())
+	}
+	return p, nil
+}
+
 // Root is the root the planned commit names.
 func (p CommitPlan) Root() RootName { return p.root }
+
+// Segments are the segments the planned commit writes before its root, by
+// name: every segment of the new root (a full commit), or only the changed
+// shards' new ones (a commit by change).
+func (p CommitPlan) Segments() map[SegName][]byte { return p.segs }
+
+// RootObject is a commit by change's new root (empty for a full commit,
+// whose root PrepareRoot builds from the manifest).
+func (p CommitPlan) RootObject() Root { return p.rootObj }
+
+// Lookups are the objects the planned commit looks up, in order.
+func (p CommitPlan) Lookups() []string { return p.rels }
 
 // foreignAt returns an index of next holding another volume's chunk that
 // prev does not hold at that index (the smallest, for a stable refusal),
@@ -248,6 +371,16 @@ func (p CommitPlan) foreignAt(vol string, id VolumeID) (uint64, bool) {
 	return 0, false
 }
 
+// ownerAt is the owner of the changed entries whose smallest index is i.
+func (p CommitPlan) ownerAt(i uint64) string {
+	for _, o := range p.owners {
+		if o.first == i {
+			return o.owner
+		}
+	}
+	return ""
+}
+
 // RunCommit checks that every object the new root reaches is written by
 // this session and unmarked (the new chunks of this volume against HEAD's
 // current root, every segment, the root: see EnsureObject), then commits
@@ -263,7 +396,7 @@ func RunCommit(ctx context.Context, st HeadStore, os ObjectStore, vol string, me
 		return Head{}, err
 	}
 	return runTransition(ctx, st, cause, func(h Head) (Head, bool, error) {
-		return commitChecked(ctx, h, os, vol, me, req, plan, !req.ObjectsChecked)
+		return commitChecked(ctx, h, os, vol, me, req, plan, !req.ObjectsChecked, false)
 	})
 }
 
@@ -284,20 +417,30 @@ func (req CommitRequest) planned(vol string, lookups bool) (CommitPlan, error) {
 // its last upload, with the caller's budget rather than the HEAD update's:
 // no cleaning can begin while the session is open, so what it found holds
 // until that session's commit. A commit already applied passes.
+//
+// It adopts what an earlier session of this volume wrote: an object present
+// under its name, of h's volume, but stamped by another session or marked,
+// is re-stamped to req.Session by one conditional update (as EnsureObject
+// reuses an object it finds), so a cut whose upload outlived its session
+// (a request that ran out of time and aborted it) commits it without
+// sending it again. The name is the content's hash and an entry exists only
+// once complete, so the bytes are the ones the commit names. An object of
+// another volume, or absent, is refused as before.
 func CheckCommitObjects(ctx context.Context, h Head, os ObjectStore, vol string, me HolderID, req CommitRequest) error {
 	plan, err := req.planned(vol, true)
 	if err != nil {
 		return err
 	}
-	_, _, err = commitChecked(ctx, h, os, vol, me, req, plan, true)
+	_, _, err = commitChecked(ctx, h, os, vol, me, req, plan, true, true)
 	return err
 }
 
 // commitChecked is the commit of req against h after its checks; lookups
 // says whether the object lookups run. Apart from those lookups, its work
 // does not grow with the chunk count: everything computed from the request
-// alone is in plan.
-func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me HolderID, req CommitRequest, plan CommitPlan, lookups bool) (Head, bool, error) {
+// alone is in plan. adopt re-stamps this volume's objects written by another
+// session (CheckCommitObjects only; never inside the HEAD step).
+func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me HolderID, req CommitRequest, plan CommitPlan, lookups, adopt bool) (Head, bool, error) {
 	if next, changed, err := h.Commit(me, req.Session, plan.root, req.Position, req.Snapshot, req.Meta, req.State); err != nil || !changed {
 		return next, changed, err // refused, or already applied: no lookups
 	}
@@ -313,7 +456,7 @@ func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me H
 		return Head{}, false, ErrStaleBase
 	}
 	if i, ok := plan.foreignAt(vol, h.VolumeID); ok {
-		return Head{}, false, fmt.Errorf("%w: index %d names %s's chunk", ErrForeignRefAdded, i, req.Next[i].Owner)
+		return Head{}, false, fmt.Errorf("%w: index %d names %s's chunk", ErrForeignRefAdded, i, plan.ownerAt(i))
 	}
 	if lookups {
 		// A commit that was not checked first looks up every new chunk here,
@@ -321,11 +464,32 @@ func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me H
 		// volume. Every production commit is checked first (fixed-limits
 		// table, the unchecked-commit row, and its caller guard); a new
 		// caller must check first too.
-		if err := allOwnedBySession(ctx, os, plan.rels, req.Session); err != nil {
+		if err := allOwnedBySession(ctx, os, plan.rels, req.Session, h.VolumeID, adopt); err != nil {
 			return Head{}, false, err
 		}
 	}
-	return h.Commit(me, req.Session, plan.root, req.Position, req.Snapshot, req.Meta, req.State)
+	next, changed, err := h.Commit(me, req.Session, plan.root, req.Position, req.Snapshot, req.Meta, req.State)
+	if err == nil && changed {
+		next = next.withManifestBytes(req.Snapshot, req.ManifestBytes, req.V11)
+	}
+	return next, changed, err
+}
+
+// withManifestBytes records the committed root's manifest size: HEAD's
+// CurrentBytes (nil: unknown, also when an earlier commit knew it), and the
+// size of the snapshot this commit named, written once. A v1.1 commit (v11)
+// writes HEAD version 1, the size known or not; a size is a v1.1 field.
+func (h Head) withManifestBytes(snapshot string, size *uint64, v11 bool) Head {
+	h = h.clone() // the snapshot map is shared with the HEAD it came from
+	if (v11 || size != nil) && h.Version < HeadVersion1 {
+		h.Version = HeadVersion1
+	}
+	h.CurrentBytes = cloneSize(size)
+	if s, ok := h.Snapshots[snapshot]; snapshot != "" && ok && s.ManifestBytes == nil {
+		s.ManifestBytes = cloneSize(size)
+		h.Snapshots[snapshot] = s
+	}
+	return h
 }
 
 // commitVerifyParallel bounds the object lookups one commit runs at once.
@@ -335,14 +499,16 @@ func commitChecked(ctx context.Context, h Head, os ObjectStore, vol string, me H
 const commitVerifyParallel = 32
 
 // allOwnedBySession checks that every rel exists, is written by session and
-// is unmarked, with at most commitVerifyParallel lookups in flight. It is
+// is unmarked (with adopt, after re-stamping one of volume written by
+// another session or marked: ownedOrAdopted), with at most
+// commitVerifyParallel lookups in flight. It is
 // all-or-nothing, like a serial check: the first failing rel in rels order
 // decides the error (a lookup error before a "not prepared"), so the result
 // does not depend on which lookup finished first. Once any lookup fails no
 // new one starts: lookups start in rels order, so every rel before a failure
 // has already started and is waited for, and the first failure in order is
 // still the one reported.
-func allOwnedBySession(ctx context.Context, os ObjectStore, rels []string, session string) error {
+func allOwnedBySession(ctx context.Context, os ObjectStore, rels []string, session string, volume VolumeID, adopt bool) error {
 	type outcome struct {
 		done bool
 		ok   bool
@@ -362,7 +528,13 @@ func allOwnedBySession(ctx context.Context, os ObjectStore, rels []string, sessi
 		go func(i int, rel string) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			ok, err := ownedBySession(ctx, os, rel, session)
+			var ok bool
+			var err error
+			if adopt {
+				ok, err = ownedOrAdopted(ctx, os, rel, session, volume)
+			} else {
+				ok, err = ownedBySession(ctx, os, rel, session)
+			}
 			got[i] = outcome{done: true, ok: ok, err: err}
 			if err != nil || !ok {
 				failed.Store(true)
@@ -388,6 +560,10 @@ func allOwnedBySession(ctx context.Context, os ObjectStore, rels []string, sessi
 }
 
 func (m SnapshotMeta) clone() SnapshotMeta {
+	if m.Operation != nil {
+		copy := *m.Operation
+		m.Operation = &copy
+	}
 	if m.Labels != nil {
 		l := make(map[string]string, len(m.Labels))
 		for k, v := range m.Labels {

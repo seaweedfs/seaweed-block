@@ -58,6 +58,11 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 		if err != nil {
 			return err
 		}
+		work := cutObservation(ctx)
+		if work != nil {
+			work.compared.Add(1)
+			work.progressed()
+		}
 		ref, had := head.Chunks[c.idx]
 		if !c.zero && !(had && ref.SHA256 == c.sum && !l.owning(c.idx)) {
 			c.key, c.size = l.keyFor(c.idx, c.sum, keys[i]), len(c.data)
@@ -69,7 +74,22 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 				return fmt.Errorf("storage: capture upload: %w", errors.Join(errChunkRemoteUnavailable, errCutUpload, err))
 			}
 		}
+		if work != nil {
+			if c.key != "" {
+				work.uploaded.Add(1)
+			}
+			if staging {
+				work.staged.Add(1)
+			}
+			if c.key != "" || staging {
+				work.progressed()
+			}
+		}
 		l.rememberPayload(c, head.Gen, staging)
+		l.markEqualNow(c, head)
+		if hook := l.testAfterCompareHook; hook != nil {
+			hook(c.idx)
+		}
 		c.data = nil
 		out[i] = c
 		return nil
@@ -78,6 +98,26 @@ func (l *chunkLayerImpl) streamCutPayloads(ctx context.Context, batch []uint64, 
 		return nil, err
 	}
 	return out, nil
+}
+
+// markEqualNow records a captured chunk that compared equal to HEAD as a
+// clean mark as soon as it is compared, at the version its read captured
+// and only while the chunk still has it, so a cut that runs out of time
+// keeps every chunk it finished comparing and the next request continues
+// from there (the same mark the cut records for all of them after the
+// compare loop).
+func (l *chunkLayerImpl) markEqualNow(c capturedChunk, head chunkHead) {
+	if sh := l.shadow; sh != nil {
+		sh.hashed(c, func() uint64 { return l.chunkVersion(c.idx) }, head)
+	}
+	ref, had := head.Chunks[c.idx]
+	if (c.zero && !had) || unchangedFromHead(c, ref, had) {
+		l.stMu.Lock()
+		if l.chunkVersion(c.idx) == c.version {
+			l.filledClean[c.idx] = filledMark{version: c.version, ref: ref}
+		}
+		l.stMu.Unlock()
+	}
 }
 
 func (l *chunkLayerImpl) stagePayloadRound(ctx context.Context, batch []uint64, versions map[uint64]uint64, head chunkHead, st *chunkCutStats) (map[uint64]stagedChunk, error) {

@@ -135,6 +135,7 @@ configurations and the counterexamples.
 | `FrozenDetachBudget.tla` | `cfg/FrozenDetachBudget.cfg` | one externally frozen attempt; time in tenths of a second | 439 | physical latency; the external controller's re-freeze limit; fencing and CAS races during the cut |
 | `GCClockSkew.tla` | `GCClockSkew_safe.cfg` | G=3, S=1, Q=1, Born=10, MaxT=17 | 96 | the root scan, copy settlement and higher-epoch guards; clocks outside the configured skew |
 | `GCDeleteProgress.tla` | `GCDeleteProgress_safe.cfg` | three ordered candidates, the first DELETE rejected | 4 | root and epoch admission; elapsed coverage; persistence |
+| `HostTickets.tla` | `cfg/HostTickets_safe_big_safety.cfg` | N=4 processes, MaxGen=2 tickets each, Faults=2 (deaths or stalls, the probe included), one urgent episode, one normal slot; false skips of a live head are modelled; invariants SingleHolder, OrderedAdmission, NoLostTicket, UrgentNotRefused (the temporal BoundedWait and UrgentNotBlocked are checked complete in `cfg/HostTickets_safe.cfg`, N=3, 1 fault: 178,200 states) | 26,577,796 | a stalled slot holder (the supervisor premise); the time length of T_skip and of the urgent bounded wait; pacing; more than one normal slot |
 | `HeadReopenBelt.tla` | `cfg/HeadReopenBelt.cfg` | one HEAD, one old server-held CAS, one reopen, one new acknowledged image, one nonempty base | 12 | storage I/O and durability; WAL recovery; an empty root with a delayed first exclusive create |
 | `PlainDetach.tla` | `cfg/PlainDetach.cfg` | up to two I/O readers, frontend close | 10 | HEAD publication; authority; physical I/O; wall-clock bounds; failure settlement |
 | `PlainSealReplay.tla` | `cfg/PlainSealReplay.cfg` | one seal request, process memory kept or lost, seven read observations of HEAD | 42 | the controller's pending record and its boot refusal; the hand-over; RPC delivery |
@@ -691,3 +692,25 @@ The provider dispatch control `TestPlainSealReplayDuringDeferredAuthorityStartup
 sets Healthy=false before RecoverVolume, witnesses the no-layer authority wait,
 and checks fresh proof replay without CAS or enabling cuts. This is native
 integration coverage of the existing RemoteProof transition; the model is unchanged.
+
+
+### Immutable list publication and continuation
+
+[PageChain](pagechain/PageChain.tla) refines an immutable two-page list behind
+a conditional HEAD cursor. Recorded run input SHA-256:
+`1c8d9ad20ae1f27b90b2d3f759229e64501f6fdb4321ef5cbe340841e00feca8`.
+The committed copy removes an internal provenance name from a comment; its
+LF-normalized SHA-256 is `ab298e07298d84fe326cb0d1d8626b4bcd479ea5c8be9b15fbab5f22922d6d9b`. Executable model statements and
+configurations are unchanged. The recorded Linux run passed safe_chain (150,260
+states), seven must-violate mutations and four reachability witnesses;
+coverage exit 0. This records the model owner's run, not a rerun by this PR.
+Configurations and expected results are committed in `pagechain/cfg`.
+Trace: [model to code](pagechain/model-code-trace.tsv), keyed to the committed
+`safe_chain`, `mut_*` and `wit_*` configurations.
+
+The model abstracts effect execution as idempotent completion and relies on
+conditional HEAD and object writes. The Go adapter/consumer controls are a
+separate refinement obligation: full volume identity, hash/context checking,
+read bounds, session exclusion, and the original mark/delete guards remain.
+Producer driver activation and final queue layout are not claimed by this
+integration; its new protocol rows remain dormant.

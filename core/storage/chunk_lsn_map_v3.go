@@ -14,8 +14,16 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
+	"sync/atomic"
+	"time"
+	"unsafe"
 )
+
+const chunkMapEntryMemoryBytes = uint64(unsafe.Sizeof(chunkLSNEntryV3{}))
+const mapEntryNodeMemoryBytes = uint64(unsafe.Sizeof(mapEntryNode{}))
+const mapEntryBranchMemoryBytes = uint64(unsafe.Sizeof([mapEntryFanout]*mapEntryNode{}))
 
 const mapPageDomainV3 = "swblock:chunk-map:page:v1\x00"
 const mapRootDomainV3 = "swblock:chunk-map:root:v1\x00"
@@ -25,6 +33,7 @@ var ErrMapInvalid = errors.New("storage: v3 chunk map invalid")
 type chunkLSNEntryV3 struct {
 	LSN     uint64
 	Unknown bool
+	Local   *chunkLocalBits // immutable; nil means legacy coverage is unavailable
 }
 type mapPageRefV3 struct {
 	Offset uint64
@@ -42,12 +51,31 @@ func mapShapeForV3(d descriptorV3, cb uint64) (mapShapeV3, error) {
 	if nb%cb != 0 {
 		s.chunks++
 	}
-	s.pages = s.chunks / 250
-	if s.chunks%250 != 0 {
-		s.pages++
+	if d.MapFormatID == mapFormatIDCoverage {
+		width, err := coverageEntryBytes(cb)
+		if err != nil || s.chunks > counterMaxV3/width {
+			return s, ErrMapInvalid
+		}
+		size := s.chunks * width
+		s.pages = size / coveragePagePayload
+		if size%coveragePagePayload != 0 {
+			s.pages++
+		}
+	} else {
+		s.pages = s.chunks / 250
+		if s.chunks%250 != 0 {
+			s.pages++
+		}
 	}
 	if s.pages == 0 || s.pages > (counterMaxV3-120)/40 {
 		return s, ErrCounterExhausted
+	}
+	if d.MapFormatID == mapFormatIDCoverage {
+		s.raw, s.aligned = 4096, 4096
+		if !coverageShapeAdmitted(s, cb) {
+			return s, ErrMapInvalid
+		}
+		return s, nil
 	}
 	s.raw = 120 + 40*s.pages
 	if s.raw > uint64(math.MaxInt64)-4095 {
@@ -112,7 +140,7 @@ func encodeMapRootV3(d descriptorV3, g, cb, C uint64, refs []mapPageRefV3) ([]by
 	b := make([]byte, int(s.aligned))
 	copy(b, "CLR3")
 	le := binary.LittleEndian
-	le.PutUint16(b[4:], 1)
+	le.PutUint16(b[4:], uint16(d.MapFormatID))
 	copy(b[8:], d.UUID[:])
 	copy(b[24:], d.MapLineage[:])
 	le.PutUint64(b[40:], g)
@@ -147,6 +175,10 @@ func mapReadAtV3(f *os.File, off, n, size uint64) ([]byte, error) {
 // readChunkLSNMapV3 checks the descriptor tuple and every immutable dependency
 // before returning any entries. No corrupt root is treated as an empty map.
 func readChunkLSNMapV3(f *os.File, d descriptorV3, cb uint64) ([]chunkLSNEntryV3, []mapPageRefV3, error) {
+	return readChunkLSNMapV3Progress(f, d, cb, nil)
+}
+
+func readChunkLSNMapV3Progress(f *os.File, d descriptorV3, cb uint64, progress *recoveryReporter, metadata ...*coverageMapMetadata) ([]chunkLSNEntryV3, []mapPageRefV3, error) {
 	s, e := mapShapeForV3(d, cb)
 	if e != nil {
 		return nil, nil, e
@@ -155,7 +187,7 @@ func readChunkLSNMapV3(f *os.File, d descriptorV3, cb uint64) ([]chunkLSNEntryV3
 		return nil, nil, ErrMapInvalid
 	}
 	// Reject an impossible entry allocation before root allocation or file I/O.
-	if s.chunks > uint64(int(^uint(0)>>1))/16 {
+	if s.chunks > uint64(int(^uint(0)>>1))/chunkMapEntryMemoryBytes {
 		return nil, nil, ErrMapInvalid
 	}
 	info, e := f.Stat()
@@ -171,7 +203,7 @@ func readChunkLSNMapV3(f *os.File, d descriptorV3, cb uint64) ([]chunkLSNEntryV3
 		return nil, nil, e
 	}
 	le := binary.LittleEndian
-	if string(b[:4]) != "CLR3" || le.Uint16(b[4:]) != 1 || le.Uint16(b[6:]) != 0 || !bytes.Equal(b[8:24], d.UUID[:]) || !bytes.Equal(b[24:40], d.MapLineage[:]) || le.Uint64(b[40:]) != d.MapGeneration || d.MapGeneration == 0 || le.Uint64(b[48:]) != s.chunks || le.Uint64(b[56:]) != cb || le.Uint64(b[64:]) != d.MapCoveredCheckpoint || le.Uint64(b[72:]) != s.pages || le.Uint64(b[80:]) != s.raw || d.MapFormatID != 1 {
+	if string(b[:4]) != "CLR3" || le.Uint16(b[4:]) != uint16(d.MapFormatID) || le.Uint16(b[6:]) != mapRootLevelV3(d, s.pages) || !bytes.Equal(b[8:24], d.UUID[:]) || !bytes.Equal(b[24:40], d.MapLineage[:]) || le.Uint64(b[40:]) != d.MapGeneration || d.MapGeneration == 0 || le.Uint64(b[48:]) != s.chunks || le.Uint64(b[56:]) != cb || le.Uint64(b[64:]) != d.MapCoveredCheckpoint || le.Uint64(b[72:]) != s.pages || le.Uint64(b[80:]) != s.raw || (d.MapFormatID != mapFormatIDV1 && d.MapFormatID != mapFormatIDCoverage) {
 		return nil, nil, ErrMapInvalid
 	}
 	hash := mapDigestV3(mapRootDomainV3, b[:s.raw-32])
@@ -180,8 +212,14 @@ func readChunkLSNMapV3(f *os.File, d descriptorV3, cb uint64) ([]chunkLSNEntryV3
 	}
 	// Root is file-bounded before page and entry allocations; every page needs
 	// 4096 distinct bytes. Reject impossible geometry before allocating entries.
-	if s.pages > size/4096 {
+	if d.MapFormatID != mapFormatIDCoverage && s.pages > size/4096 {
 		return nil, nil, ErrMapInvalid
+	}
+	if d.MapFormatID == mapFormatIDCoverage {
+		if len(metadata) != 0 {
+			metadata[0].zeroPosition = le.Uint64(b[88:])
+		}
+		return readCoverageMapPagesV3(f, d, cb, s, b, size, progress)
 	}
 	entries := make([]chunkLSNEntryV3, 0, int(s.chunks))
 	refs := make([]mapPageRefV3, 0, int(s.pages))
@@ -213,6 +251,9 @@ func readChunkLSNMapV3(f *os.File, d descriptorV3, cb uint64) ([]chunkLSNEntryV3
 			entries = append(entries, chunkLSNEntryV3{LSN: lsn, Unknown: q[8] == 1})
 		}
 		refs = append(refs, r)
+		if progress != nil {
+			progress.advance(count)
+		}
 	}
 	return entries, refs, nil
 }
@@ -221,12 +262,15 @@ type chunkMapCandidateV3 struct {
 	owner                           *chunkLSNMapV3
 	generation, covered, rootOffset uint64
 	hash                            [32]byte
-	refs                            []mapPageRefV3
-	entries                         []chunkLSNEntryV3
+	refs                            mapRefSnapshot
+	entries                         mapEntrySnapshot
+	phases                          MapCheckpointPhases
+	format                          uint32
+	zeroPosition                    uint64
 }
 
 func (c *chunkMapCandidateV3) descriptor(d descriptorV3) descriptorV3 {
-	d.MapFormatID = 1
+	d.MapFormatID = c.formatID()
 	d.MapGeneration = c.generation
 	d.MapCoveredCheckpoint = c.covered
 	d.MapRootLocator = c.rootOffset
@@ -235,6 +279,8 @@ func (c *chunkMapCandidateV3) descriptor(d descriptorV3) descriptorV3 {
 }
 
 type chunkLSNMapV3 struct {
+	steps            *checkpointSteps // the store's checkpoint step timing (nil: none)
+	lastCheckpoint   atomic.Pointer[MapCheckpointPhases]
 	mu               sync.Mutex
 	fd               *os.File
 	identity         descriptorV3
@@ -255,6 +301,7 @@ type chunkLSNMapV3 struct {
 func (m *chunkLSNMapV3) initLiveV3() {
 	m.live.roots = map[mapRootKeyV3]mapRootExtentsV3{}
 	m.live.inflight = map[mapRootKeyV3]bool{}
+	m.live.pins = newMapExtentPins()
 }
 
 func createChunkLSNMapV3(path string, d descriptorV3, cb uint64) (*chunkLSNMapV3, error) {
@@ -285,14 +332,18 @@ func createChunkLSNMapV3(path string, d descriptorV3, cb uint64) (*chunkLSNMapV3
 // Open validates the selected generation before permitting any append. The
 // caller must also validate the fallback descriptor before serving/retiring.
 func openChunkLSNMapV3(path string, d descriptorV3, cb uint64) (*chunkLSNMapV3, *chunkMapCandidateV3, error) {
+	return openChunkLSNMapV3Progress(path, d, cb, nil)
+}
+
+func openChunkLSNMapV3Progress(path string, d descriptorV3, cb uint64, progress *recoveryReporter) (*chunkLSNMapV3, *chunkMapCandidateV3, error) {
 	f, e := os.OpenFile(path, os.O_RDWR, 0)
 	if e != nil {
 		return nil, nil, e
 	}
-	es, refs, e := readChunkLSNMapV3(f, d, cb)
+	var metadata coverageMapMetadata
+	es, refs, e := readChunkLSNMapV3Progress(f, d, cb, progress, &metadata)
 	if e != nil {
-		f.Close()
-		return nil, nil, e
+		return nil, nil, errors.Join(e, f.Close())
 	}
 	m := &chunkLSNMapV3{fd: f, identity: d, chunkBlocks: cb, lastGeneration: d.MapGeneration}
 	m.initLiveV3()
@@ -301,10 +352,12 @@ func openChunkLSNMapV3(path string, d descriptorV3, cb uint64) (*chunkLSNMapV3, 
 	}
 	if info, e := f.Stat(); e == nil && info.Size() > 0 {
 		m.live.fileBytes.Store(uint64(info.Size()))
+		m.live.pins.syncFileSize(uint64(info.Size()))
 	}
 	m.syncFile = f.Sync
 	m.syncDirectory = func() error { return syncDir(filepath.Dir(path)) }
-	c := &chunkMapCandidateV3{owner: m, generation: d.MapGeneration, covered: d.MapCoveredCheckpoint, rootOffset: d.MapRootLocator, hash: d.MapRootHash, refs: refs, entries: es}
+	selectedRefs := m.live.roots[mapRootKeyV3{d.MapRootLocator, d.MapGeneration}].refs
+	c := &chunkMapCandidateV3{owner: m, generation: d.MapGeneration, covered: d.MapCoveredCheckpoint, rootOffset: d.MapRootLocator, hash: d.MapRootHash, format: d.MapFormatID, zeroPosition: metadata.zeroPosition, refs: selectedRefs, entries: snapshotMapEntries(es, mapEntrySnapshot{})}
 	return m, c, nil
 }
 
@@ -326,6 +379,9 @@ func (m *chunkLSNMapV3) Prepare(g, C uint64, entries []chunkLSNEntryV3, prior *c
 // scheduler is introduced. A candidate known never to reach a slot is
 // released (abandonCandidateV3); an uncertain one stays pinned until reopen.
 func (m *chunkLSNMapV3) prepareNextV3(C uint64, entries []chunkLSNEntryV3, prior *chunkMapCandidateV3) (*chunkMapCandidateV3, error) {
+	return m.prepareNextEntriesV3(C, flatMapEntries(entries), prior)
+}
+func (m *chunkLSNMapV3) prepareNextEntriesV3(C uint64, entries mapEntrySource, prior *chunkMapCandidateV3) (*chunkMapCandidateV3, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.failed != nil {
@@ -334,30 +390,56 @@ func (m *chunkLSNMapV3) prepareNextV3(C uint64, entries []chunkLSNEntryV3, prior
 	if m.lastGeneration >= counterMaxV3 {
 		return nil, ErrCounterExhausted
 	}
-	return m.prepareLockedV3(m.lastGeneration+1, C, entries, prior)
+	return m.prepareEntriesLockedV3(m.lastGeneration+1, C, entries, prior)
 }
-func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, prior *chunkMapCandidateV3) (out *chunkMapCandidateV3, err error) {
+func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, prior *chunkMapCandidateV3, formats ...coverageMapPreparation) (out *chunkMapCandidateV3, err error) {
+	return m.prepareEntriesLockedV3(g, C, flatMapEntries(entries), prior, formats...)
+}
+func (m *chunkLSNMapV3) prepareEntriesLockedV3(g, C uint64, entries mapEntrySource, prior *chunkMapCandidateV3, formats ...coverageMapPreparation) (out *chunkMapCandidateV3, err error) {
+	started := time.Now()
+	phases := MapCheckpointPhases{}
+	defer func() {
+		phases.PrepareNs = time.Since(started).Nanoseconds()
+		if out != nil {
+			out.phases = phases
+		}
+		m.recordCheckpointPhases(phases, err)
+	}()
+
 	if m.failed != nil {
 		return nil, m.failed
 	}
-	s, e := mapShapeForV3(m.identity, m.chunkBlocks)
+	identity := m.identity
+	zeroPosition := uint64(0)
+	if prior != nil {
+		identity.MapFormatID = prior.formatID()
+		zeroPosition = prior.zeroPosition
+	}
+	if len(formats) != 0 {
+		identity.MapFormatID = formats[0].format
+		zeroPosition = formats[0].zeroPosition
+	}
+	s, e := mapShapeForV3(identity, m.chunkBlocks)
 	if e != nil {
 		return nil, e
 	}
 	if g > counterMaxV3 || C > counterMaxV3 {
 		return nil, ErrCounterExhausted
 	}
-	if uint64(len(entries)) != s.chunks || g == 0 || g <= m.lastGeneration {
+	if uint64(entries.len()) != s.chunks || g == 0 || g <= m.lastGeneration {
 		return nil, ErrMapInvalid
 	}
 	if prior != nil && (prior.owner != m || prior.generation >= g) {
 		return nil, ErrMapInvalid
 	}
-	// Validate every entry before any I/O.
-	for _, v := range entries {
-		if v.LSN > counterMaxV3 {
-			return nil, ErrCounterExhausted
-		}
+	previous := mapEntrySnapshot{}
+	if prior != nil {
+		previous = prior.entries
+	}
+	// Untrusted flat inputs validate every entry. An immutable snapshot only
+	// validates pages that differ from its already validated prior.
+	if err := entries.validate(previous); err != nil {
+		return nil, err
 	}
 	info, e := m.fd.Stat()
 	if e != nil {
@@ -370,27 +452,34 @@ func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, 
 	if fileBytes > math.MaxInt64-4095 {
 		return nil, ErrCounterExhausted
 	}
-	// The live set: every page and root extent a live root references.
-	// Roots are only added here (under m.mu); the publisher's report only
-	// removes them, so this snapshot is a superset for the whole prepare.
-	// Every root publisher (the flusher's checkpoint, the chunk layer's
-	// captured-map publication, BASE complete) prepares through here, and a
-	// caller captured prior before this prepare: a publication in between can
-	// have released it (INV-WAL-V3-MAP-PRIOR-LIVE-001). Its pages are reused
-	// only if it is live in the same liveMu section as this snapshot; then its
-	// extents are in `used`, nothing else allocates while m.mu is held, and the
-	// candidate below pins every page it references, the reused ones included.
-	// Otherwise the prepare is refused, not latched, and retried by the caller
-	// from the current root.
+	// Reuse requires a live selected prior in the same liveMu section as
+	// acquiring its pin. Coverage allocation keeps that prior pinned while
+	// reserving fresh pages; both slots and every kept/uncertain candidate
+	// retain their own pins. The bounded legacy path snapshots its live set.
 	if h := m.testBeforeLiveSnapshot; h != nil {
 		h()
 	}
-	live, priorLive := m.liveSnapshotWithPriorV3(prior)
+	var reservation *coverageExtentReservation
+	var used []uint64
+	var liveBytes, keep uint64
+	var priorLive bool
+	if identity.MapFormatID == mapFormatIDCoverage {
+		reservation, liveBytes, keep, priorLive = m.reserveCoverageV3(prior, fileBytes)
+		if reservation != nil {
+			defer reservation.release()
+		}
+	} else {
+		live, ok := m.liveSnapshotWithPriorV3(prior)
+		priorLive = ok
+		used, liveBytes = usedPagesV3(live)
+		if len(used) > 0 {
+			keep = (used[len(used)-1] + 1) * 4096
+		}
+	}
 	if !priorLive {
 		m.live.priorRefused.Add(1)
 		return nil, mapCoverageRefusal("prior_released")
 	}
-	used, liveBytes := usedPagesV3(live)
 	defer func() {
 		if err != nil {
 			m.failed = err
@@ -403,26 +492,43 @@ func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, 
 	// live bytes. Nothing at or below the highest live page is touched, so
 	// a root the fallback slot names stays readable.
 	if liveBytes > 0 && fileBytes > 4*liveBytes {
-		keep := (used[len(used)-1] + 1) * 4096
 		if keep < fileBytes {
 			if e := m.fd.Truncate(int64(keep)); e != nil {
 				return nil, e
 			}
 			fileBytes = keep
+			if reservation != nil {
+				reservation.truncated(keep)
+			} else {
+				m.liveMu.Lock()
+				m.live.pins.syncFileSize(keep)
+				m.liveMu.Unlock()
+			}
 			m.live.fileBytes.Store(keep) // the file is shorter even if the fsync fails
 			m.live.truncations.Add(1)
-			if e := m.syncFile(); e != nil {
+			if e := m.timedSync(); e != nil {
 				return nil, e
 			}
 		}
 	}
-	alloc := newExtentAllocatorV3(used, fileBytes)
+	var alloc *extentAllocatorV3
+	if reservation == nil {
+		alloc = newExtentAllocatorV3(used, fileBytes)
+	}
 	write := func(b []byte) (uint64, error) {
-		at := alloc.alloc(uint64(len(b)+4095) / 4096)
+		phases.WrittenPages += uint64((len(b) + 4095) / 4096)
+		var at uint64
+		if reservation != nil {
+			at = reservation.alloc(uint64(len(b)))
+		} else {
+			at = alloc.alloc(uint64(len(b)+4095) / 4096)
+		}
 		if uint64(len(b)) > math.MaxInt64-at {
 			return 0, ErrCounterExhausted
 		}
+		endWrite := m.steps.enter(ckptMapWrite)
 		n, e := m.fd.WriteAt(b, int64(at))
+		endWrite(n)
 		if end := at + uint64(n); end > m.live.fileBytes.Load() {
 			m.live.fileBytes.Store(end) // also on a failed or short write
 		}
@@ -434,37 +540,80 @@ func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, 
 		}
 		return at, nil
 	}
-	refs := make([]mapPageRefV3, s.pages)
-	for j := uint64(0); j < s.pages; j++ {
-		start := j * 250
-		end := min(start+250, s.chunks)
-		same := prior != nil && len(prior.entries) == len(entries)
-		if same {
+	currentEntries := entries.snapshot(previous)
+	refCount := int(s.pages)
+	if identity.MapFormatID == mapFormatIDCoverage {
+		refCount = coverageRefCount(s.pages)
+	}
+	refs := emptyMapRefs(refCount)
+	canReuse := prior != nil && prior.formatID() == identity.MapFormatID && prior.refs.len() == refCount && prior.entries.len() == entries.len() && prior.zeroPosition == zeroPosition
+	changed := make(map[uint64]bool)
+	if canReuse {
+		refs = prior.refs
+		currentEntries.changedRanges(previous, func(start, end int) {
+			phases.ComparedEntryPages++
 			for i := start; i < end; i++ {
-				if prior.entries[i] != entries[i] {
-					same = false
-					break
+				if currentEntries.at(i) == previous.at(i) {
+					continue
+				}
+				if identity.MapFormatID == mapFormatIDCoverage {
+					width, _ := coverageEntryBytes(m.chunkBlocks)
+					for page := uint64(i) * width / coveragePagePayload; page <= (uint64(i+1)*width-1)/coveragePagePayload; page++ {
+						changed[page] = true
+					}
+				} else {
+					changed[uint64(i)/250] = true
 				}
 			}
+		})
+	} else {
+		phases.ComparedEntryPages = uint64((entries.len() + mapEntryLeafSize - 1) / mapEntryLeafSize)
+		for j := uint64(0); j < s.pages; j++ {
+			changed[j] = true
 		}
-		if same {
-			refs[j] = prior.refs[j]
-			continue
+	}
+	pageIndexes := make([]uint64, 0, len(changed))
+	for j := range changed {
+		pageIndexes = append(pageIndexes, j)
+	}
+	slices.Sort(pageIndexes)
+	for _, j := range pageIndexes {
+		start, end := mapPageEntrySpanV3(identity, m.chunkBlocks, j, s.chunks)
+		var p []byte
+		var e error
+		if identity.MapFormatID == mapFormatIDCoverage {
+			p, e = encodeCoverageMapPageSourceV3(identity, g, j, m.chunkBlocks, entries, zeroPosition)
+		} else {
+			if flat, ok := entries.(flatMapEntries); ok {
+				p, e = encodeMapPageV3(identity, g, j, flat[start:end])
+			} else {
+				values := make([]chunkLSNEntryV3, end-start)
+				entries.copyInto(values, int(start))
+				p, e = encodeMapPageV3(identity, g, j, values)
+			}
 		}
-		p, e := encodeMapPageV3(m.identity, g, j, entries[start:end])
 		if e != nil {
 			return nil, e
+		}
+		if identity.MapFormatID == mapFormatIDCoverage && p == nil {
+			refs = refs.with(int(j), mapPageRefV3{})
+			continue
 		}
 		at, e := write(p)
 		if e != nil {
 			return nil, e
 		}
-		refs[j] = mapPageRefV3{Offset: at, Hash: mapDigestV3(mapPageDomainV3, p[:4064])}
+		refs = refs.with(int(j), mapPageRefV3{Offset: at, Hash: mapDigestV3(mapPageDomainV3, p[:4064])})
 	}
-	if e = m.syncFile(); e != nil {
+	if e = m.timedSync(); e != nil {
 		return nil, e
 	}
-	root, e := encodeMapRootV3(m.identity, g, m.chunkBlocks, C, refs)
+	var root []byte
+	if identity.MapFormatID == mapFormatIDCoverage {
+		root, refs, e = encodeChangedCoverageRootV3(identity, g, m.chunkBlocks, C, zeroPosition, s, refs, changed, write)
+	} else {
+		root, e = encodeMapRootV3(identity, g, m.chunkBlocks, C, refs.all())
+	}
 	if e != nil {
 		return nil, e
 	}
@@ -472,23 +621,31 @@ func (m *chunkLSNMapV3) prepareLockedV3(g, C uint64, entries []chunkLSNEntryV3, 
 	if e != nil {
 		return nil, e
 	}
-	if e = m.syncFile(); e != nil {
+	if e = m.timedSync(); e != nil {
 		return nil, e
 	}
 	if e = m.syncDirectory(); e != nil {
 		return nil, e
 	}
 	m.lastGeneration = g
-	out = &chunkMapCandidateV3{owner: m, generation: g, covered: C, rootOffset: at, hash: mapDigestV3(mapRootDomainV3, root[:s.raw-32]), refs: refs, entries: append([]chunkLSNEntryV3(nil), entries...)}
+	out = &chunkMapCandidateV3{owner: m, generation: g, covered: C, rootOffset: at, hash: mapDigestV3(mapRootDomainV3, root[:s.raw-32]), format: identity.MapFormatID, zeroPosition: zeroPosition, refs: refs, entries: currentEntries}
 	// The candidate is live (in flight) until a publication names it or
 	// supersedes it.
-	x := rootExtentsV3(at, s.aligned, refs)
+	x := mapRootExtentsV3{rootOff: at, rootLen: s.aligned, refs: refs}
 	m.liveMu.Lock()
 	k := mapRootKeyV3{at, g}
-	m.live.roots[k] = x
+	m.addRootV3(k, x)
 	m.live.inflight[k] = true
 	m.liveMu.Unlock()
-	m.live.fileBytes.Store(max(alloc.end*4096, fileBytes))
+	if alloc != nil {
+		finalBytes := max(alloc.end*4096, fileBytes)
+		m.live.fileBytes.Store(finalBytes)
+		// A later coverage upgrade uses the same file and incremental allocator.
+		// Legacy growth and tail truncation cannot leave its append frontier stale.
+		m.liveMu.Lock()
+		m.live.pins.syncFileSize(finalBytes)
+		m.liveMu.Unlock()
+	}
 	return out, nil
 }
 func (m *chunkLSNMapV3) Close() error {
@@ -496,4 +653,13 @@ func (m *chunkLSNMapV3) Close() error {
 	defer m.mu.Unlock()
 	m.failed = fmt.Errorf("%w: closed", ErrMapInvalid)
 	return m.fd.Close()
+}
+
+// timedSync is the map file's fsync on the checkpoint path, timed as the
+// checkpoint's map_fsync step.
+func (m *chunkLSNMapV3) timedSync() error {
+	end := m.steps.enter(ckptMapFsync)
+	err := m.syncFile()
+	end(0)
+	return err
 }

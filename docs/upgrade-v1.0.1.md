@@ -40,8 +40,7 @@ During the rest of the upgrade, blockmaster is v1.0.1 while some volume hosts an
 v1.0.0. This mixed state is supported: v1.0.0 holders keep serving, snapshots and restores work, and the commands of
 step 2 run from the v1.0.0 CLI. In it:
 
-- v1.0.1 creates volumes up to 1 TiB. Do not create a volume larger than 256 GiB until every host runs v1.0.1. A v1.0.0 holder of such a volume is not supported: its cut's commit check can run past its time limit, leaving a snapshot's outcome unknown (see
-  [Downgrade](#downgrade)).
+- New volumes stay at most 256 GiB in v1.0.1, as in v1.0.0.
 - A restore's target must be in the cluster spec before the restore: a v1.0.1 blockmaster refuses a target that is
   not, unless its product loop is on (`--lifecycle-product-loop-interval` above 0); the refusal names that flag.
 - `cluster.check` is in the v1.0.1 `sw-block`; since the CLI is upgraded last, run it from a v1.0.1 binary during the
@@ -64,7 +63,12 @@ no move are needed.
 
    The cut needs the volume's `--chunk-control-endpoint`; without it, skip this step. If the cut answers a retryable
    error or an unknown outcome, go on: the restart keeps every acknowledged write in the local WAL either way.
-2. **Replace the binary**, once per host: stage it next to the old one, check it, then rename it over the old one.
+2. **Update the unit, then replace the binary**, once per host. Before installing or switching to the new binary,
+   update each installed blockvolume unit from the matching v1.0.1 shipped unit (preserving local settings), then
+   run `sudo systemctl daemon-reload`. The added `79` in `RestartPreventExitStatus` also works with the old binary
+   (which never exits 79). Do this first so even an unplanned restart during the switch cannot run a new holder
+   under an old restart policy. Leaving an old unit installed restarts a new holder after a recorded revocation,
+   and the no-restart fix is not in effect. Then stage the binary next to the old one, check it, and rename it:
    A rename in the same directory is atomic, so a unit that starts at any moment finds either the old or the new
    binary, never a partial file:
 
@@ -116,10 +120,10 @@ one).
 - Check every volume with the read-only verify:
 
   ```bash
-  sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --all-snapshots --depth data --timeout 30m
+  sw-block ops chunk verify --master MASTER --volume v1 --chunk-filer FILER --depth data --timeout 30m
   ```
 
-  Exit 0 is clean. A snapshot taken before the upgrade restores as before.
+  It checks every named snapshot in turn. Exit 0 is clean. A snapshot taken before the upgrade restores as before.
 - v1.0.0 left the roots and segments of old cuts in place. v1.0.1's cleaning removes them, starting at the next
   `--chunk-maintenance-interval` (hourly by default); each pass logs `maintenance volume=<v> ... planned=N removed=N`
   on the volume's host. A pass is bounded in time and the next one continues, so this can take several passes. Until
@@ -144,6 +148,3 @@ Each step can be repeated, and the procedure resumes at the step that did not fi
 
 Downgrade is not supported and is not a tested procedure. Do not start a v1.0.0 build on a store that v1.0.1 has
 served.
-
-One case is a hazard, not only unsupported: **never let v1.0.0 serve a volume larger than 256 GiB.** The commit check of such a
-volume's cut can run past v1.0.0's time limit, so its snapshots can fail with an unknown outcome.

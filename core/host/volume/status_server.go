@@ -54,7 +54,9 @@ import (
 // The server binds on a caller-supplied addr (":0" for tests);
 // the actual bound addr is available via Addr() after Start.
 type StatusServer struct {
-	view *AdapterProjectionView
+	chunkOwnerMu  sync.Mutex
+	chunkStopping bool
+	view          *AdapterProjectionView
 
 	mu              sync.Mutex
 	ln              net.Listener
@@ -189,6 +191,8 @@ const (
 // adds G9A control-plane vocabulary so operators/tests do not infer
 // replica readiness from authority movement.
 type StatusProjection struct {
+	Degraded       bool   // WAL reclaim stalled for at least five seconds; diagnostic, not an authority or readiness change
+	DegradedReason string `json:",omitempty"`
 	frontend.Projection
 	// Version is the build revision plus modified flag, matching master product_revision.
 	// Unknown provenance does not prove that two builds are equal.
@@ -217,6 +221,10 @@ type StatusProjection struct {
 	// UnhealthyReason is the slot's explicit unhealthy report (#128 rule
 	// 6), the value its heartbeat carries; empty when healthy.
 	UnhealthyReason string `json:",omitempty"`
+	// RecoveryWait names a wait that pauses the recovery_stalled window:
+	// awaiting_authority while the recovered volume waits for master
+	// authority (the master bounds it); empty otherwise.
+	RecoveryWait string `json:",omitempty"`
 	// CatchUp shows a supporting replica's catch-up progress while it is
 	// not yet replica_ready; it is visible without being an alert.
 	CatchUp *CatchUpStatus `json:",omitempty"`
@@ -390,7 +398,10 @@ func (s *StatusServer) Start(addr string) (string, error) {
 	s.addr = ln.Addr().String()
 
 	mux := http.NewServeMux()
+	registerLabHeapProfile(mux)
 	mux.HandleFunc("/status", s.handleStatus)
+	mux.HandleFunc("/metrics", s.handleWALHoldMetrics)
+	mux.HandleFunc("/status/wal-hold", s.handleWALHoldStatus)
 	mux.HandleFunc("/status/peers", s.handleStatusPeers)
 	mux.HandleFunc("/status/durable", s.handleStatusDurable)
 	mux.HandleFunc("/status/nvme", s.handleStatusNVMe)
@@ -430,6 +441,9 @@ func (s *StatusServer) externalAccessAllowed() bool {
 
 // Close gracefully shuts the server down. Idempotent.
 func (s *StatusServer) Close(ctx context.Context) error {
+	if err := s.StopSnapshotOperations(ctx); err != nil {
+		return err
+	}
 	s.mu.Lock()
 	srv := s.srv
 	s.srv = nil
@@ -606,6 +620,10 @@ func (s *StatusServer) statusProjection() StatusProjection {
 		for _, st := range src.DurableStatuses() {
 			if st.VolumeID == p.VolumeID {
 				p.Warnings = append(p.Warnings, st.Warnings...)
+				if st.Degraded {
+					p.Degraded = true
+					p.DegradedReason = "wal_reclaim_stalled"
+				}
 			}
 		}
 		// The frontend readiness rule: the backend's one "may serve" function decides; an
@@ -686,6 +704,7 @@ func (s *StatusServer) authorityProjection() StatusProjection {
 		ReplicationRole:      replicationRole,
 		RoleAdmissionFailure: s.view.roleAdmissionReason(),
 		UnhealthyReason:      s.view.unhealthyReason(),
+		RecoveryWait:         s.view.recoveryWait(),
 	}
 	if warning := s.view.assignmentEndpointWarning(); warning != "" {
 		out.Warnings = append(out.Warnings, warning)
@@ -994,3 +1013,22 @@ func isLoopbackRemote(remote string) bool {
 // frontend.Projection; existing clients can still decode /status into
 // frontend.Projection because json.Decoder ignores unknown fields.
 var _ = StatusProjection{Projection: frontend.Projection{}}
+
+// StopSnapshotOperations cancels and joins the workers before their provider
+// is closed, while leaving the status listener available during the drain.
+// A nil status owner has no borrowed workers.
+func (s *StatusServer) StopSnapshotOperations(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.chunkOwnerMu.Lock()
+	defer s.chunkOwnerMu.Unlock()
+	s.chunkStopping = true
+	s.mu.Lock()
+	ctl := s.chunkControl
+	s.mu.Unlock()
+	if executor, ok := ctl.(snapshotOperationExecutor); ok {
+		return executor.closeSnapshotOperations(ctx)
+	}
+	return nil
+}

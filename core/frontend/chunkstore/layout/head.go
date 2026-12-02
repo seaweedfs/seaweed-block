@@ -3,6 +3,7 @@ package layout
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,10 +46,19 @@ type Dependent struct {
 // that named it (the cut LSN of its image), and the restore targets that
 // still name its chunks, ordered by target id.
 type Snapshot struct {
-	Root       RootName
-	Position   uint64
+	Root     RootName
+	Position uint64
+	// Gen identifies this incarnation of the name: its publishing HEAD
+	// generation, immutable after publication. Zero means legacy, not yet
+	// stamped by a v1.1 writer; it is never a valid delete target.
+	Gen        uint64
 	Meta       SnapshotMeta
 	Dependents []Dependent
+	// ManifestBytes is the size of the snapshot's manifest (its root and
+	// every segment the root names), written once by the commit that named
+	// it. nil: unknown (a snapshot named before the field, or by a commit
+	// that did not know the size); never reported as 0.
+	ManifestBytes *uint64
 }
 
 // The retention classes of a snapshot.
@@ -79,7 +89,20 @@ var ErrHeadTooLarge = errors.New("layout: HEAD above its inline limit")
 // SnapshotMeta is what retention decides from: written once by the commit
 // that creates the name. The times are wall clock and decide policy only;
 // reachability, dependents and removal never read them.
+// SnapshotOperationBinding ties a retained operation instance to the exact
+// publication. Owner is checked at publication; Instance survives readmission.
+type SnapshotOperationBinding struct {
+	ID          string `json:"id"`
+	Instance    string `json:"instance"`
+	Owner       string `json:"owner"`
+	Sequence    uint64 `json:"sequence"`
+	Fingerprint string `json:"fingerprint"`
+	Generation  uint64 `json:"generation"`
+	Epoch       uint64 `json:"epoch"`
+}
+
 type SnapshotMeta struct {
+	Operation *SnapshotOperationBinding
 	CreatedNs int64
 	Class     string // "", ClassSemantic, ClassPinned or ClassScheduled
 	ExpiresNs int64  // pinned until then, when set
@@ -115,6 +138,21 @@ func (m SnapshotMeta) check(name string) error {
 	default:
 		return fmt.Errorf("%w: snapshot %q class %q", ErrMalformed, name, m.Class)
 	}
+	if m.Operation != nil {
+		b := m.Operation
+		owner, err := ParseVolumeID(b.Owner)
+		if err != nil || owner.IsZero() {
+			return fmt.Errorf("%w: invalid operation owner", ErrMalformed)
+		}
+		instance, err := ParseVolumeID(b.Instance)
+		if err != nil || instance.IsZero() || b.ID == "" || len(b.ID) > 128 {
+			return fmt.Errorf("%w: invalid operation binding", ErrMalformed)
+		}
+		fingerprint, err := hex.DecodeString(b.Fingerprint)
+		if err != nil || len(fingerprint) != 32 || b.Sequence == 0 {
+			return fmt.Errorf("%w: invalid operation sequence or fingerprint", ErrMalformed)
+		}
+	}
 	if m.CreatedNs < 0 || m.ExpiresNs < 0 {
 		return fmt.Errorf("%w: snapshot %q has a negative time", ErrMalformed, name)
 	}
@@ -141,6 +179,13 @@ func (m SnapshotMeta) check(name string) error {
 // with the epoch identifies the holder's local data (the holder's name
 // repeats across restarts and same-host moves).
 type Head struct {
+	// List is the single admitted list continuation. A producer must finish
+	// or settle it before publishing another; HEAD stays bounded.
+	List *ListCursor `json:",omitempty"`
+	// Lists reserves three further ProducerSeam slots. This binary preserves
+	// them but never publishes or consumes them. Empty is omitted on write.
+	Lists []ListCursor `json:",omitempty"`
+
 	Gen       uint64
 	VolumeID  VolumeID
 	Epoch     uint64
@@ -151,28 +196,64 @@ type Head struct {
 	Position  uint64
 	Snapshots map[string]Snapshot
 	State     string // StateLive, StateDetached, StateDeleting or StateDeleted
+	// CurrentBytes is the manifest size of Current (its root and every
+	// segment it names), kept by each commit (nil: unknown). A commit by
+	// change updates it from the objects it replaces, with no lookups.
+	CurrentBytes *uint64
+	// Version is HEAD's format version: 0 (absent in the bytes) is the v1.0
+	// format, decoded strictly; HeadVersion1 is v1.1, whose own fields are
+	// all v1.1 fields explicitly. Ext carries only later additive facts. A writer keeps the version and Ext it read.
+	Version int
+	// Ext is a v1.1 HEAD's extension object, kept as raw bytes and written
+	// back verbatim (the ext contract: only additive facts that a writer
+	// keeping them verbatim while it changes the known fields cannot make
+	// wrong; anything an older writer could break bumps Version instead).
+	// Omitted when empty in Head's own JSON (status and CLI output), so a
+	// HEAD without ext reads back without one, never as the bytes null.
+	Ext json.RawMessage `json:",omitempty"`
 }
 
+// HeadVersion1 is the v1.1 HEAD format; MaxHeadVersion the newest this
+// binary reads.
+const (
+	HeadVersion1   = 1
+	MaxHeadVersion = HeadVersion1
+)
+
+// ErrHeadNewerVersion refuses a HEAD written by a newer format version: a
+// binary too old to read it, not damage. It wraps ErrMalformed, so every
+// caller that refuses a malformed HEAD for good (Start among them) refuses
+// this one the same way; its text names the cure.
+var ErrHeadNewerVersion = fmt.Errorf("%w: HEAD written by a newer version: use a newer binary", ErrMalformed)
+
 type headDoc struct {
-	VolumeID  string             `json:"volume_id"`
-	Epoch     uint64             `json:"epoch"`
-	Holder    string             `json:"holder"`
-	ClaimID   string             `json:"claim_id,omitempty"`
-	Activity  Activity           `json:"activity"`
-	Current   string             `json:"current,omitempty"`
-	Position  uint64             `json:"position"`
-	Snapshots map[string]snapDoc `json:"snapshots,omitempty"`
-	State     string             `json:"state,omitempty"`
+	Version      int                `json:"version,omitempty"`
+	VolumeID     string             `json:"volume_id"`
+	Epoch        uint64             `json:"epoch"`
+	Holder       string             `json:"holder"`
+	ClaimID      string             `json:"claim_id,omitempty"`
+	Activity     Activity           `json:"activity"`
+	Current      string             `json:"current,omitempty"`
+	Position     uint64             `json:"position"`
+	Snapshots    map[string]snapDoc `json:"snapshots,omitempty"`
+	State        string             `json:"state,omitempty"`
+	CurrentBytes *uint64            `json:"current_bytes,omitempty"`
+	List         *ListCursor        `json:"list,omitempty"`
+	Lists        []ListCursor       `json:"lists,omitempty"`
+	Ext          json.RawMessage    `json:"ext,omitempty"`
 }
 
 type snapDoc struct {
-	Root       string            `json:"root"`
-	Position   uint64            `json:"position,omitempty"`
-	CreatedNs  int64             `json:"created_ns,omitempty"`
-	Class      string            `json:"class,omitempty"`
-	ExpiresNs  int64             `json:"expires_ns,omitempty"`
-	Labels     map[string]string `json:"labels,omitempty"`
-	Dependents []depDoc          `json:"dependents,omitempty"`
+	Operation     *SnapshotOperationBinding `json:"operation,omitempty"`
+	Root          string                    `json:"root"`
+	Position      uint64                    `json:"position,omitempty"`
+	Gen           *uint64                   `json:"gen,omitempty"`
+	CreatedNs     int64                     `json:"created_ns,omitempty"`
+	Class         string                    `json:"class,omitempty"`
+	ExpiresNs     int64                     `json:"expires_ns,omitempty"`
+	Labels        map[string]string         `json:"labels,omitempty"`
+	Dependents    []depDoc                  `json:"dependents,omitempty"`
+	ManifestBytes *uint64                   `json:"manifest_bytes,omitempty"`
 }
 
 type depDoc struct {
@@ -191,6 +272,40 @@ func validName(field, v string) error {
 	return nil
 }
 
+// checkExt refuses an ext that is not a JSON object in its canonical bytes
+// (what Encode writes: compact, HTML-escaped), or one on a v1.0 HEAD. Ext
+// is carried as raw bytes and written back unchanged, so only canonical
+// bytes round-trip byte for byte.
+func checkExt(version int, ext json.RawMessage) error {
+	if ext == nil {
+		return nil
+	}
+	if version == 0 {
+		return fmt.Errorf("%w: a v1.0 HEAD carries ext", ErrMalformed)
+	}
+	if len(ext) == 0 || ext[0] != '{' || !json.Valid(ext) {
+		return fmt.Errorf("%w: HEAD ext is not a JSON object", ErrMalformed)
+	}
+	if canon, err := json.Marshal(ext); err != nil || !bytes.Equal(canon, ext) {
+		return fmt.Errorf("%w: HEAD ext is not in its canonical bytes", ErrMalformed)
+	}
+	return nil
+}
+
+// carriesManifestSizes reports whether h carries a v1.1 manifest size: its
+// CurrentBytes or any snapshot's ManifestBytes.
+func (h Head) carriesManifestSizes() bool {
+	if h.CurrentBytes != nil {
+		return true
+	}
+	for _, s := range h.Snapshots {
+		if s.ManifestBytes != nil {
+			return true
+		}
+	}
+	return false
+}
+
 // ErrNoNextPosition: a HEAD position with no room for a next LSN. No
 // commit produces it (Commit refuses); a HEAD that already carries one (an
 // older or broken writer) is still read, written by every other
@@ -198,8 +313,40 @@ func validName(field, v string) error {
 var ErrNoNextPosition = fmt.Errorf("%w: HEAD position leaves no room for a next LSN", ErrMalformed)
 
 func (h Head) check() error {
+	if len(h.Lists) > 3 || len(h.Lists) != 0 && h.Version != HeadVersion1 {
+		return fmt.Errorf("%w: reserved lists require version 1 and at most three entries", ErrMalformed)
+	}
+	refs := make(map[ListRef]bool, len(h.Lists)+1)
+	if h.List != nil {
+		refs[h.List.Ref] = true
+	}
+	for _, c := range h.Lists {
+		if err := c.check(); err != nil {
+			return err
+		}
+		if refs[c.Ref] {
+			return fmt.Errorf("%w: repeated list reference", ErrMalformed)
+		}
+		refs[c.Ref] = true
+	}
+
+	if h.List != nil {
+		if h.Version != HeadVersion1 {
+			return fmt.Errorf("%w: legacy HEAD carries a list", ErrMalformed)
+		}
+		if err := h.List.check(); err != nil {
+			return err
+		}
+	}
+
 	if h.VolumeID.IsZero() {
 		return fmt.Errorf("%w: HEAD without a volume id", ErrMalformed)
+	}
+	if err := checkExt(h.Version, h.Ext); err != nil {
+		return err
+	}
+	if h.Version == 0 && h.carriesManifestSizes() {
+		return fmt.Errorf("%w: a v1.0 HEAD carries v1.1 manifest sizes", ErrMalformed)
 	}
 	switch h.State {
 	case StateLive, StateDetached, StateDeleting, StateDeleted:
@@ -248,6 +395,9 @@ func (h Head) check() error {
 		return fmt.Errorf("%w: %d dependents in HEAD, at most %d", ErrMalformed, n, MaxDependentsPerHead)
 	}
 	for n, s := range h.Snapshots {
+		if s.Gen != 0 && h.Version == 0 {
+			return fmt.Errorf("%w: v1.0 snapshot %q carries a publishing generation", ErrMalformed, n)
+		}
 		if n == "" {
 			return fmt.Errorf("%w: unnamed snapshot", ErrMalformed)
 		}
@@ -262,6 +412,15 @@ func (h Head) check() error {
 		}
 		if err := s.Meta.check(n); err != nil {
 			return err
+		}
+		if b := s.Meta.Operation; b != nil && (h.Version != 1 || b.Generation == 0 || b.Epoch == 0) {
+			return fmt.Errorf("%w: invalid persisted operation publication", ErrMalformed)
+		}
+		// A bound snapshot's publishing generation is its operation's: the
+		// write that published it stamped both (an unstamped entry is still
+		// read tolerantly, #925; its next write stamps it).
+		if b := s.Meta.Operation; b != nil && s.Gen != 0 && s.Gen != b.Generation {
+			return fmt.Errorf("%w: snapshot %q publishing generation %d is not its operation's %d", ErrMalformed, n, s.Gen, b.Generation)
 		}
 		if s.Position > h.Position {
 			// a snapshot is a past moment of this volume; HEAD's position
@@ -294,14 +453,18 @@ func (h Head) Encode() ([]byte, error) {
 	if err := h.check(); err != nil {
 		return nil, err
 	}
-	d := headDoc{VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State}
+	d := headDoc{Lists: h.Lists, List: h.List, Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
 	if h.Current != nil {
 		d.Current = h.Current.String()
 	}
 	if len(h.Snapshots) > 0 {
 		d.Snapshots = map[string]snapDoc{}
 		for n, s := range h.Snapshots {
-			sd := snapDoc{Root: s.Root.String(), Position: s.Position, CreatedNs: s.Meta.CreatedNs, Class: s.Meta.Class, ExpiresNs: s.Meta.ExpiresNs}
+			sd := snapDoc{Root: s.Root.String(), Position: s.Position, CreatedNs: s.Meta.CreatedNs, Class: s.Meta.Class, ExpiresNs: s.Meta.ExpiresNs, ManifestBytes: s.ManifestBytes, Operation: s.Meta.Operation}
+			if s.Gen != 0 {
+				gen := s.Gen
+				sd.Gen = &gen
+			}
 			if len(s.Meta.Labels) > 0 {
 				sd.Labels = s.Meta.Labels
 			}
@@ -327,17 +490,36 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if volume.IsZero() {
 		return Head{}, errors.New("layout: DecodeHead needs the volume's id from its VOLUME")
 	}
+	// The version first, read leniently: a newer version is refused as
+	// newer, never as malformed. Every known version is then decoded
+	// strictly (unknown top-level fields refused; v1.1's later fields live
+	// in ext, kept raw).
+	var probe struct {
+		Version int `json:"version"`
+	}
+	if err := json.Unmarshal(b, &probe); err != nil {
+		return Head{}, fmt.Errorf("%w: HEAD: %v", ErrMalformed, err)
+	}
+	if probe.Version > MaxHeadVersion {
+		return Head{}, fmt.Errorf("%w: version %d, this binary reads up to %d", ErrHeadNewerVersion, probe.Version, MaxHeadVersion)
+	}
+	if probe.Version < 0 {
+		return Head{}, fmt.Errorf("%w: HEAD version %d", ErrMalformed, probe.Version)
+	}
 	var d headDoc
 	dec := json.NewDecoder(bytes.NewReader(b))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&d); err != nil {
 		return Head{}, fmt.Errorf("%w: HEAD: %v", ErrMalformed, err)
 	}
+	if d.Version == 0 && (d.Lists != nil || d.List != nil || d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots) || snapshotsOperated(d.Snapshots)) {
+		return Head{}, fmt.Errorf("%w: HEAD of the v1.0 format carries v1.1 fields", ErrMalformed)
+	}
 	vid, err := ParseVolumeID(d.VolumeID)
 	if err != nil {
 		return Head{}, err
 	}
-	h := Head{Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State}
+	h := Head{Lists: d.Lists, List: d.List, Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
 	if d.Current != "" {
 		rn, err := ParseRootName(d.Current)
 		if err != nil {
@@ -348,11 +530,17 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if len(d.Snapshots) > 0 {
 		h.Snapshots = map[string]Snapshot{}
 		for n, s := range d.Snapshots {
+			if s.Gen != nil && *s.Gen == 0 {
+				return Head{}, fmt.Errorf("%w: snapshot %q explicitly carries generation zero", ErrMalformed, n)
+			}
 			rn, err := ParseRootName(s.Root)
 			if err != nil {
 				return Head{}, err
 			}
-			snap := Snapshot{Root: rn, Position: s.Position, Meta: SnapshotMeta{CreatedNs: s.CreatedNs, Class: s.Class, ExpiresNs: s.ExpiresNs, Labels: s.Labels}}
+			snap := Snapshot{Root: rn, Position: s.Position, Meta: SnapshotMeta{CreatedNs: s.CreatedNs, Class: s.Class, ExpiresNs: s.ExpiresNs, Labels: s.Labels, Operation: s.Operation}, ManifestBytes: s.ManifestBytes}
+			if s.Gen != nil {
+				snap.Gen = *s.Gen
+			}
 			for _, dep := range s.Dependents {
 				tid, err := ParseVolumeID(dep.TargetID)
 				if err != nil {
@@ -449,17 +637,47 @@ func (h Head) Begin(me HolderID, session string) (next Head, changed bool, err e
 
 func (h Head) clone() Head {
 	c := h
+	if h.List != nil {
+		c.List = h.List.clone()
+	}
+	if h.Lists != nil {
+		c.Lists = make([]ListCursor, len(h.Lists))
+		for i, cursor := range h.Lists {
+			c.Lists[i] = *cursor.clone()
+		}
+	}
 	if h.Current != nil {
 		rn := *h.Current
 		c.Current = &rn
 	}
+	c.CurrentBytes = cloneSize(h.CurrentBytes)
+	if h.Ext != nil {
+		c.Ext = append(json.RawMessage(nil), h.Ext...)
+	}
 	if h.Snapshots != nil {
 		c.Snapshots = make(map[string]Snapshot, len(h.Snapshots))
 		for n, s := range h.Snapshots {
-			c.Snapshots[n] = Snapshot{Root: s.Root, Position: s.Position, Meta: s.Meta.clone(), Dependents: append([]Dependent(nil), s.Dependents...)}
+			c.Snapshots[n] = Snapshot{Root: s.Root, Position: s.Position, Gen: s.Gen, Meta: s.Meta.clone(), Dependents: append([]Dependent(nil), s.Dependents...), ManifestBytes: cloneSize(s.ManifestBytes)}
 		}
 	}
 	return c
+}
+
+func snapshotsSized(snaps map[string]snapDoc) bool {
+	for _, s := range snaps {
+		if s.ManifestBytes != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneSize(p *uint64) *uint64 {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
 }
 
 // ErrPrecondition is returned by HeadStore.Update when HEAD is not at the
@@ -529,8 +747,34 @@ func runTransition(ctx context.Context, st HeadStore, cause HeadWriteCause, t fu
 	if err != nil || !changed {
 		return next, err
 	}
-	if err := next.check(); err != nil {
+	// The format level guard judges the write first (it refuses only a raise
+	// of HEAD from version 0 to 1 below level 1; stamping never changes the
+	// version), so a refused write is never stamped. Then every write that
+	// leaves a version-1 HEAD stamps its unstamped snapshots here, once for
+	// every writer: a legacy snapshot of an upgraded volume and one this
+	// write creates both get this write's generation.
+	if err := checkFormatLevel(ctx, h, next); err != nil {
 		return Head{}, err
+	}
+	if next, err = next.stampedForWrite(h.Gen); err != nil {
+		return Head{}, err
+	}
+	if err := next.checkWrite(); err != nil {
+		return Head{}, err
+	}
+	// Bound snapshots cannot be published or removed by a store that omits
+	// their receipt guard. The guard observes this exact HEAD before reading
+	// the receipt; UpdateHead remains conditional on this generation.
+	if headHasSnapshotOperations(h) || headHasSnapshotOperations(next) {
+		guard, ok := st.(interface {
+			GuardSnapshotOperations(context.Context, Head, Head) error
+		})
+		if !ok {
+			return Head{}, errors.New("layout: snapshot operation guard unavailable")
+		}
+		if err := guard.GuardSnapshotOperations(ctx, h, next); err != nil {
+			return Head{}, err
+		}
 	}
 	// Preserve the observed session for logging when the transition closes it.
 	// This metadata is never used to authorize or persist a transition.
@@ -549,4 +793,22 @@ func (h Head) dependents() int {
 		n += len(s.Dependents)
 	}
 	return n
+}
+
+func snapshotsOperated(snaps map[string]snapDoc) bool {
+	for _, s := range snaps {
+		if s.Operation != nil {
+			return true
+		}
+	}
+	return false
+}
+
+func headHasSnapshotOperations(h Head) bool {
+	for _, sn := range h.Snapshots {
+		if sn.Meta.Operation != nil {
+			return true
+		}
+	}
+	return false
 }

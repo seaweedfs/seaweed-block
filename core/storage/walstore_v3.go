@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -26,14 +27,21 @@ import (
 // migration tool or restore into a newly created volume. BASE mutations use
 // install handles; raw extent writes and frontier jumps remain refused.
 type walStoreV3State struct {
+	lastFence *fenceRecordV3 // the last completed fence in this open (recovery only)
+	// fenceSliceHook, when set, is told the bytes of each fence slice once
+	// that slice's fsync has returned (recovery progress); nil: none. It runs
+	// on the recovering goroutine, which holds the store lock: it must not
+	// take a store lock (or call anything that does, such as CheckpointLSN).
+	fenceSliceHook func(bytes uint64)
 	// layoutFresh mirrors the descriptor's layout identity: set while the
 	// local root is fresh, when no guest write may be acknowledged.
-	layoutFresh atomic.Bool
-	pub         *descriptorPublisherV3
-	w          *walWriterV3
-	ownedMap   *chunkLSNMapV3
-	mapEntries []chunkLSNEntryV3 // guarded by WALStore.mu; UNKNOWN is never cleared here
-	mapProof   *mapProofEpochV3
+	layoutFresh       atomic.Bool
+	pub               *descriptorPublisherV3
+	w                 *walWriterV3
+	ownedMap          *chunkLSNMapV3
+	coverageRecovered bool           // store.mu; derived from the last completed Recover
+	mapEntries        liveMapEntries // guarded by WALStore.mu; UNKNOWN is never cleared here
+	mapProof          *mapProofEpochV3
 
 	appended atomic.Uint64 // highest LSN pwritten to the WAL
 	wack     atomic.Uint64 // highest acknowledged LSN (Sync completed)
@@ -189,6 +197,22 @@ func probeWALStoreV3At(r io.ReaderAt) error {
 // tests.
 var testSkipFenceOnRecoverV3 bool
 
+// fenceSliceBytes is one fence slice: its zero writes and their fsync, so a
+// recovery over a slow disk reports progress every slice and the journal
+// never takes the whole WAL as one burst.
+const fenceSliceBytes = 4 << 20
+
+// fenceRecordV3 is the last completed fence: its range key, and the writer
+// and that writer's WAL write count when it completed. A fence with the same
+// key, the same writer and no WAL write since would change no byte.
+type fenceRecordV3 struct {
+	nonce             [16]byte
+	E, floor, walSize uint64
+	walOffset         uint64
+	writer            *walWriterV3
+	writesAtFence     uint64
+}
+
 // FormatV3 reports whether the store uses the v3 format.
 func (s *WALStore) FormatV3() bool { return s.v3 != nil }
 
@@ -272,7 +296,7 @@ func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSiz
 	}
 	err = fd.Truncate(totalSize)
 	if err == nil {
-		err = prezeroNewStore(fd, totalSize)
+		err = prezeroNewStore(fd, totalSize, newRecoveryReporter(WithRecoveryProgress(context.Background(), opts.RecoveryProgress), RecoveryCreate))
 	}
 	if err == nil && chunkBlocks != 0 {
 		var m *chunkLSNMapV3
@@ -281,7 +305,7 @@ func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSiz
 			shape, e := mapShapeForV3(d, chunkBlocks)
 			if e != nil {
 				err = e
-			} else if shape.chunks > uint64(int(^uint(0)>>1))/16 {
+			} else if shape.chunks > uint64(int(^uint(0)>>1))/chunkMapEntryMemoryBytes {
 				err = ErrMapInvalid
 			} else {
 				entries := make([]chunkLSNEntryV3, int(shape.chunks))
@@ -314,7 +338,9 @@ func createWALStoreV3Configured(path string, numBlocks, blockSize uint32, walSiz
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.Recover(); err != nil {
+	// The create's own recovery (its WAL fence) is startup work too: it
+	// reports through the same observer as the open's.
+	if _, err := s.RecoverContext(WithRecoveryProgress(context.Background(), opts.RecoveryProgress)); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -345,16 +371,13 @@ func openWALStoreV3WithOptions(path string, requireMap bool, opts WALStoreOption
 		_ = f.Close()
 		return nil, err
 	}
-	if err := discardCutCOWFiles(path); err != nil {
-		_ = f.Close()
-		return nil, err
-	}
 	return openWALStoreV3File(path, f, requireMap, opts, nil, false)
 }
 
 // f is already locked. Creation retains this same descriptor and metadata
 // binding throughout initialization, so there is no close/reopen owner gap.
 func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreOptions, metadata BlockMetadata, creating bool) (*WALStore, error) {
+	progressCtx := WithRecoveryProgress(context.Background(), opts.RecoveryProgress)
 	if err := refuseLegacyWALStore(f); err != nil {
 		_ = f.Close()
 		return nil, err
@@ -373,6 +396,16 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		_ = f.Close()
 		return nil, err
 	}
+	// Side files are discarded only by an open that selected a slot: an open
+	// refused at slot selection (a newer format, no valid descriptor) leaves
+	// the directory as it was. A later refusal (a corrupt map) may follow the
+	// discard, as before.
+	if !creating {
+		if err := discardCutCOWFiles(path); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
 	var other *descriptorV3
 	otherRaw := b
 	if id == slotB {
@@ -383,10 +416,35 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 	}
 	var ownedMap *chunkLSNMapV3
 	var mapCurrent *chunkMapCandidateV3
+	var fallbackEvent *RecoveryEvent
+	openProgress := newRecoveryReporter(progressCtx, RecoveryOpenMap)
 	// Earlier dark row5 fixtures have no map tuple. A real immutable root is
 	// never optional: missing metadata is not a clean map.
 	if requireMap || d.MapRootHash != [32]byte{} {
-		ownedMap, mapCurrent, err = openDescriptorMapV3(path+".chunkmap", d, other)
+		ownedMap, mapCurrent, err = openDescriptorMapV3Progress(path+".chunkmap", d, other, openProgress)
+		// An old writer can reuse pages named only by the marked half of a
+		// fence, then crash before overwriting that descriptor. Only an intact
+		// UNMARKED slot can restart this upgrade; a marked fallback may hide
+		// acknowledged writes and is never eligible.
+		if err != nil && coverageHalfFenceFallbackEligible(d, other, err) {
+			back, candidate, backErr := openDescriptorMapV3Progress(path+".chunkmap", *other, nil, openProgress)
+			if backErr == nil {
+				fallbackEvent = &RecoveryEvent{Kind: RecoveryHalfFenceFallback, DiscardedSlotGeneration: d.SlotGen, SelectedSlotGeneration: other.SlotGen}
+				d = *other
+				if id == slotA {
+					id = slotB
+				} else {
+					id = slotA
+				}
+				// The discarded slot is not a live map dependency. Recover will
+				// replace it through the existing single descriptor publisher.
+				other = nil
+				ownedMap, mapCurrent, err = back, candidate, nil
+				ownedMap.live.halfFenceFallbacks.Add(1)
+			} else {
+				err = errors.Join(err, fmt.Errorf("half-fence fallback map: %w", backErr))
+			}
+		}
 		if err != nil {
 			_ = f.Close()
 			return nil, err
@@ -415,19 +473,30 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		v := &walStoreV3State{}
 		v.layoutFresh.Store(d.LayoutSet && d.LayoutFresh)
 		v.pub = newDescriptorPublisherV3(d, id, other, descriptorIOV3{
+			readSlot: func(off int64, buf []byte) error {
+				_, err := f.ReadAt(buf, off)
+				return err
+			},
 			writeSlot: func(off int64, buf []byte) error {
 				if h := s.v3.testBeforeSlotWrite; h != nil {
 					if err := h(); err != nil {
 						return err
 					}
 				}
+				end := s.ckpt.enter(ckptSlotWrite)
 				n, err := f.WriteAt(buf, off)
+				end(n)
 				if err == nil && n != len(buf) {
 					err = fmt.Errorf("storage: v3 slot short write %d of %d", n, len(buf))
 				}
 				return err
 			},
-			fsync:    f.Sync,
+			fsync: func() error {
+				end := s.ckpt.enter(ckptSlotFsync)
+				err := f.Sync()
+				end(0)
+				return err
+			},
 			syncFile: s.syncFile,
 			sticky:   s.stickyIOFault,
 			latch:    s.latchV3,
@@ -448,11 +517,16 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		v.wack.Store(d.W)
 		if ownedMap != nil {
 			v.mapProof = newMapProofEpochV3()
-			if err := v.pub.bindMapV3(mapCurrent, v.mapProof); err != nil {
+			if err := v.pub.bindMapV3Progress(mapCurrent, v.mapProof, openProgress); err != nil {
 				return err
 			}
+			openProgress.finish()
 			v.ownedMap = ownedMap
-			v.mapEntries = append([]chunkLSNEntryV3(nil), mapCurrent.entries...)
+			ownedMap.steps = &s.ckpt
+			v.mapEntries, err = v.mapEntries.recover(progressCtx, RecoveryOpenCopy, mapCurrent.entries)
+			if err != nil {
+				return err
+			}
 			ownedMap.latchPersistence = s.latchV3
 		}
 		s.v3 = v
@@ -465,12 +539,53 @@ func openWALStoreV3File(path string, f *os.File, requireMap bool, opts WALStoreO
 		_ = f.Close()
 		return nil, err
 	}
+	if fallbackEvent != nil && opts.RecoveryEvent != nil {
+		opts.RecoveryEvent(*fallbackEvent)
+	}
 	return s, nil
+}
+
+// A fallback is a half-fence recovery decision, never general corruption
+// recovery to an older checkpoint. Identity, incarnation and map lineage must
+// agree, and operational I/O errors do not authorize another slot.
+func coverageHalfFenceFallbackEligible(selected descriptorV3, other *descriptorV3, cause error) bool {
+	integrityFailure := mapIntegrityFailureOnly(cause)
+	return integrityFailure && selected.ChunkStateFormat != 0 && selected.MapFormatID == mapFormatIDCoverage &&
+		other != nil && other.ChunkStateFormat == 0 && other.MapFormatID == mapFormatIDV1 &&
+		other.MigrationPhase == MigrationNormal && other.SlotGen < selected.SlotGen &&
+		other.UUID == selected.UUID && sameGeometryV3(*other, selected) && other.Nonce == selected.Nonce && other.MapLineage == selected.MapLineage
+}
+
+// Every leaf must be an integrity failure. errors.Is on a joined error is
+// insufficient: a short root read joined with a failed close still contains an
+// operational I/O failure and cannot authorize another slot.
+func mapIntegrityFailureOnly(cause error) bool {
+	if cause == nil {
+		return false
+	}
+	switch wrapped := cause.(type) {
+	case interface{ Unwrap() []error }:
+		found := false
+		for _, child := range wrapped.Unwrap() {
+			if child == nil {
+				continue
+			}
+			found = true
+			if !mapIntegrityFailureOnly(child) {
+				return false
+			}
+		}
+		return found
+	case interface{ Unwrap() error }:
+		return mapIntegrityFailureOnly(wrapped.Unwrap())
+	default:
+		return cause == ErrMapInvalid || cause == io.EOF || cause == io.ErrUnexpectedEOF
+	}
 }
 
 // recoverV3 is Recover for a v3 store (DESIGN 6.5, 6.6). The caller holds
 // captureMu, lifecycleMu and s.mu, as v2 Recover does.
-func (s *WALStore) recoverV3() (uint64, error) {
+func (s *WALStore) recoverV3(ctx context.Context) (uint64, error) {
 	v := s.v3
 	v.recoverGen.Add(1)       // under syncMu and s.mu (see recoverGen); odd now
 	defer v.recoverGen.Add(1) // even again at the end, on every path
@@ -478,8 +593,7 @@ func (s *WALStore) recoverV3() (uint64, error) {
 		h()
 	}
 	d := v.pub.current()
-	s.dm.clear()
-	scan, err := scanWALV3Accepted(s.fd, d, v.pub.accept)
+	scan, err := scanWALV3AcceptedProgress(ctx, s.fd, d, v.pub.accept)
 	if err != nil {
 		if d.BaseState == BaseInstalling {
 			// Installing keeps its typed not-ready outcome; the cause is a
@@ -489,18 +603,25 @@ func (s *WALStore) recoverV3() (uint64, error) {
 		return 0, err
 	}
 	recs := make([]trustedRecordV3, 0, len(scan.Records))
+	projectProgress := newRecoveryReporter(ctx, RecoveryProject)
 	for _, r := range scan.Records {
 		last := r.Entry.LSN
 		if r.Entry.Type == walEntryWriteBatch {
 			last += r.Entry.BatchCount - 1
 		}
 		recs = append(recs, trustedRecordV3{FirstLSN: r.Entry.LSN, LastLSN: last, End: r.End})
+		projectProgress.advance(1)
 	}
-	o, err := decideRecoveryV3(d, recs, scan.MaxDurableLSN)
+	projectProgress.finish()
+	o, err := decideRecoveryV3Progress(d, recs, scan.MaxDurableLSN, newRecoveryReporter(ctx, RecoveryDecide))
 	if err != nil {
 		return 0, err // R < W*: fail closed (wal_corrupt)
 	}
 	if o.Installing {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		s.dm.clear()
 		// The recovered bounds of an installing reopen (DESIGN 8.3), kept for
 		// a covering supersession: E, R and whether the suffix is damaged.
 		// Nothing is fenced, published or admitted here; the allocator
@@ -514,6 +635,7 @@ func (s *WALStore) recoverV3() (uint64, error) {
 		// resume or a fenced supersession then refuses before any I/O; the
 		// live install continues.
 		if d.BaseInstallID != v.liveInstallID {
+			installProgress := newRecoveryReporter(ctx, RecoveryInstall)
 			ro := &installReopenV3{id: d.BaseInstallID, E: o.E, R: o.R, damaged: o.Damaged, walSize: d.WALSize}
 			for _, r := range scan.Records {
 				if r.Entry.LSN > o.R {
@@ -522,12 +644,14 @@ func (s *WALStore) recoverV3() (uint64, error) {
 				if r.Entry.Type == walEntryWrite || r.Entry.Type == walEntryWriteBatch {
 					ro.records = append(ro.records, r)
 				}
+				installProgress.advance(1)
 			}
+			installProgress.finish()
 			v.installReopen = ro
 			if v.w != nil {
 				kept := scan
 				kept.End, kept.Frontier = o.E, o.R
-				if err := v.w.rememberReclaimScanV3(kept); err != nil {
+				if err := v.w.rememberReclaimScanV3Progress(kept, newRecoveryReporter(ctx, RecoveryReclaim)); err != nil {
 					return 0, err
 				}
 			}
@@ -543,12 +667,15 @@ func (s *WALStore) recoverV3() (uint64, error) {
 			// cleared, so the completed image serves them and not older BASE
 			// bytes; the volatile map coverage (the BASE writes' UNKNOWN) is
 			// kept as it is.
+			installProgress := newRecoveryReporter(ctx, RecoveryInstall)
 			for _, r := range scan.Records {
 				if r.Entry.LSN > o.R {
 					break
 				}
 				s.replayRecordV3(r, d.WALSize, d.BlockSize)
+				installProgress.advance(1)
 			}
+			installProgress.finish()
 		}
 		v.appended.Store(max(v.appended.Load(), o.R))
 		s.nextLSN = max(s.nextLSN, o.R+1)
@@ -560,11 +687,35 @@ func (s *WALStore) recoverV3() (uint64, error) {
 	// speculative cache changes from a dropped suffix.
 	if v.ownedMap != nil {
 		v.pub.descMu.Lock()
-		v.mapEntries = append(v.mapEntries[:0], v.pub.mapCurrent.entries...)
+		if v.pub.mapCurrent.formatID() == mapFormatIDCoverage {
+			for index := 0; index < v.pub.mapCurrent.entries.len(); index++ {
+				entry := v.pub.mapCurrent.entries.at(index)
+				if index%256 == 0 {
+					if err := ctx.Err(); err != nil {
+						v.pub.descMu.Unlock()
+						return 0, err
+					}
+				}
+				if entry.LSN > o.R {
+					v.pub.descMu.Unlock()
+					return 0, NewWALIntegrityFailure(nil, fmt.Sprintf("coverage chunk %d position %d exceeds retained WAL frontier %d", index, entry.LSN, o.R))
+				}
+			}
+		}
+		var err error
+		v.mapEntries, err = v.mapEntries.recover(ctx, RecoveryMap, v.pub.mapCurrent.entries)
 		v.pub.descMu.Unlock()
+		if err != nil {
+			return 0, err
+		}
 	}
+	// Cancellation is accepted only before replacing the live maps. Once
+	// replay begins, finish the existing fence/publication/admission sequence;
+	// returning halfway would expose a partial dirty map to direct callers.
+	s.dm.clear()
 	// Replay the records <= R into the dirty map (last writer wins); the
 	// rest are dropped and fenced below.
+	progress := newRecoveryReporter(ctx, RecoveryReplay)
 	for _, r := range scan.Records {
 		e := r.Entry
 		if e.LSN > o.R {
@@ -583,16 +734,32 @@ func (s *WALStore) recoverV3() (uint64, error) {
 		}
 		for i := uint64(0); i < count; i++ {
 			if e.LSN+i > d.CheckpointLSN {
-				s.recordMapWriteV3(e.LBA+i, e.LSN+i)
+				s.recordMapReplayV3(e.LBA+i, e.LSN+i)
 			}
 		}
+		progress.advance(1)
 	}
+	progress.finish()
 	if h := v.testRecoverHold; h != nil {
 		h()
 	}
 	// The drop fence, then the recovered head, then the writer and admission.
 	floor, sameNonce := v.pub.reuseFloor()
-	if err := s.fenceV3(o.E, floor, d.WALSize, sameNonce, d.WALOffset); err != nil {
+	// Each synced fence slice is recovery progress. The hook runs under the
+	// store lock and only records a frontier (the watchdog's leaf lock); a
+	// hook already set keeps being called and is restored afterwards.
+	fence := newRecoveryReporter(ctx, RecoveryFence)
+	prevHook := v.fenceSliceHook
+	v.fenceSliceHook = func(n uint64) {
+		if prevHook != nil {
+			prevHook(n)
+		}
+		fence.advance(n)
+	}
+	err = s.fenceV3(o.E, floor, d.WALSize, sameNonce, d.WALOffset)
+	v.fenceSliceHook = prevHook
+	fence.finish()
+	if err != nil {
 		s.dm.clear()
 		return 0, err
 	}
@@ -615,7 +782,7 @@ func (s *WALStore) recoverV3() (uint64, error) {
 	}
 	restore := scan
 	restore.End = o.E
-	if err := v.w.restoreScanV3(restore); err != nil {
+	if err := v.w.restoreScanV3Progress(restore, newRecoveryReporter(ctx, RecoveryReclaim)); err != nil {
 		s.dm.clear()
 		return 0, err
 	}
@@ -635,7 +802,11 @@ func (s *WALStore) recoverV3() (uint64, error) {
 }
 
 // fenceV3 zeroes exactly the fence ranges and fsyncs them through the leaf
-// before any admission (DESIGN 6.6). A write error latches inside the leaf.
+// before any admission (DESIGN 6.6), in slices of fenceSliceBytes: each is
+// zero writes, then its own fsync, and only then counts and reaches
+// fenceSliceHook. The WAL stays allocated (zero-filled, not punched), so the
+// next lap's appends are overwrites. A write or fsync error latches inside
+// the leaf.
 func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset uint64) error {
 	ranges, err := fenceRangesV3(E, floor, walSize, sameNonce)
 	if err != nil {
@@ -644,22 +815,75 @@ func (s *WALStore) fenceV3(E, floor, walSize uint64, sameNonce bool, walOffset u
 	if len(ranges) == 0 || testSkipFenceOnRecoverV3 {
 		return nil
 	}
-	return s.syncFile(func() error {
-		const chunk = 64 * 1024
-		zero := make([]byte, chunk)
-		for _, r := range ranges {
-			for done := uint64(0); done < r.Len; {
-				n := min(r.Len-done, chunk)
-				if _, err := s.fd.WriteAt(zero[:n], int64(walOffset+r.Off+done)); err != nil {
-					err = fmt.Errorf("storage: v3 drop fence: %w", err)
-					s.latchV3(err)
+	v := s.v3
+	var rec *fenceRecordV3 // nil: no open store state to key a repeat on
+	if v != nil && v.pub != nil {
+		rec = &fenceRecordV3{nonce: v.pub.current().Nonce, E: E, floor: floor, walSize: walSize, walOffset: walOffset, writer: v.w}
+		if last := v.lastFence; last != nil && rec.writer != nil && last.writer == rec.writer &&
+			last.nonce == rec.nonce && last.E == E && last.floor == floor && last.walSize == walSize && last.walOffset == walOffset &&
+			rec.writer.writeCountV3() == last.writesAtFence {
+			// The same range was fenced and fsynced in this open, and nothing
+			// has written the WAL region since: the fence would change no byte
+			// (a new volume's second recovery).
+			s.fenceSkips.Add(1)
+			return nil
+		}
+		if rec.writer != nil {
+			rec.writesAtFence = rec.writer.writeCountV3()
+		}
+	}
+	zero := make([]byte, 64*1024)
+	for _, r := range ranges {
+		for done := uint64(0); done < r.Len; {
+			n := min(r.Len-done, fenceSliceBytes)
+			off := int64(walOffset + r.Off + done)
+			err := s.syncFile(func() error {
+				for w := uint64(0); w < n; {
+					k := min(n-w, uint64(len(zero)))
+					var err error
+					if h := s.testBeforeFenceWrite; h != nil && w == 0 {
+						err = h() // an injected write error takes the real one's path
+					}
+					if err == nil {
+						_, err = s.fd.WriteAt(zero[:k], off+int64(w))
+					}
+					if err != nil {
+						err = fmt.Errorf("storage: v3 drop fence: %w", err)
+						s.latchV3(err)
+						return err
+					}
+					w += k
+				}
+				return nil
+			}, func() error {
+				if h := s.testBeforeFenceFsync; h != nil {
+					if err := h(); err != nil {
+						return err
+					}
+				}
+				if err := s.fd.Sync(); err != nil {
 					return err
 				}
-				done += n
+				if h := s.testAfterFenceFsync; h != nil {
+					h()
+				}
+				return nil
+			})
+			if err != nil {
+				return err
 			}
+			// A slice counts only after its fsync.
+			s.fenceZeroBytes.Add(n)
+			if v != nil && v.fenceSliceHook != nil {
+				v.fenceSliceHook(n)
+			}
+			done += n
 		}
-		return nil
-	}, s.fd.Sync)
+	}
+	if rec != nil {
+		v.lastFence = rec
+	}
+	return nil
 }
 
 // appendWriteV3 is the v3 body of Write's append, under s.mu. DurableLSN is
@@ -714,7 +938,7 @@ func (s *WALStore) writeBatchV3Locked(startLBA uint32, blocks [][]byte, firstLSN
 		dirtyStart := time.Now()
 		s.dm.put(uint64(startLBA), phys, firstLSN, uint32(len(blocks[0])))
 		s.instr.recordDirtyMapUpdate(1, time.Since(dirtyStart))
-		s.noteChunkMutation(uint64(startLBA))
+		s.noteChunkMutation(uint64(startLBA), firstLSN)
 		s.advanceAfterAppendV3(firstLSN, firstLSN)
 		return []uint64{firstLSN}, nil
 	}
@@ -756,7 +980,7 @@ func (s *WALStore) writeBatchV3Locked(startLBA uint32, blocks [][]byte, firstLSN
 		lsns[i] = firstLSN + i
 		s.recordMapWriteV3(lba, lsns[i])
 		s.dm.putAt(lba, phys, uint32(i)*uint32(bs), lsns[i], uint32(bs))
-		s.noteChunkMutation(lba)
+		s.noteChunkMutation(lba, lsns[i])
 	}
 	s.instr.recordDirtyMapUpdate(len(blocks), time.Since(dirtyStart))
 	s.v3.appended.Store(lastLSN)
@@ -1296,7 +1520,9 @@ func (s *WALStore) persistCheckpointV3(highestLSN, recoveryGen uint64) error {
 	if err != nil {
 		return err
 	}
+	endWait := s.ckpt.enter(ckptLeaderWait)
 	v.syncMu.Lock()
+	endWait(0)
 	defer v.syncMu.Unlock()
 	if !v.flushLifetimeValidV3(recoveryGen) {
 		return mapCoverageRefusal("recovery_lifetime_changed")
@@ -1314,9 +1540,25 @@ func (s *WALStore) persistCheckpointV3(highestLSN, recoveryGen uint64) error {
 		return err
 	}
 	s.mu.Lock()
-	s.checkpointLSN = d.CheckpointLSN
+	s.checkpointedV3Locked(d.CheckpointLSN)
 	s.mu.Unlock()
 	return nil
+}
+
+// checkpointedV3Locked is the one step after every checkpoint the flusher
+// publishes or keeps (the owned map's, the map candidate's, and the cycle's
+// own retirement): the store's checkpoint becomes cp and every dirty entry
+// at or below it retires, not only the cycle's batch. A pass may have
+// written an entry to the extent in an earlier cycle while the checkpoint
+// was held below it; left dirty under a checkpoint that has since jumped
+// past it, it would still point at a WAL record the released tail lets the
+// writer reuse. The caller holds s.mu and has checked that cp belongs to the
+// current recovery lifetime (under the leader role or s.mu).
+func (s *WALStore) checkpointedV3Locked(cp uint64) {
+	s.checkpointLSN = max(s.checkpointLSN, cp)
+	end := s.ckpt.enter(ckptRetire)
+	s.retireCheckpointDirtyV3Locked(cp)
+	end(0)
 }
 
 // v3BudgetAfterRollover is the last budget check of a v3 write: after the

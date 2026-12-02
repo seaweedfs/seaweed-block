@@ -108,7 +108,7 @@ func TestObjectsCheckedIsWrittenOnlyByCASHead(t *testing.T) {
 		t.Fatal(err)
 	}
 	sort.Strings(sites)
-	want := []string{"core/frontend/chunkstore/layout_remote.go (LayoutRemote).CASHead"}
+	want := []string{"core/frontend/chunkstore/layout_remote.go (LayoutRemote).casHead"} // CASHead and CASHeadDelta both commit through casHead
 	if fmt.Sprint(sites) != fmt.Sprint(want) {
 		t.Fatalf("ObjectsChecked is written at %v; want only %v", sites, want)
 	}
@@ -181,7 +181,7 @@ func TestCommitPendingSnapshotLooksUpTheRootAndSegments(t *testing.T) {
 			roots.Add(1)
 		}
 	}
-	w.LayoutRemote.SetSnapshot("s1", layout.SnapshotMeta{})
+	w.LayoutRemote.SetSnapshot("s1", layout.SnapshotMeta{}, 0)
 	if err := w.LayoutRemote.CommitPendingSnapshot(context.Background()); err != nil {
 		t.Fatal(err)
 	}

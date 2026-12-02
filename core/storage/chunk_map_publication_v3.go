@@ -10,6 +10,7 @@ import (
 	"os"
 	"sync"
 	"sync/atomic"
+	"time"
 )
 
 var ErrMapCoverageStale = errors.New("storage: v3 chunk map coverage or proof stale")
@@ -49,8 +50,9 @@ func (p mapPublicationProofV3) validV3(d *mapProofEpochV3) bool {
 }
 
 type preparedMapPublicationV3 struct {
-	candidate *chunkMapCandidateV3
-	proof     mapPublicationProofV3
+	candidate         *chunkMapCandidateV3
+	proof             mapPublicationProofV3
+	entryCapturePages uint64
 }
 
 // The caller supplies entries from its permitted mutation/version boundary.
@@ -75,7 +77,7 @@ func sameMapTupleV3(d descriptorV3, c *chunkMapCandidateV3) bool {
 		return false
 	}
 	id := c.owner.identity
-	return d.UUID == id.UUID && sameGeometryV3(d, id) && d.MapLineage == id.MapLineage && d.MapFormatID == mapFormatIDV1 && d.MapGeneration == c.generation && d.MapCoveredCheckpoint == c.covered && d.MapRootLocator == c.rootOffset && d.MapRootHash == c.hash
+	return d.UUID == id.UUID && sameGeometryV3(d, id) && d.MapLineage == id.MapLineage && d.MapFormatID == c.formatID() && d.MapGeneration == c.generation && d.MapCoveredCheckpoint == c.covered && d.MapRootLocator == c.rootOffset && d.MapRootHash == c.hash
 }
 
 // bindMapV3 is used only while opening/quiesced. Snapshot both slots under
@@ -83,6 +85,10 @@ func sameMapTupleV3(d descriptorV3, c *chunkMapCandidateV3) bool {
 // snapshot before installing the open proof domain. A fallback remains a root
 // even when none of its pages belong to the selected generation.
 func (p *descriptorPublisherV3) bindMapV3(c *chunkMapCandidateV3, d *mapProofEpochV3) error {
+	return p.bindMapV3Progress(c, d, nil)
+}
+
+func (p *descriptorPublisherV3) bindMapV3Progress(c *chunkMapCandidateV3, d *mapProofEpochV3, progress *recoveryReporter) error {
 	if c == nil || c.owner == nil || d == nil {
 		return mapCoverageRefusal("map_binding_missing")
 	}
@@ -92,14 +98,14 @@ func (p *descriptorPublisherV3) bindMapV3(c *chunkMapCandidateV3, d *mapProofEpo
 	if !sameMapTupleV3(current, c) {
 		return mapCoverageRefusal("map_tuple_changed")
 	}
-	if _, _, e := readChunkLSNMapV3(c.owner.fd, current, c.owner.chunkBlocks); e != nil {
+	if _, _, e := readChunkLSNMapV3Progress(c.owner.fd, current, c.owner.chunkBlocks, progress); e != nil {
 		return e
 	}
 	if otherValid {
 		if other.UUID != current.UUID || other.MapLineage != current.MapLineage || !sameGeometryV3(other, current) {
 			return ErrMapInvalid
 		}
-		if _, _, e := readChunkLSNMapV3(c.owner.fd, other, c.owner.chunkBlocks); e != nil {
+		if _, _, e := readChunkLSNMapV3Progress(c.owner.fd, other, c.owner.chunkBlocks, progress); e != nil {
 			return e
 		}
 	}
@@ -134,7 +140,16 @@ func (p *descriptorPublisherV3) validateMapPublicationV3(next descriptorV3, prep
 	}
 	return nil
 }
-func (p *descriptorPublisherV3) publishMapV3(storeMu sync.Locker, snap func(), prepared *preparedMapPublicationV3, mutate func(*descriptorV3) error) (descriptorV3, error) {
+func (p *descriptorPublisherV3) publishMapV3(storeMu sync.Locker, snap func(), prepared *preparedMapPublicationV3, mutate func(*descriptorV3) error) (answer descriptorV3, err error) {
+	started := time.Now()
+	defer func() {
+		if prepared != nil && prepared.candidate != nil {
+			phases := prepared.candidate.phases
+			phases.PublishNs = time.Since(started).Nanoseconds()
+			prepared.candidate.owner.recordCheckpointPhases(phases, err)
+		}
+	}()
+
 	if prepared == nil || prepared.candidate == nil {
 		return descriptorV3{}, mapCoverageRefusal("candidate_missing")
 	}
@@ -178,6 +193,10 @@ func (p *descriptorPublisherV3) invalidateMapProofV3() error {
 // dependencies before any store background worker is started. Geometry is
 // subsequently checked by the chunk/provider caller against its configuration.
 func openDescriptorMapV3(path string, selected descriptorV3, fallback *descriptorV3) (*chunkLSNMapV3, *chunkMapCandidateV3, error) {
+	return openDescriptorMapV3Progress(path, selected, fallback, nil)
+}
+
+func openDescriptorMapV3Progress(path string, selected descriptorV3, fallback *descriptorV3, progress *recoveryReporter) (*chunkLSNMapV3, *chunkMapCandidateV3, error) {
 	if selected.MapRootLocator > math.MaxInt64-64 {
 		return nil, nil, ErrMapInvalid
 	}
@@ -192,7 +211,7 @@ func openDescriptorMapV3(path string, selected descriptorV3, fallback *descripto
 		return nil, nil, err
 	}
 	cb := binary.LittleEndian.Uint64(raw[:])
-	m, c, err := openChunkLSNMapV3(path, selected, cb)
+	m, c, err := openChunkLSNMapV3Progress(path, selected, cb, progress)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -201,15 +220,14 @@ func openDescriptorMapV3(path string, selected descriptorV3, fallback *descripto
 			err = ErrMapInvalid
 		} else {
 			var refs []mapPageRefV3
-			if _, refs, err = readChunkLSNMapV3(m.fd, *fallback, cb); err == nil {
+			if _, refs, err = readChunkLSNMapV3Progress(m.fd, *fallback, cb, progress); err == nil {
 				if sh, e := mapShapeForV3(*fallback, cb); e == nil {
 					m.registerRootV3(fallback.MapGeneration, fallback.MapRootLocator, sh.aligned, refs)
 				}
 			}
 		}
 		if err != nil {
-			_ = m.Close()
-			return nil, nil, err
+			return nil, nil, errors.Join(err, m.Close())
 		}
 	}
 	return m, c, nil

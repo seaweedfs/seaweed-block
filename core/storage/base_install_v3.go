@@ -443,7 +443,7 @@ func (s *WALStore) applyEntryV3(lba uint32, data []byte, lsn uint64, installLane
 		return err
 	}
 	s.dm.put(uint64(lba), phys, lsn, uint32(len(dataCopy)))
-	s.noteChunkMutation(uint64(lba))
+	s.noteChunkMutation(uint64(lba), lsn)
 	if lsn >= s.nextLSN {
 		s.nextLSN = lsn + 1
 	}
@@ -645,7 +645,8 @@ func (s *WALStore) markMapUnknownV3(lba uint64) {
 	if v.ownedMap == nil {
 		return
 	}
-	e := &v.mapEntries[lba/v.ownedMap.chunkBlocks]
+	index := int(lba / v.ownedMap.chunkBlocks)
+	e := v.mapEntries.at(index)
 	e.Unknown = true
 	// A BASE byte has no WAL record: inherit its image frontier, not an
 	// unrelated later write. Keep UNKNOWN conservative as before.
@@ -654,6 +655,10 @@ func (s *WALStore) markMapUnknownV3(lba uint64) {
 		birth = d.BaseLSN
 	}
 	e.LSN = max(e.LSN, birth)
+	v.mapEntries.set(index, e)
+	if h := s.chunk.Load(); h != nil {
+		h.sink.OnMapEntryChange(uint64(index))
+	}
 }
 
 // InstalledBaseLSN reports a completed local BASE obligation, not a normal

@@ -59,7 +59,7 @@ For a workspace volume that can change host, this page adds three things.
 | Answer | Setup | What this page offers |
 |---|---|---|
 | exit 0, `volume: v1 (query snapshot, ...)` | cluster spec with a lifecycle store and workspace RPCs | everything below |
-| exit 1, ends with `workspace RPC disabled` or `lifecycle store unavailable` | `--topology` only | **nothing on this page.** With `--workspace-lease` the volume never gets a lease and never serves; without it, it serves on its host but cannot be moved: neither the planned hand-over nor the forced move works |
+| exit 1, ends with `workspace RPC disabled` or `lifecycle store unavailable` | `--topology` only | **nothing on this page.** The volume never gets a lease and never serves. Starting walstore-chunk without `--workspace-lease` is refused; it is not an alternative deployment mode. |
 | exit 1, ends with `workspace move requires an existing RF1 volume` | lifecycle store without a volume record | fix the cluster spec below |
 
 **2. The volume record comes from the cluster spec.** There is no command that
@@ -338,6 +338,18 @@ without the move does not serve: a sealed HEAD stays sealed for its own epoch.
 
 ## After a crash
 
+At startup, `--recover-timeout` (default `30s`) is an inactivity window shared
+by local recovery and attachment, not a total startup deadline. Newly completed
+WAL records and chunk-map entries advance its progress frontier, and so does
+each synced 4 MiB slice of a WAL fence or a new store's prezero. Repeating the
+same preparation during a retry does not renew it. The window pauses while the
+recovered volume waits for master authority (`AwaitingAuthority` and
+`AuthorityGap` in the durable status): the master bounds that wait. A full window without new
+work reports `recovery_stalled` in status and heartbeats and keeps I/O refused;
+it never grants a lease or moves a single-copy volume. Recovery corruption and
+I/O failures still report their typed errors immediately. After a physical
+restart, recovery reads authoritative local disk again.
+
 **The holder comes back within the lease.** A restarted process (the example
 unit restarts a crashed one after `RestartSec=5s`) renews at once and serves
 from its local WAL.
@@ -396,8 +408,26 @@ sw-block ops workspace force-move --master MASTER --volume v1 \
 ```
 
 `--dry-run` writes nothing; it shows whether the move is admitted and, if not,
-`admissible at <time>, master clock`. The same barrier as above applies; there
-is no bypass. Run the command again without `--dry-run`. It prints the lost
+`admissible at <time>, master clock`. Exit 0 means the check ran, admitted
+or not; read `admitted` from `--json` before moving. The same barrier as above
+applies; there is no bypass. Add `--json` to either the dry-run or real command for one JSON
+answer: `admitted` (boolean), `until` (UTC RFC3339Nano barrier time when known
+and not admitted, otherwise `""`), `code` (gRPC refusal code name such as
+`FailedPrecondition`, or `""` on success), and `move_id` once a matching issued
+move is known. An issued answer also carries `new_epoch`, `new_host` and
+`new_replica` from that same validated grant, plus `kept_gen`, `kept_lsn` and
+`lost_range: {proven, after_lsn, until}`: writes through `after_lsn` are kept;
+acknowledged writes after it and before `until` (master clock) may be lost.
+A preview never supplies a move id and remains advisory.
+An older server without the preview code field yields `code: "Unknown"` on
+refusal; unrecognized output is unknown, never evidence of admission.
+An unknown real outcome has `admitted: false` and no move id: rerun the same
+request id. A move with an unproven lost-range readout still reports its known
+issued move id and `admitted: true`, with `code: "DataLoss"` and exit 4. Its kept HEAD fields remain available,
+but `lost_range` is `{proven: false}` with no guessed loss bounds.
+The default text output and all exit codes are unchanged, including exit 0
+for a successfully answered dry-run that says `admitted: false`.
+Run the command again without `--dry-run`. It prints the lost
 range, for example `volume v1 restored to the last published image at <time>
 (gen N, LSN L): writes with LSN <= L are preserved; writes acknowledged by r1@E
 after that and before <time>, master clock, may be lost; ...`, and `next: start
@@ -448,10 +478,32 @@ sw-block ops chunk snapshots       --master MASTER --volume v1 --chunk-filer FIL
 sw-block ops chunk snapshot-delete --master MASTER --volume v1 --chunk-filer FILER --name s1
 ```
 
+For a v1.1 HEAD, the name-only `snapshot-delete` command and holder API refuse
+with `snapshot_delete_requires_operation` (non-retryable). They cannot distinguish
+a retry of a lost delete reply from deleting a same-name replacement. A v1.1
+delete requires its own retained operation and captured snapshot identity:
+
+```bash
+sw-block ops chunk snapshot-delete --master MASTER --volume v1 --chunk-filer FILER --name s1 --request-id delete-s1-1
+```
+
+Keep the printed request ID and repeat it after an interrupted or lost answer.
+The original delete outcome is replayed even if the name has been recreated;
+the replacement is not removed. `--no-wait` persists admission only; a later CLI
+invocation with the same ID and without `--no-wait` executes or resumes it.
+The CLI is the offline executor: no daemon continues a no-wait delete. Success
+means the logical unlink and durable reclamation intent committed; physical
+reclamation continues independently. A legacy snapshot must first be stamped by
+the first v1.1 HEAD write by a v1.1 holder (a cut or snapshot commit stamps
+every legacy entry in that write); `snapshot_generation_unavailable` is retryable and does not delete.
+The name-only example above applies to legacy v1.0 HEADs.
+
 `snapshots` answers a JSON array with one entry per published snapshot, in name
 order: `[{"name":"s1","root":"<64 hex>"}]`. An entry also lists
 `"dependents":["v2-<id8>"]` while restore targets depend on that snapshot. An
-entry has no state or cut position: a listed snapshot is published. Each delete
+entry has no state or cut position: a listed snapshot is published. An operation-based
+delete returns `{"volume_id":"<full layout id>","name":"s1","gen":G}`, where G identifies
+the admitted snapshot incarnation. A legacy name-only delete
 answers `{"volume":"v1-<id8>","name":"s1","state":"absent"}`. Here `v1-<id8>` is
 the volume's store directory: its name and the first 8 hex digits of its layout id.
 A delete is one conditional update of HEAD. If another change of HEAD (the
@@ -472,6 +524,14 @@ name `--volume v1`.
 On a completed retry, an optional `already_deleted_roots` array names roots
 already removed by the earlier completion; `state` remains `deleted`. A missing
 root of a volume not already deleted is still an error.
+A delete of a large volume may take several minutes or invocations. `--timeout` (default
+120 seconds) bounds one sweep and the no-progress window, rather than the
+whole growing delete. Confirmed object removals extend that window. Progress
+on stderr reports `deleted N of M objects` for this invocation; stdout remains
+one JSON answer. A filer timeout or unavailable error is retried while progress
+continues. If the no-progress window expires, the answer has `code: unavailable`,
+`retryable: true`, and the progress, blocked object and cause. Already-absent
+objects count as done. Permanent refusals retain their existing codes.
 Keep the `--request-id` and use the same one if you have to run the command again.
 Afterwards `sw-block ops chunk show --master MASTER --volume v1 --chunk-filer FILER` shows
 `head.State` `deleted`. The HEAD view has no `chunkCount` field; use the
@@ -500,6 +560,17 @@ it then completes. In this release the delete waits for that time
 
 ## Snapshot names and retries
 
+For v1.1, create and delete use separate operation IDs. An operation is
+idempotent for the volume's most recent 4096 snapshot operations; a stalled
+operation is kept until it settles. Repeating a retained create answers its
+original outcome even after deletion. A delete targets the exact snapshot
+incarnation captured at admission and never changes the create's outcome.
+When only pending or stalled operations fill the index, a new admission refuses
+retryably rather than retiring one. Keep the printed ID; observation or retry
+must not generate a new one.
+
+The following name-reservation rules describe legacy v1.0 HEADs:
+
 A snapshot request first takes its name, then publishes the snapshot. Three rules
 follow from that order:
 
@@ -520,6 +591,17 @@ follow from that order:
   If the snapshot of a `--request-id` is being deleted when the request is repeated, the
   answer is `snapshot_deleting ... is being deleted; wait for the delete to finish, then
   reuse the name`, not the earlier success.
+
+## NVMe transient retry delay
+
+Linux hosts that enable Advanced Command Retry Enable (ACRE) receive a one-second
+retry delay on retryable Namespace Not Ready completions. The target advertises
+CRDT1=100 ms and CRDT2=1 s, and selects CRD=2 for all retryable SC 0x82 responses.
+The default Linux budget remains five retries; this is bounded backoff, not an
+unlimited wait. A host that does not negotiate ACRE keeps its existing behavior.
+A Busy condition that persists beyond the host's retry budget can still become
+an I/O error and needs diagnosis; readiness observation does not reserve future
+admission. Permanent and lineage errors are not converted to retryable errors.
 
 ## Symptoms
 
@@ -547,6 +629,7 @@ follow from that order:
 | `durable: chunk authority wait for volume=v1 ended after ...: assignment unavailable, not serving` | blockmaster answered for 30 s (past its barrier) and granted no lease; the process then exits 75 (`reason=assignment_timeout`) | Nothing under the example unit: it is started again. A unit for a volume this host no longer serves stops at its start limit: disable it |
 | `blockvolume: exiting status=78 reason=moved` | blockmaster refused the lease: the volume moved to another host at a newer epoch. Not restarted | The volume serves elsewhere. If it is later moved back to this host, start the unit again (`systemctl start`); otherwise disable it |
 | `blockvolume: exiting status=78 reason=deleted` | blockmaster refused the lease: the volume's delete is committed. Not restarted | Disable the unit and remove its settings |
+| `blockvolume: exiting status=79 reason=revoked` | The volume was moved or revoked and this holder's revocation ACK is recorded. Not restarted | Inspect `sw-block ops workspace show --master MASTER --volume V`, complete the intended move and leave the old unit stopped; start it again only after an operator places the volume there with a fresh grant |
 | `durable: refusing to attach volume=v1 root=...: HEAD holder=... is not this holder ... (remove or quarantine the local root)` | This host's local copy is older than a HEAD another holder published | When the process is gone (see the rule above), move `<durable-root>/v1.bin` and the files `v1.bin.chunk*` beside it into another directory, then start again: it starts fresh from HEAD |
 | `force-move: ... admissible at <time>, master clock` | The barrier has not passed | Wait until that time, rerun the same command |
 

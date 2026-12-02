@@ -36,6 +36,15 @@ type ObservationStore struct {
 	revision     uint64
 	onMutation   func()
 
+	// volServers: the servers reporting a slot of each volume (a volume
+	// two servers report is ordered by timestamps in a build).
+	volServers map[string]map[string]struct{}
+	// deadlines: each server's next expiry (lazily replaced: deadlineSeq);
+	// graceSeen: the pending grace's end was reported (observation_changes.go).
+	deadlines   deadlineHeap
+	deadlineSeq map[string]uint64
+	graceSeen   bool
+
 	// supersededCount counts slot reports that were dropped because a
 	// newer ObservedAt was stored for that server/volume/replica slot.
 	// Diagnostic only — PCDD-DELAYED-HB-001 evidence
@@ -157,6 +166,38 @@ func (s *ObservationStore) slotFactWhere(volumeID, replicaID string, match func(
 	return best, found
 }
 
+// ServerOfSlotAt is the server whose freshest live observation reports
+// volumeID's replicaID slot at dataAddr and ctrlAddr, and whether one does:
+// the process a grant without a recorded owner (a static topology's line)
+// would go to.
+func (s *ObservationStore) ServerOfSlotAt(volumeID, replicaID, dataAddr, ctrlAddr string) (string, bool) {
+	if volumeID == "" || replicaID == "" {
+		return "", false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	now := s.now()
+	var (
+		server    string
+		bestObsAt time.Time
+		found     bool
+	)
+	for _, obs := range s.observations {
+		if !obs.ExpiresAt.IsZero() && now.After(obs.ExpiresAt) {
+			continue
+		}
+		for _, slot := range obs.Slots {
+			if slot.VolumeID != volumeID || slot.ReplicaID != replicaID || slot.DataAddr != dataAddr || slot.CtrlAddr != ctrlAddr || slotExpired(slot, obs, now) {
+				continue
+			}
+			if at := slotObservedAt(slot, obs); !found || at.After(bestObsAt) {
+				server, bestObsAt, found = obs.ServerID, at, true
+			}
+		}
+	}
+	return server, found
+}
+
 // SlotFactOnServer never substitutes a same-replica claim from another host.
 func (s *ObservationStore) SlotFactOnServer(serverID, volumeID, replicaID string) (SlotFact, bool) {
 	s.mu.Lock()
@@ -237,7 +278,9 @@ func NewObservationStore(config FreshnessConfig, now func() time.Time) *Observat
 }
 
 // SetOnMutation registers a callback that fires whenever a
-// successful ingest changes store contents. The callback must
+// successful ingest changes what a snapshot build reads (not on a
+// heartbeat that refreshes only timestamps; GC removing an entry fires it
+// too). The callback must
 // NOT block; typical use is a non-blocking signal into the host's
 // rebuild goroutine.
 //
@@ -377,9 +420,22 @@ func (s *ObservationStore) ingest(obs Observation) ([]SlotHealthTransition, erro
 			obs.ObservedAt, obs.ExpiresAt, obs.Server = prev.ObservedAt, prev.ExpiresAt, prev.Server
 		}
 	}
+	now := s.now()
+	// A deadline passed since the last build is a change too (the build a
+	// heartbeat wakes then sees the expiry, as before).
+	changed := s.expireDueLocked(now)
+	if s.buildReadsChangedLocked(prev, hadPrev, obs, now) {
+		changed = true
+	}
+	s.indexServerLocked(obs.ServerID, prev.Slots, obs.Slots)
+	s.scheduleLocked(obs.ServerID, obs, now)
 	s.observations[obs.ServerID] = obs
 	s.revision++
-	fn = s.onMutation
+	if changed {
+		// A heartbeat that refreshes only timestamps wakes no rebuild: its
+		// expiry is a deadline (NextDeadline) the host wakes at.
+		fn = s.onMutation
+	}
 	s.mu.Unlock()
 
 	if fn != nil {
@@ -561,6 +617,10 @@ func (s *ObservationStore) GC(retain time.Duration) int {
 	for id, obs := range s.observations {
 		if now.Sub(obs.ObservedAt) > retain {
 			delete(s.observations, id)
+			s.indexServerLocked(id, obs.Slots, nil)
+			if s.deadlineSeq != nil {
+				s.deadlineSeq[id]++ // its pending deadline is void
+			}
 			removed++
 		}
 	}

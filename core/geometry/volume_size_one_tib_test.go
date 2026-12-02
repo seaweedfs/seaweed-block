@@ -1,3 +1,5 @@
+//go:build !swblock_lab_bigvol
+
 package geometry
 
 import (
@@ -5,8 +7,8 @@ import (
 	"testing"
 )
 
-// A new volume of 1 TiB (262,144 chunks of 4 MiB) is created; one block or
-// one chunk more is refused, naming the maximum.
+// In a release build a new volume of 1 TiB (262,144 chunks of 4 MiB) is
+// created; one block or one chunk more is refused, naming the maximum.
 func TestANewVolumeOfOneTiBIsCreated(t *testing.T) {
 	const oneTiB = uint64(1) << 40
 	if err := ValidateNewVolumeSize(oneTiB); err != nil {

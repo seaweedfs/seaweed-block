@@ -18,6 +18,7 @@ import (
 	"time"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -55,6 +56,8 @@ var ErrConfirmation = errors.New("forced move confirmation")
 // Error carries a classified failure.
 type Error struct {
 	Outcome Outcome
+	Code    string // original gRPC status code, when a remote call supplied one
+	Reason  string // the master's typed refusal reason (its ErrorInfo detail), when it sent one
 	Op      string
 	Err     error
 }
@@ -74,27 +77,67 @@ func OutcomeOf(err error) Outcome {
 	return OutcomeUnknown
 }
 
+// CodeOf preserves a remote status even when the operator-facing error text
+// is rewritten. Client-side checks have typed outcome defaults; no prose is parsed.
+func CodeOf(err error) string {
+	if err == nil {
+		return ""
+	}
+	var e *Error
+	if errors.As(err, &e) && e.Code != "" {
+		return e.Code
+	}
+	switch OutcomeOf(err) {
+	case OutcomeRefusedLocally:
+		return codes.InvalidArgument.String()
+	case OutcomeRefused:
+		return codes.FailedPrecondition.String()
+	case OutcomeReadoutUnproven:
+		return codes.DataLoss.String()
+	case OutcomeNotAuthorized:
+		return codes.PermissionDenied.String()
+	}
+	return status.Code(err).String()
+}
+
 // classify maps a gRPC error: the master's definite answers are refusals,
 // DataLoss is an unproven readout, anything else leaves the outcome unknown.
 func classify(op string, err error) error {
 	if err == nil {
 		return nil
 	}
+	e := classifyCode(op, err)
+	if ce, ok := e.(*Error); ok {
+		ce.Reason = lifecycleclient.Reason(err)
+	}
+	return e
+}
+
+// ReasonOf is the master's typed refusal reason carried by err, or "".
+func ReasonOf(err error) string {
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Reason
+	}
+	return ""
+}
+
+func classifyCode(op string, err error) error {
 	switch status.Code(err) {
 	case codes.Unauthenticated, codes.PermissionDenied:
-		return &Error{Outcome: OutcomeNotAuthorized, Op: op, Err: fmt.Errorf("not authorized by blockmaster: %s (its role file must list this certificate's fingerprint with a role allowed to do this)", status.Convert(err).Message())}
+		return &Error{Outcome: OutcomeNotAuthorized, Code: status.Code(err).String(), Op: op, Err: fmt.Errorf("not authorized by blockmaster: %s (its role file must list this certificate's fingerprint with a role allowed to do this)", status.Convert(err).Message())}
 	case codes.Unavailable:
 		// A plaintext client against blockmaster with mutual TLS: the server
 		// closes the connection before its HTTP/2 preface.
 		if os.Getenv(link.EnvTLSCert) == "" && strings.Contains(status.Convert(err).Message(), "error reading server preface") {
-			return &Error{Outcome: OutcomeNotAuthorized, Op: op, Err: fmt.Errorf("blockmaster refused this plaintext connection: it requires mutual TLS; set %s, %s and %s to a certificate in its role file and its CA", link.EnvTLSCert, link.EnvTLSKey, link.EnvTLSCA)}
+			return &Error{Outcome: OutcomeNotAuthorized, Code: status.Code(err).String(), Op: op, Err: fmt.Errorf("blockmaster refused this plaintext connection: it requires mutual TLS; set %s, %s and %s to a certificate in its role file and its CA", link.EnvTLSCert, link.EnvTLSKey, link.EnvTLSCA)}
 		}
 	case codes.FailedPrecondition, codes.InvalidArgument, codes.NotFound, codes.Unimplemented:
-		return &Error{Outcome: OutcomeRefused, Op: op, Err: errors.New(status.Convert(err).Message())}
+		return &Error{Outcome: OutcomeRefused, Code: status.Code(err).String(), Op: op, Err: errors.New(status.Convert(err).Message())}
 	case codes.DataLoss:
-		return &Error{Outcome: OutcomeReadoutUnproven, Op: op, Err: errors.New(status.Convert(err).Message())}
+		return &Error{Outcome: OutcomeReadoutUnproven, Code: status.Code(err).String(), Op: op, Err: errors.New(status.Convert(err).Message())}
 	}
-	return &Error{Outcome: OutcomeUnknown, Op: op, Err: err}
+	return &Error{Outcome: OutcomeUnknown, Code: status.Code(err).String(), Op: op, Err: err}
 }
 
 // ParseConfirmation checks that confirm is exactly "<volume>@<epoch>" for

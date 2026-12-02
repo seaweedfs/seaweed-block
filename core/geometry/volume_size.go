@@ -19,8 +19,11 @@ const MaxVolumeBytes uint64 = (16 << 40) - 4096
 // 1 TiB is 262,144 chunks of 4 MiB. A cut's commit checks its chunks
 // before the HEAD update, under the cut's own time limit, and the bounded
 // HEAD step does constant work whatever the chunk count (the fixed-limits
-// table in docs/design/invariants.md); the 1 TiB run measures it.
-const MaxNewVolumeBytes uint64 = 1 << 40
+// table in docs/design/invariants.md); the 1 TiB gate rows measure it.
+//
+// A lab build (the swblock_lab_bigvol tag, volume_size_lab.go) raises it to
+// MaxVolumeBytes for scale rehearsals; a release build never carries that tag.
+const MaxNewVolumeBytes uint64 = newVolumeCap
 
 // ErrVolumeTooLarge refuses a new volume above MaxNewVolumeBytes.
 var ErrVolumeTooLarge = errors.New("volume too large")

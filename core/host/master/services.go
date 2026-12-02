@@ -12,10 +12,10 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/auth"
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
-	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/storeident"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -241,6 +241,15 @@ func (h *Host) createLifecycleVolume(ctx context.Context, spec lifecycle.VolumeS
 		}
 	} else {
 		createErr = h.cfg.LayoutCreateVolume(ctx, rec.Spec)
+		if errors.Is(createErr, layout.ErrDirectoryCollision) {
+			// The rejected exclusive create wrote nothing to the colliding
+			// volume. Persist a fresh directory before the next RPC retries;
+			// ordinary store errors keep their original identity for replay.
+			if _, err := h.lifecycle.Volumes.RedrawPendingLayoutID(rec.Spec.VolumeID, rec.Spec.LayoutID); err != nil {
+				return lifecycle.VolumeRecord{}, fmt.Errorf("%w: directory collision; replacement not settled: %w", errLayoutStoreNotReady, err)
+			}
+			return lifecycle.VolumeRecord{}, fmt.Errorf("%w: directory collision; a fresh identity is recorded; retry", errLayoutStoreNotReady)
+		}
 	}
 	if createErr != nil {
 		return lifecycle.VolumeRecord{}, fmt.Errorf("%w: %w", errLayoutStoreNotReady, createErr)
@@ -528,6 +537,12 @@ func (s *services) ReportHeartbeat(ctx context.Context, r *control.HeartbeatRepo
 	if err := s.host.refuseServerIDFromOtherHost(r); err != nil {
 		return nil, status.Error(codes.FailedPrecondition, err.Error())
 	}
+	// The format gate: the reporting process's read level is recorded and
+	// the heartbeat accepted whatever it reads (r2.881). An old binary is
+	// refused where it matters: placement skips a host known to read a
+	// lower level, and the grant (publication) refuses a holder process
+	// whose own report is below the cluster's level, typed binary_too_old.
+	s.host.reads.noteHeartbeat(r.GetServerId(), r.GetSlots(), r.GetReadsLevel())
 	msg := heartbeatFromWire(r)
 	if err := s.host.ingestHeartbeatRecordingHealth(msg); err != nil {
 		return nil, fmt.Errorf("ingest: %w", err)
@@ -1257,6 +1272,7 @@ func (s *services) assignmentFact(info adapter.AssignmentInfo) *control.Assignme
 		EvidenceFirstLsn:   info.Primary.DataFirstLSN,
 		LineIncarnation:    info.Incarnation,
 		AckProfile:         s.host.lineAckProfile(),
+		FormatLevel:        s.host.formatLevel(),
 	}
 	if info.Primary.StoreID != ([16]byte{}) {
 		id := info.Primary.StoreID

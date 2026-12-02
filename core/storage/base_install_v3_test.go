@@ -422,12 +422,12 @@ func TestBaseInstallV3CompletePersistsTheMapUnknownOfBaseWrites(t *testing.T) {
 	s.DisableAutoFlushForRecoveryTest()
 	writeSynced(t, s, 1, 1)
 	s.mu.Lock()
-	s.v3.mapEntries[2] = chunkLSNEntryV3{}
+	s.v3.mapEntries.set(2, chunkLSNEntryV3{})
 	s.mu.Unlock()
 	if err := s.flusher.flushOnceInternal(false); err != nil {
 		t.Fatal(err)
 	}
-	if e := s.v3.pub.mapCurrent.entries[2]; e.Unknown {
+	if e := s.v3.pub.mapCurrent.entries.at(int(2)); e.Unknown {
 		t.Fatal("setup: chunk 2 is not clean in the durable root")
 	}
 	h := beginV3(t, s, 1, idA)
@@ -447,7 +447,7 @@ func TestBaseInstallV3CompletePersistsTheMapUnknownOfBaseWrites(t *testing.T) {
 	if st := r.v3.pub.current().BaseState; st != BaseInstalled {
 		t.Fatalf("reopen state %d, want installed", st)
 	}
-	if e := r.v3.pub.mapCurrent.entries[2]; !e.Unknown {
+	if e := r.v3.pub.mapCurrent.entries.at(int(2)); !e.Unknown {
 		t.Fatal("chunk 2 reopened clean: the BASE write's UNKNOWN was lost at complete")
 	}
 }
@@ -455,7 +455,7 @@ func TestBaseInstallV3CompletePersistsTheMapUnknownOfBaseWrites(t *testing.T) {
 // An attached layer without the transition protocol still refuses, writing
 // nothing. Actual supported layers are covered by the chunk/provider controls.
 func TestBaseInstallV3BeginRefusesWithAnUnsupportedAttachedChunkLayer(t *testing.T) {
-	s, path := newMappedCheckpointStoreV3(t)
+	s, _ := newMappedCheckpointStoreV3(t)
 	cfg := ctConfig(1)
 	cfg.Bitmap = nil
 	cfg.BarrierBound = 1
@@ -463,11 +463,11 @@ func TestBaseInstallV3BeginRefusesWithAnUnsupportedAttachedChunkLayer(t *testing
 	hooks := *s.chunk.Load()
 	hooks.baseTransitionV3 = nil
 	s.chunk.Store(&hooks)
-	a0, b0 := slotsV3(t, path)
+	a0, b0 := slotsV3Of(t, s) // the store holds the file's lock: read through it
 	if _, err := s.beginBaseInstallV3(0, idA); !errors.Is(err, errV3NotYet) {
 		t.Fatalf("begin with a chunk layer attached: err = %v, want errV3NotYet", err)
 	}
-	if a, b := slotsV3(t, path); a != a0 || b != b0 {
+	if a, b := slotsV3Of(t, s); a != a0 || b != b0 {
 		t.Fatal("a refused begin wrote a descriptor slot")
 	}
 }

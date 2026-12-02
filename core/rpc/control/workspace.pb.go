@@ -29,6 +29,7 @@ const (
 	WorkspaceLeaseRefusal_MOVED    WorkspaceLeaseRefusal_Kind = 2
 	WorkspaceLeaseRefusal_DELETED  WorkspaceLeaseRefusal_Kind = 3
 	WorkspaceLeaseRefusal_IDENTITY WorkspaceLeaseRefusal_Kind = 4
+	WorkspaceLeaseRefusal_FINAL    WorkspaceLeaseRefusal_Kind = 5
 )
 
 // Enum value maps for WorkspaceLeaseRefusal_Kind.
@@ -39,6 +40,7 @@ var (
 		2: "MOVED",
 		3: "DELETED",
 		4: "IDENTITY",
+		5: "FINAL",
 	}
 	WorkspaceLeaseRefusal_Kind_value = map[string]int32{
 		"OTHER":    0,
@@ -46,6 +48,7 @@ var (
 		"MOVED":    2,
 		"DELETED":  3,
 		"IDENTITY": 4,
+		"FINAL":    5,
 	}
 )
 
@@ -315,6 +318,8 @@ func (x *WorkspaceLeaseFact) GetRevoking() bool {
 // IDENTITY (also on a SubscribeAssignments refusal): the caller's server id is
 // not registered, or it calls from another host than the registered one;
 // identity names which ("unregistered" or "wrong_host").
+// FINAL: this holder's revocation ACK is recorded; restarting it cannot
+// restore its lease. The holder stops without automatic restart.
 type WorkspaceLeaseRefusal struct {
 	state         protoimpl.MessageState     `protogen:"open.v1"`
 	Kind          WorkspaceLeaseRefusal_Kind `protobuf:"varint,1,opt,name=kind,proto3,enum=seaweedfs.block.control.WorkspaceLeaseRefusal_Kind" json:"kind,omitempty"`
@@ -926,6 +931,12 @@ type WorkspaceMovePreview struct {
 	HeadRemoteLsn uint64                 `protobuf:"varint,10,opt,name=head_remote_lsn,json=headRemoteLsn,proto3" json:"head_remote_lsn,omitempty"`
 	HeadTimeNs    int64                  `protobuf:"varint,11,opt,name=head_time_ns,json=headTimeNs,proto3" json:"head_time_ns,omitempty"`
 	HeadTimeKnown bool                   `protobuf:"varint,12,opt,name=head_time_known,json=headTimeKnown,proto3" json:"head_time_known,omitempty"`
+	// gRPC status code name for a refusal; empty when admitted. Additive output only.
+	Code string `protobuf:"bytes,13,opt,name=code,proto3" json:"code,omitempty"`
+	// The refusal's typed reason (the reason a MoveWorkspace refusal would carry
+	// in its ErrorInfo detail, e.g. BINARY_TOO_OLD); empty when admitted or
+	// when the refusal has none. Additive output only.
+	ReasonCode    string `protobuf:"bytes,14,opt,name=reason_code,json=reasonCode,proto3" json:"reason_code,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1042,6 +1053,20 @@ func (x *WorkspaceMovePreview) GetHeadTimeKnown() bool {
 		return x.HeadTimeKnown
 	}
 	return false
+}
+
+func (x *WorkspaceMovePreview) GetCode() string {
+	if x != nil {
+		return x.Code
+	}
+	return ""
+}
+
+func (x *WorkspaceMovePreview) GetReasonCode() string {
+	if x != nil {
+		return x.ReasonCode
+	}
+	return ""
 }
 
 type WorkspaceStatus struct {
@@ -1270,17 +1295,18 @@ const file_workspace_proto_rawDesc = "" +
 	"\rexpires_at_ns\x18\x04 \x01(\x03R\vexpiresAtNs\x12 \n" +
 	"\fvalid_for_ns\x18\x05 \x01(\x03R\n" +
 	"validForNs\x12\x1a\n" +
-	"\brevoking\x18\x06 \x01(\bR\brevoking\"\xe8\x01\n" +
+	"\brevoking\x18\x06 \x01(\bR\brevoking\"\xf3\x01\n" +
 	"\x15WorkspaceLeaseRefusal\x12G\n" +
 	"\x04kind\x18\x01 \x01(\x0e23.seaweedfs.block.control.WorkspaceLeaseRefusal.KindR\x04kind\x12$\n" +
 	"\x0eretry_after_ns\x18\x02 \x01(\x03R\fretryAfterNs\x12\x1a\n" +
-	"\bidentity\x18\x03 \x01(\tR\bidentity\"D\n" +
+	"\bidentity\x18\x03 \x01(\tR\bidentity\"O\n" +
 	"\x04Kind\x12\t\n" +
 	"\x05OTHER\x10\x00\x12\v\n" +
 	"\aBARRIER\x10\x01\x12\t\n" +
 	"\x05MOVED\x10\x02\x12\v\n" +
 	"\aDELETED\x10\x03\x12\f\n" +
-	"\bIDENTITY\x10\x04\"{\n" +
+	"\bIDENTITY\x10\x04\x12\t\n" +
+	"\x05FINAL\x10\x05\"{\n" +
 	"\x16WorkspaceRevocationAck\x12F\n" +
 	"\bidentity\x18\x01 \x01(\v2*.seaweedfs.block.control.WorkspaceIdentityR\bidentity\x12\x19\n" +
 	"\bhead_gen\x18\x02 \x01(\x04R\aheadGen\"\xf6\x02\n" +
@@ -1335,7 +1361,7 @@ const file_workspace_proto_rawDesc = "" +
 	"\n" +
 	"request_id\x18\x02 \x01(\tR\trequestId\"Z\n" +
 	"\x13WorkspaceLostRanges\x12C\n" +
-	"\x06ranges\x18\x01 \x03(\v2+.seaweedfs.block.control.WorkspaceLostRangeR\x06ranges\"\x9d\x03\n" +
+	"\x06ranges\x18\x01 \x03(\v2+.seaweedfs.block.control.WorkspaceLostRangeR\x06ranges\"\xd2\x03\n" +
 	"\x14WorkspaceMovePreview\x12\x1a\n" +
 	"\badmitted\x18\x01 \x01(\bR\badmitted\x12\x16\n" +
 	"\x06reason\x18\x02 \x01(\tR\x06reason\x12\"\n" +
@@ -1353,7 +1379,10 @@ const file_workspace_proto_rawDesc = "" +
 	" \x01(\x04R\rheadRemoteLsn\x12 \n" +
 	"\fhead_time_ns\x18\v \x01(\x03R\n" +
 	"headTimeNs\x12&\n" +
-	"\x0fhead_time_known\x18\f \x01(\bR\rheadTimeKnown\"\xb2\x02\n" +
+	"\x0fhead_time_known\x18\f \x01(\bR\rheadTimeKnown\x12\x12\n" +
+	"\x04code\x18\r \x01(\tR\x04code\x12\x1f\n" +
+	"\vreason_code\x18\x0e \x01(\tR\n" +
+	"reasonCode\"\xb2\x02\n" +
 	"\x0fWorkspaceStatus\x12A\n" +
 	"\x05lease\x18\x01 \x01(\v2+.seaweedfs.block.control.WorkspaceLeaseFactR\x05lease\x12V\n" +
 	"\x0erevocation_ack\x18\x02 \x01(\v2/.seaweedfs.block.control.WorkspaceRevocationAckR\rrevocationAck\x12=\n" +

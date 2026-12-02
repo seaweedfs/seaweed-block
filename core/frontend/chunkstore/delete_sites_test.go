@@ -14,19 +14,24 @@ import (
 // deleteSites is every non-test function in core/ and cmd/ that deletes a
 // filer entry (DeleteEntry) or builds a volume directory name (VolumeDir),
 // with what it deletes or where the name comes from. Nothing removes a
-// deleted HEAD, a VOLUME or a volume directory, and a volume directory is
+// deleted volume HEAD, a VOLUME or a volume directory, and a volume directory is
 // named only from a reference (a root's owner name and id) or from the
 // master's volume record, never from a name given plus an id read from
 // that same directory. A new site fails until it is classified here.
 var deleteSites = map[string]string{
-	"cmd/sw-block/chunk_verify.go chunkVerify -> VolumeDir":                    "master-resolved full id and requested name; offline form accepts an explicit directory without discovering an identity",
-	"core/frontend/chunkstore/layout/verify.go verifier.chunks -> VolumeDir":   "chunk reference's owner name and full id",
-	"core/frontend/chunkstore/layout/verify.go verifier.depHead -> VolumeDir":  "HEAD dependent target name and full id",
-	"core/frontend/chunkstore/layout/verify.go verifier.orphans -> VolumeDir":  "HEAD dependent target name and full id",
-	"core/frontend/chunkstore/layout/verify.go verifier.volumeID -> VolumeDir": "validation only: compare inspected VOLUME name/id with the already selected directory, never choose a different directory",
+	"core/frontend/chunkstore/snapshot_operation_cleanup.go LayoutStore.deleteSnapshotOperations -> DeleteEntry": "only operations/<full-volume-id>-<creation-generation>/INDEX, conditional on full volume ID and index kind after HEAD is deleted; receipts removed first, no directory or HEAD/VOLUME removal (TestSnapshotOperationVolumeDeleteEndsNamespace, TestSnapshotOperationVolumeDeleteCleanupReruns)",
+	"core/frontend/chunkstore/snapshot_operation_index.go LayoutStore.deleteOperationReceipt -> DeleteEntry":     "only op-<16 hex sequence> files under the full-volume/creation-generation operation directory, conditional on volume and sequence; no HEAD, VOLUME or directory removal (TestSnapshotOperationOrphanIsNeverAnsweredOrAdopted, TestSnapshotOperationBoundReceiptCanBeRebuiltAndRetiredBeforeRemoval)",
+	"core/frontend/chunkstore/layout_create.go LayoutStore.CreateVolumeRecord -> VolumeDir":                      "validation only after a rejected exclusive create: a valid full foreign VOLUME must name the already selected name/id8 directory; TestCreateVolumeExclusiveCollisionRedraws; no directory selection or removal",
+	"core/frontend/chunkstore/startup_head_probe.go BCatalog.cleanStartupProbes -> DeleteEntry":                  "only exact reserved 32-hex probe directories observed before the full active-probe grace; nonrecursive HEAD and empty directory deletes, no volume directory (TestConditionalHeadNextStartCleansCrashLeftovers)",
+	"core/frontend/chunkstore/startup_head_probe.go BCatalog.checkConditionalHead -> DeleteEntry":                "only the disposable HEAD and empty random probe directory after successful exclusive create; no volume directory is used (TestCatalogStartupRequiresWrongGenerationHeadRefusal)",
+	"cmd/sw-block/chunk_verify.go chunkVerify -> VolumeDir":                                                      "master-resolved full id and requested name; offline form accepts an explicit directory without discovering an identity",
+	"core/frontend/chunkstore/layout/verify.go verifier.chunks -> VolumeDir":                                     "chunk reference's owner name and full id",
+	"core/frontend/chunkstore/layout/verify.go verifier.depHead -> VolumeDir":                                    "HEAD dependent target name and full id",
+	"core/frontend/chunkstore/layout/verify.go verifier.orphans -> VolumeDir":                                    "HEAD dependent target name and full id",
+	"core/frontend/chunkstore/layout/verify.go verifier.volumeID -> VolumeDir":                                   "validation only: compare inspected VOLUME name/id with the already selected directory, never choose a different directory",
 
-	"cmd/blockvolume/main.go parseFlags -> VolumeDir":        "validated master layout id and volume name; TestBlockvolumeLayoutIdentitySelectsTheLocalRoot",
-	"core/launcher/k8s_renderer.go durableRoot -> VolumeDir": "persisted workload plan layout id and name; launcher layout identity controls",
+	"cmd/blockvolume/main.go parseFlagsWithCgroup -> VolumeDir": "validated master layout id and volume name; unchanged parser body behind parseFlags; TestBlockvolumeLayoutIdentitySelectsTheLocalRoot",
+	"core/launcher/k8s_renderer.go durableRoot -> VolumeDir":    "persisted workload plan layout id and name; launcher layout identity controls",
 
 	"core/frontend/chunkstore/swfs.go SWFS.DeleteEntry -> DeleteEntry":                 "the filer client itself",
 	"cmd/sw-block/chunk_b.go chunkSnapshots -> VolumeDir":                              "prints a dependent's directory from HEAD's dependent record (its name and id); nothing is read or written there",
@@ -105,6 +110,6 @@ func TestDeleteAndDirectorySites_Enumeration(t *testing.T) {
 	sort.Strings(added)
 	sort.Strings(gone)
 	if len(added) != 0 || len(gone) != 0 {
-		t.Fatalf("delete or directory-naming sites changed: classify each (it must not remove a HEAD, a VOLUME or a volume directory, and a directory name must come from a reference or the master's record).\nnew: %v\ngone: %v", added, gone)
+		t.Fatalf("delete or directory-naming sites changed: classify each (it must not remove a volume HEAD, a VOLUME or a volume directory, and a directory name must come from a reference or the master's record).\nnew: %v\ngone: %v", added, gone)
 	}
 }

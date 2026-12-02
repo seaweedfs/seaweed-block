@@ -9,12 +9,12 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"math"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -44,6 +44,7 @@ import (
 )
 
 type flags struct {
+	walHold        frontend.WALHoldConfig
 	logLevel       string
 	cpuProfileDir  string
 	memoryLimitMiB int64
@@ -115,13 +116,13 @@ type flags struct {
 
 	// Durable-backend flags. When --durable-root is set, the iSCSI
 	// and NVMe providers use DurableProvider instead of memback.
-	// --durable-impl selects walstore, smartwal (experimental), or the
-	// explicit parallel-walstore candidate. Empty (default) = auto: an
-	// existing volume opens with its on-disk format, a new one is walstore.
+	// --durable-impl selects walstore or walstore-chunk. Empty (default) =
+	// auto: an existing volume opens with its on-disk format, a new one is
+	// walstore. The removed experimental engines' names are refused typed.
 	// --durable-blocks + --durable-blocksize are used on first-time
 	// storage create.
 	durableRoot string
-	durableImpl string // "" (auto) | "walstore" | "smartwal" | "parallel-walstore" | "walstore-chunk"
+	durableImpl string // "" (auto) | "walstore" | "walstore-chunk"
 	// --chunk-*: the SeaweedFS remote of --durable-impl=walstore-chunk.
 	chunk                                chunkFlags
 	durableBlocks                        uint
@@ -163,6 +164,11 @@ type flags struct {
 	// gating through the durable WriteObserver seam.
 	replicationAck string
 	version        bool
+
+	// memoryLimitFallback says why the default soft memory limit is in
+	// force instead of a cgroup-derived one: the derivation's error. Empty
+	// when a limit was derived, given, or not needed.
+	memoryLimitFallback string
 }
 
 // volumeLockDirTestOnlyFlag is hidden from --help (printVisibleUsage).
@@ -182,10 +188,17 @@ func printVisibleUsage(fs *flag.FlagSet) {
 }
 
 func parseFlags(args []string) (flags, error) {
+	return parseFlagsWithCgroup(args, os.ReadFile)
+}
+
+func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) (flags, error) {
 	var f flags
 	fs := flag.NewFlagSet("blockvolume", flag.ContinueOnError)
+	writePolicy := frontend.DefaultWALHoldConfig()
+	fs.DurationVar(&f.walHold.MaxHold, "wal-hold-timeout", writePolicy.MaxHold, "maximum per-command WAL-pressure hold; positive and at least 5s below --host-io-timeout")
+	fs.DurationVar(&f.walHold.HostIOTimeout, "host-io-timeout", writePolicy.HostIOTimeout, "operator-declared host I/O timeout (host_io_timeout); set to match your hosts when changing io_timeout")
 	fs.StringVar(&f.logLevel, "log-level", "info", "log verbosity: info or debug; timestamps are UTC with microseconds")
-	fs.Int64Var(&f.memoryLimitMiB, "memory-limit-mib", 4*storage.DefaultCutPayloadMemoryBudget/(1<<20), "process Go soft memory limit in MiB (0 preserves GOMEMLIMIT); explicit GOMEMLIMIT is preserved unless this flag is set")
+	fs.Int64Var(&f.memoryLimitMiB, "memory-limit-mib", 4*storage.DefaultCutPayloadMemoryBudget/(1<<20), "process Go soft memory limit in MiB; unset: 90% of the effective cgroup v2 memory.max, or 256 MiB without a limit or when it cannot be derived (one WARN says why); 0 preserves GOMEMLIMIT; explicit GOMEMLIMIT is preserved unless this flag is set")
 	fs.StringVar(&f.masterAddr, "master", "", "master gRPC address (required)")
 	fs.StringVar(&f.serverID, "server-id", "", "this server identity (required)")
 	fs.StringVar(&f.masterTLS.Cert, "master-tls-cert", "", "this node's certificate (PEM) for mutual TLS to blockmaster; its CN must equal --server-id")
@@ -197,8 +210,8 @@ func parseFlags(args []string) (flags, error) {
 	fs.StringVar(&f.dataAddr, "data-addr", "", "data-path address (required)")
 	fs.StringVar(&f.ctrlAddr, "ctrl-addr", "", "control-path address (required)")
 	fs.DurationVar(&f.hbInterval, "heartbeat-interval", 2*time.Second, "heartbeat send interval")
-	fs.DurationVar(&f.recoverTimeout, "recover-timeout", volume.DefaultRecoverTimeout, "how long a primary-assigned replica may stay not promotion-ready before it reports itself unhealthy (recovery_timeout) so the master can fail over")
-	fs.BoolVar(&f.workspaceLease, "workspace-lease", false, "walstore-chunk workspace: require host-owned master lease; fail closed when unavailable")
+	fs.DurationVar(&f.recoverTimeout, "recover-timeout", volume.DefaultRecoverTimeout, "maximum inactivity without new completed recovery or attach work for a primary-assigned replica before it reports unhealthy (recovery_stalled); a wait for master authority pauses it; not a total startup deadline")
+	fs.BoolVar(&f.workspaceLease, "workspace-lease", false, "required for walstore-chunk: require host-owned master lease; fail closed when unavailable")
 	fs.BoolVar(&f.printReadyLine, "t0-print-ready", false, "internal test-only: emit one structured JSON line on stdout on first assignment")
 	fs.BoolVar(&f.enableT1Readiness, "t1-readiness", false, "enable readiness bridge (HealthyPathExecutor) so adapter projection reaches Healthy")
 	fs.StringVar(&f.statusAddr, "status-addr", "", "address for the status HTTP endpoint (e.g. 127.0.0.1:0); empty disables")
@@ -224,7 +237,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.IntVar(&f.ublkQueues, "ublk-queues", 0, "ublk hardware queues (one server thread each); 0 = default 1. Requires --ublk-device")
 	fs.IntVar(&f.ublkQueueDepth, "ublk-queue-depth", 0, "ublk in-flight requests per queue; 0 = default 64. Requires --ublk-device")
 	fs.StringVar(&f.durableRoot, "durable-root", "", "directory for persistent storage files; empty = memback (non-durable)")
-	fs.StringVar(&f.durableImpl, "durable-impl", "", "LogicalStorage impl: empty (default) = auto: an existing volume opens with its on-disk format (a walstore-chunk root needs the explicit walstore-chunk selector), a new volume is created as walstore; or walstore, smartwal (experimental), opt-in parallel-walstore, or opt-in walstore-chunk (walstore published to SeaweedFS; proof of concept); ignored unless --durable-root is set")
+	fs.StringVar(&f.durableImpl, "durable-impl", "", "LogicalStorage impl: empty (default) = auto: an existing volume opens with its on-disk format (a walstore-chunk root needs the explicit walstore-chunk selector), a new volume is created as walstore; or walstore, or opt-in walstore-chunk (walstore published to SeaweedFS; proof of concept); ignored unless --durable-root is set")
 	registerHostLimitFlags(fs, &f.chunk.hostLimit)
 	chunkstore.RegisterSWFSFlags(fs, &f.chunk.filer, &f.chunk.path, &f.chunk.collection, &f.chunk.replication)
 	fs.Bool("chunk-detach-plain-supported", false, "capability: supports idle plain=true on /chunk/detach (no-op flag)")
@@ -248,9 +261,7 @@ func parseFlags(args []string) (flags, error) {
 			"Non-zero relaxes the recovery-scan recycle gate so a replica lagging "+
 			"within the configured envelope still has a catch-up scan path; once a "+
 			"replica falls past this window the engine escalates to rebuild. "+
-			"Substrate semantics: walstore (append-only) honors this directly; "+
-			"smartwal (fixed-size ring) bounds retention via --durable-blocks instead "+
-			"and ignores this flag. Recommended starting value for sustained-write "+
+			"Recommended starting value for sustained-write "+
 			"workloads on walstore: 10000 LSNs (sized to expected replica lag).")
 	fs.DurationVar(&f.degradedProbeInterval, "degraded-probe-interval", 5*time.Second,
 		"primary-side degraded-peer probe loop interval; 0 = OFF. "+
@@ -279,6 +290,9 @@ func parseFlags(args []string) (flags, error) {
 	if err := fs.Parse(args); err != nil {
 		return flags{}, err
 	}
+	if err := f.walHold.Validate(); err != nil {
+		return flags{}, err
+	}
 	if err := logging.ValidateLevel(f.logLevel); err != nil {
 		return flags{}, err
 	}
@@ -290,6 +304,16 @@ func parseFlags(args []string) (flags, error) {
 	})
 	if !memoryFlagSet && os.Getenv("GOMEMLIMIT") != "" {
 		f.memoryLimitMiB = 0
+	} else if !memoryFlagSet && !f.version {
+		// An underivable cgroup limit is the no-limit case: the default stays
+		// in force and applyMemoryLimit warns why. Only an explicit limit
+		// (the flag, or GOMEMLIMIT read by the runtime) may refuse.
+		limit, err := cgroupMemoryLimitMiB(readFile)
+		if err != nil {
+			f.memoryLimitFallback = err.Error()
+		} else if limit != 0 {
+			f.memoryLimitMiB = limit
+		}
 	}
 	if f.memoryLimitMiB < 0 || f.memoryLimitMiB > math.MaxInt64>>20 {
 		return flags{}, fmt.Errorf("--memory-limit-mib out of range")
@@ -317,16 +341,22 @@ func parseFlags(args []string) (flags, error) {
 	if _, _, err := parseReplicationAckProfile(f.replicationAck); err != nil {
 		return flags{}, err
 	}
+	if err := durable.RemovedEngineName(f.durableImpl); err != nil {
+		return flags{}, fmt.Errorf("--durable-impl: %w", err)
+	}
 	switch f.durableImpl {
-	case "", "walstore", "smartwal", "parallel-walstore", "walstore-chunk":
+	case "", "walstore", "walstore-chunk":
 	default:
-		return flags{}, fmt.Errorf("--durable-impl=%q invalid; want empty (auto), walstore, smartwal, parallel-walstore, or walstore-chunk", f.durableImpl)
+		return flags{}, fmt.Errorf("--durable-impl=%q invalid; want empty (auto), walstore, or walstore-chunk", f.durableImpl)
 	}
 	if f.workspaceLease && (f.durableRoot == "" || f.durableImpl != "walstore-chunk") {
 		return flags{}, fmt.Errorf("--workspace-lease requires --durable-root and --durable-impl=walstore-chunk")
 	}
 	if err := validateChunkFlags(f); err != nil {
 		return flags{}, err
+	}
+	if f.durableImpl == "walstore-chunk" && !f.workspaceLease {
+		return flags{}, fmt.Errorf("--workspace-lease is required for walstore-chunk: without a master lease two writers can acknowledge I/O and an old holder can lose acknowledged writes after a forced move; restart with --workspace-lease")
 	}
 	if f.durableWALMultiBlockRecords {
 		if f.durableRoot == "" {
@@ -576,13 +606,11 @@ func main() {
 		fmt.Println(buildinfo.Version("blockvolume"))
 		return
 	}
-	if f.memoryLimitMiB > 0 {
-		debug.SetMemoryLimit(f.memoryLimitMiB << 20)
-	}
 	if err := logging.Configure(f.logLevel); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	applyMemoryLimit(f, log.Printf)
 	os.Exit(run(f))
 }
 
@@ -713,6 +741,9 @@ func runVolume(f flags, exits *processExit) int {
 		blocks, blockSize, geometryErr := durableCreateGeometry(f)
 		var dp *durable.DurableProvider
 		cfg := durable.ProviderConfig{
+			WALHold:                       f.walHold,
+			RecoveryProgress:              h.ReportRecoveryProgress,
+			AuthorityWait:                 h.ReportAuthorityWait,
 			Impl:                          durable.ImplName(f.durableImpl),
 			StorageRoot:                   f.durableRoot,
 			BlockSize:                     blockSize,
@@ -897,7 +928,7 @@ func runVolume(f flags, exits *processExit) int {
 		}
 		if xErr != nil {
 			fmt.Fprintln(os.Stderr, "blockvolume: replica floor init:", xErr)
-			_ = dp.Close()
+			_ = closeProviderAfterSnapshotOperations(status, dp.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
@@ -914,14 +945,18 @@ func runVolume(f flags, exits *processExit) int {
 		switch outcome {
 		case durableStartupFatal:
 			fmt.Fprintln(os.Stderr, "blockvolume: durable storage open:", sErr)
-			_ = dp.Close()
+			_ = closeProviderAfterSnapshotOperations(status, dp.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
 				shutCancel()
 			}
 			_ = h.Close()
-			return 1
+			code, reason := durableOpenFatalExit(sErr)
+			if reason != "" {
+				return reportWorkspaceExit(workspaceExit{code: code, reason: reason, detail: "the local store was written by a newer version: run a newer binary"})
+			}
+			return code
 		case durableStartupFaulted:
 			fmt.Fprintln(os.Stderr, "blockvolume: durable recovery failed:", evidence)
 			return waitFaultedDurableRecovery(exits.done, h, status, durableProv, evidence)
@@ -959,7 +994,7 @@ func runVolume(f flags, exits *processExit) int {
 		store := durableProv.LogicalStorage(f.volumeID)
 		if store == nil {
 			fmt.Fprintln(os.Stderr, "blockvolume: replication wire: LogicalStorage(", f.volumeID, ") returned nil")
-			_ = durableProv.Close()
+			_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
@@ -977,7 +1012,7 @@ func runVolume(f flags, exits *processExit) int {
 		repMode, writeAck, err := parseReplicationAckProfile(f.replicationAck)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "blockvolume:", err)
-			_ = durableProv.Close()
+			_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
@@ -1052,7 +1087,7 @@ func runVolume(f flags, exits *processExit) int {
 			if err := replVolume.ConfigurePeerLifecycleHook(peerRegistry.OnPeerAdded, peerRegistry.OnPeerRemoved); err != nil {
 				fmt.Fprintln(os.Stderr, "blockvolume: peer lifecycle hook:", err)
 				_ = replVolume.Close()
-				_ = durableProv.Close()
+				_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 					_ = status.Close(shutCtx)
@@ -1072,7 +1107,7 @@ func runVolume(f flags, exits *processExit) int {
 			if err := replVolume.ConfigureProbeLoop(loopCfg, probeFn, time.Now); err != nil {
 				fmt.Fprintln(os.Stderr, "blockvolume: probe loop configure:", err)
 				_ = replVolume.Close()
-				_ = durableProv.Close()
+				_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 					_ = status.Close(shutCtx)
@@ -1084,7 +1119,7 @@ func runVolume(f flags, exits *processExit) int {
 			if err := replVolume.StartProbeLoop(); err != nil {
 				fmt.Fprintln(os.Stderr, "blockvolume: probe loop start:", err)
 				_ = replVolume.Close()
-				_ = durableProv.Close()
+				_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 					_ = status.Close(shutCtx)
@@ -1120,7 +1155,7 @@ func runVolume(f flags, exits *processExit) int {
 			fmt.Fprintln(os.Stderr, "blockvolume: replica listener role:", err)
 			replListen.Stop()
 			_ = replVolume.Close()
-			_ = durableProv.Close()
+			_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 			if status != nil {
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
 				_ = status.Close(shutCtx)
@@ -1272,7 +1307,7 @@ func runVolume(f flags, exits *processExit) int {
 						_ = replVolume.Close()
 					}
 					if durableProv != nil {
-						_ = durableProv.Close()
+						_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 					}
 					if status != nil {
 						shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1338,7 +1373,7 @@ func runVolume(f flags, exits *processExit) int {
 					_ = replVolume.Close()
 				}
 				if durableProv != nil {
-					_ = durableProv.Close()
+					_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				}
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1412,7 +1447,7 @@ func runVolume(f flags, exits *processExit) int {
 					_ = replVolume.Close()
 				}
 				if durableProv != nil {
-					_ = durableProv.Close()
+					_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 				}
 				if status != nil {
 					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1443,8 +1478,9 @@ func runVolume(f flags, exits *processExit) int {
 	// exact drain; it cannot ACK a merely requested or failed close.
 	h.FenceWorkspaceLease()
 	var drainErr error
+	drainErr = errors.Join(drainErr, stopSnapshotOperationsForShutdown(status))
 	if leaseStop != nil && durableProv != nil {
-		drainErr = durableProv.Backend(f.volumeID).StopIO(leaseStop.ctx, "workspace lease fenced")
+		drainErr = errors.Join(drainErr, durableProv.Backend(f.volumeID).StopIO(leaseStop.ctx, "workspace lease fenced"))
 	}
 	h.SetFrontendTargets(nil)
 	// The ublk device drains with the other frontends: its Close (STOP_DEV,
@@ -1487,7 +1523,7 @@ func runVolume(f flags, exits *processExit) int {
 	// closes backends first (flags them closed) then storage files
 	// (releases fd + final fsync).
 	if durableProv != nil {
-		drainErr = errors.Join(drainErr, durableProv.Close())
+		drainErr = errors.Join(drainErr, closeProviderAfterSnapshotOperations(status, durableProv.Close))
 	}
 	if status != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -1658,7 +1694,7 @@ func waitFaultedDurableRecovery(stop <-chan struct{}, h *volume.Host, status *vo
 	<-stop
 
 	if durableProv != nil {
-		_ = durableProv.Close()
+		_ = closeProviderAfterSnapshotOperations(status, durableProv.Close)
 	}
 	if status != nil {
 		shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)

@@ -57,7 +57,9 @@ var testIDs sync.Map
 // names against testIDs.
 func useMemChunkStore(t *testing.T, store *memChunkStore) {
 	t.Helper()
-	prev, prevResolve, prevRestore := dialChunkFiler, resolveVolumeID, restoreCreateRPC
+	assumeSingleFilerFixture(t)
+	prev, prevResolve, prevRestore, prevLevel := dialChunkFiler, resolveVolumeID, restoreCreateRPC, readClusterFormatLevel
+	readClusterFormatLevel = func(context.Context, string) (uint32, error) { return 0, nil } // a test sets its own level
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return store, func() error { return nil }, nil }
 	resolveVolumeID = testResolve
 	restoreCreateRPC = func(ctx context.Context, _ string, req *control.CreateVolumeRequest) (*control.CreateVolumeResponse, error) {
@@ -79,7 +81,9 @@ func useMemChunkStore(t *testing.T, store *memChunkStore) {
 		}
 		return &control.CreateVolumeResponse{VolumeId: req.GetVolumeId(), LayoutId: tid.String(), StoreReady: true}, nil
 	}
-	t.Cleanup(func() { dialChunkFiler, resolveVolumeID, restoreCreateRPC = prev, prevResolve, prevRestore })
+	t.Cleanup(func() {
+		dialChunkFiler, resolveVolumeID, restoreCreateRPC, readClusterFormatLevel = prev, prevResolve, prevRestore, prevLevel
+	})
 }
 
 func testResolve(_ context.Context, _ string, name string) (layout.VolumeID, error) {
@@ -307,6 +311,9 @@ func TestOpsChunk_AbsentVolume(t *testing.T) {
 	if code, out, _ := runChunk(cliArgs("snapshots", volArgs("volume", v))...); code != chunkExitFailed || chunkErrorOut(t, out).Code != "volume_not_found" {
 		t.Fatalf("snapshots of an absent volume: %d %q", code, out)
 	}
+	if code, out, _ := runChunk(cliArgs("snapshot-delete", volArgs("volume", v), []string{"--name", "daily"})...); code != chunkExitFailed || chunkErrorOut(t, out).Code != "volume_not_found" {
+		t.Fatalf("snapshot-delete by name of an absent volume: %d %q", code, out)
+	}
 	if code, out, _ := runChunk(cliArgs("show", volArgs("volume", v))...); code != 0 || !strings.Contains(out, `"head":null`) {
 		t.Fatalf("show of an absent volume: %d %q", code, out)
 	}
@@ -428,4 +435,13 @@ func TestOpsChunkVolumeDeleteRequiresTheMastersLeaseProof(t *testing.T) {
 	if err != nil || !found || h.State != layout.StateLive {
 		t.Fatalf("HEAD changed despite refused proof: %+v %v %v", h, found, err)
 	}
+}
+
+// Catalog fixtures model one in-memory namespace; inject that census result
+// explicitly. Production clients must perform the live SWFS group census.
+func assumeSingleFilerFixture(t *testing.T) {
+	t.Helper()
+	prev := checkSingleFiler
+	checkSingleFiler = func(context.Context, chunkstore.Filer) error { return nil }
+	t.Cleanup(func() { checkSingleFiler = prev })
 }

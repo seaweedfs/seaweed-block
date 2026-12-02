@@ -26,11 +26,10 @@ writing guest:
    replica, so a replica whose connection dropped can keep showing `healthy` while it misses writes. Use `sync-quorum`
    when the replicas must hold the data.
 
-**Planned for v1.0.1.** Supported: RF3 `sync-quorum` installed on hosts (writes continue through one replica's
-fault, and that replica returns by itself), and RF2 `sync-quorum` with its limit (no acknowledged write is lost and
-failover is automatic, but writes stop while either replica is out). `sync-all` and Kubernetes RF3 stay a preview. In
-every replicated configuration, an old primary cut off from blockmaster by a partition may keep serving reads of
-older data until its lease ends.
+**Planned for a later release.** Supported replicated volumes are planned for a later release; v1.0.1 keeps every replicated
+configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
+by a lease and may serve stale reads to a guest still connected to it; do not use replicated volumes for data you
+cannot lose.
 
 **Carrying over.** No change to the store format is planned for the release that lifts the preview, so a replicated
 volume created under it is expected to carry over without re-creating it. That release's design is still under

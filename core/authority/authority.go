@@ -124,10 +124,17 @@ type Publisher struct {
 	// (SetIncarnationSource); its own lock, never taken under mu.
 	incarnationMu sync.RWMutex
 	incarnationOf func(volumeID, replicaID, dataAddr, ctrlAddr string) string
+	// lineChanged is told the volume of every published line (the
+	// observation build reads lines, and no heartbeat carries them).
+	lineChanged func(volumeID string)
 
 	mu    sync.Mutex
 	state map[subKey]assignmentState
-	subs  map[subKey][]*subscription
+	// replicas indexes state by volume: the replica ids of every key of
+	// that volume. Kept by setStateLocked, the only writer of state, so a
+	// per-volume read costs that volume's replicas, not every line.
+	replicas map[string]map[string]struct{}
+	subs     map[subKey][]*subscription
 
 	// P14 S5 — durable authority store. Optional; nil means
 	// in-memory only (existing behavior, used by tests and
@@ -175,12 +182,17 @@ type Publisher struct {
 	// Lease renewal state (workspace_lease_view.go). leaseMu is a memory-only
 	// leaf: lock order p.mu -> leaseMu, never the reverse, and nothing is
 	// acquired, waited on or written while it is held.
-	leaseMu        sync.Mutex
-	leaseViews     map[string]*leaseView
-	leaseClosing   bool
-	leaseStats     leaseCounters // guarded by leaseMu
-	leaseLog       func(string)  // renewal-path notes; nil = log.Print (test seam)
-	extWG          sync.WaitGroup
+	leaseMu    sync.Mutex
+	leaseViews map[string]*leaseView
+
+	// formatLevel is the cluster's format level (workspace_lease_v100.go):
+	// 0 keeps v1.0's master semantics (a current lease horizon, version-1
+	// records), 1 is v1.1's. Written under mu and leaseMu, read under
+	// either.
+	formatLevel uint32
+	// Level 0's horizon extender (workspace_lease_v100.go).
+	leaseClosing   bool           // guarded by mu and leaseMu
+	extWG          sync.WaitGroup // admitted extenders
 	extendFailures map[string]int // guarded by mu
 
 	// testAfterIssuePublish, when set by a test, runs under mu right after
@@ -248,6 +260,7 @@ func NewPublisher(dir Directive, opts ...PublisherOption) *Publisher {
 	p := &Publisher{
 		dir:                dir,
 		state:              make(map[subKey]assignmentState),
+		replicas:           map[string]map[string]struct{}{},
 		subs:               make(map[subKey][]*subscription),
 		writeSeqByVolume:   map[string]uint64{},
 		workspace:          map[string]*WorkspaceState{},
@@ -256,6 +269,7 @@ func NewPublisher(dir Directive, opts ...PublisherOption) *Publisher {
 		workspaceNow:       time.Now,
 		workspaceTTL:       30 * time.Second,
 		leaseViews:         map[string]*leaseView{},
+		formatLevel:        1,
 		extendFailures:     map[string]int{},
 	}
 	for _, opt := range opts {
@@ -301,7 +315,7 @@ func (p *Publisher) reloadFromStore() {
 			loaded.info.Primary = *rec.Primary
 		}
 		p.captureAssignmentOwner(&loaded.info, rec.Workspace)
-		p.state[key] = loaded
+		p.setStateLocked(key, loaded)
 		if rec.WriteSeq > p.writeSeqByVolume[rec.VolumeID] {
 			p.writeSeqByVolume[rec.VolumeID] = rec.WriteSeq
 		}
@@ -480,6 +494,14 @@ func (p *Publisher) SetIncarnationSource(of func(volumeID, replicaID, dataAddr, 
 	p.incarnationMu.Unlock()
 }
 
+// SetLineChangeHook registers fn, told the volume of every published line
+// after the publication (outside the publisher's lock). nil removes it.
+func (p *Publisher) SetLineChangeHook(fn func(volumeID string)) {
+	p.incarnationMu.Lock()
+	p.lineChanged = fn
+	p.incarnationMu.Unlock()
+}
+
 func (p *Publisher) apply(ask AssignmentAsk) error {
 	if p.publicationAdmission != nil {
 		return p.publicationAdmission(ask, func() error { return p.applyWithWorkspaceMove(ask, nil) })
@@ -556,7 +578,7 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 		// any slot of the volume holds an authority line, a Bind for
 		// another slot would mint a second epoch-1 line beside it.
 		// Moving authority to another slot is IntentReassign.
-		if bound, ok := boundReplicaForVolume(p.state, ask.VolumeID); ok {
+		if bound, ok := boundReplicaForVolume(p.volumeStateLocked(ask.VolumeID), ask.VolumeID); ok {
 			p.mu.Unlock()
 			return fmt.Errorf("%w: volume %s is already bound to replica %s; use Reassign",
 				ErrBindAlreadyBound, ask.VolumeID, bound)
@@ -625,7 +647,7 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 		// establishment is the IntentBind path, not this one —
 		// using Reassign to create a volume's very first binding
 		// would confuse the per-volume monotonic line.
-		maxEpoch := maxPublishedEpochForVolume(p.state, ask.VolumeID)
+		maxEpoch := maxPublishedEpochForVolume(p.volumeStateLocked(ask.VolumeID), ask.VolumeID)
 		if maxEpoch == 0 {
 			p.mu.Unlock()
 			return ErrReassignNotBound
@@ -661,7 +683,7 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 		// planned (after the planned-move guard, no fence), or heal (the
 		// line's own primary, at this epoch). No path mints one without.
 		if ask.Evidence.Kind == adapter.PrimaryKindPromotion {
-			if err := promotionBasisHolds(ask, next.Epoch, p.state, maxEpoch); err != nil {
+			if err := promotionBasisHolds(ask, next.Epoch, p.volumeStateLocked(ask.VolumeID), maxEpoch); err != nil {
 				p.mu.Unlock()
 				return fmt.Errorf("%w: volume %s replica %s: %v", ErrPromotionUnfenced, ask.VolumeID, ask.ReplicaID, err)
 			}
@@ -703,6 +725,7 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 		if issuedWorkspace != nil {
 			record.Workspace = cloneWorkspace(issuedWorkspace)
 		}
+		record.EnvelopeVersion = p.envelopeVersionLocked()
 		if err := p.store.Put(record); err != nil {
 			// State mutation hasn't happened yet; nothing to
 			// unwind. Just report the failure.
@@ -726,7 +749,7 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 		p.workspace[ask.VolumeID] = issuedWorkspace
 	}
 
-	p.state[k] = assignmentState{info: next, present: true}
+	p.setStateLocked(k, assignmentState{info: next, present: true})
 	if issuedWorkspace != nil {
 		// The issued move starts the new holder's lease (issuedAt+TTL grant).
 		p.publishIssuedLeaseLocked(ask.VolumeID, issuedAt.Add(p.workspaceTTL))
@@ -751,8 +774,47 @@ func (p *Publisher) applyWithWorkspaceMove(ask AssignmentAsk, grant *workspaceGr
 	if p.observer != nil {
 		safeInvokePublishObserver(p.observer, PublishEvent{Info: next, Ask: ask})
 	}
+	p.incarnationMu.RLock()
+	changed := p.lineChanged
+	p.incarnationMu.RUnlock()
+	if changed != nil {
+		changed(ask.VolumeID)
+	}
 	return nil
 }
+
+// setStateLocked records the state of key k and indexes it under its
+// volume. It is the only writer of p.state. p.mu held.
+func (p *Publisher) setStateLocked(k subKey, st assignmentState) {
+	p.state[k] = st
+	r := p.replicas[k.volumeID]
+	if r == nil {
+		r = map[string]struct{}{}
+		p.replicas[k.volumeID] = r
+	}
+	r[k.replicaID] = struct{}{}
+}
+
+// volumeStateLocked is the state of every key of one volume, read through
+// the index: O(replicas of the volume), whatever the number of volumes.
+// p.mu held.
+func (p *Publisher) volumeStateLocked(volumeID string) map[subKey]assignmentState {
+	out := make(map[subKey]assignmentState, len(p.replicas[volumeID]))
+	for r := range p.replicas[volumeID] {
+		k := subKey{volumeID: volumeID, replicaID: r}
+		if st, ok := p.state[k]; ok {
+			out[k] = st
+		}
+	}
+	if check := testLineIndexCheck; check != nil {
+		check(p, volumeID, out)
+	}
+	return out
+}
+
+// testLineIndexCheck, set by tests, is called with every per-volume read
+// of the index, so the package's tests check the index against the scan.
+var testLineIndexCheck func(p *Publisher, volumeID string, got map[subKey]assignmentState)
 
 func safeInvokePublishObserver(observer func(PublishEvent), event PublishEvent) {
 	defer func() {

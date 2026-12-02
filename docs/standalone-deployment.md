@@ -84,8 +84,9 @@ The binaries take command-line flags. The `SWB_*` variables are read only by
 the example units, which turn them into flags. blockvolume itself reads only
 `SW_BLOCK_ISCSI_CHAP_USERNAME` and `SW_BLOCK_ISCSI_CHAP_SECRET`.
 
-Both blockvolume units restart failed processes after 5 seconds, except exit 78
-(a no-restart outcome; the final log line names the reason). Exit 75 retries
+All shipped blockvolume units restart failed processes after 5 seconds, except
+exit 78 (superseded/deleted) and exit 79 (a revocation ACK is already recorded);
+these are no-restart outcomes, and the final log line names the reason. Exit 75 retries
 through the ordinary lease and HEAD-claim gates.
 `StartLimitIntervalSec=600` and `StartLimitBurst=10` in `[Unit]` allow at most
 10 starts in a 10-minute window; another start in that window is refused and
@@ -287,7 +288,11 @@ listener before it has an assignment. Without one, the status shows
 | No error in either log, and `"Epoch":0` stays | `--expected-slots-per-volume` differs from the slot count (step 2), or `--server-id` or `--replica-id` differ from the slot (step 3) |
 | blockmaster logs `authority: rejected ask ...: workspace publication: no lifecycle VolumeRecord for v1; register it (CreateVolume) before publishing` | blockmaster runs with `--lifecycle-store`: a topology slot is then not enough, the volume also needs a volume record (below) |
 
-**Workspace lease volumes (`--workspace-lease`).** Besides the steps above,
+**Workspace lease volumes (`--workspace-lease`).** The flag is required for every
+`--durable-impl=walstore-chunk` volume. Blockvolume refuses to start without it:
+unleased holders can both acknowledge writes, and an old holder can lose
+acknowledged writes after a forced move. Plain walstore volumes do not require
+this flag. Besides the steps above,
 blockmaster needs `--workspace-rpc`, `--chunk-filer` (and blockvolume's
 `--chunk-path`, when not the default) and `--lifecycle-store`, and the volume needs a single-replica volume record in
 that store. To create and place an RF1 volume online on an already registered
@@ -400,9 +405,9 @@ volume or prove frontend readiness.
 | `SWB_DATA_ADDR`, `SWB_CTRL_ADDR` | `--data-addr`, `--ctrl-addr` | required | Data-path and control-path addresses |
 | `SWB_STATUS_ADDR` | `--status-addr` | empty (off) | Status HTTP endpoint; loopback only, unauthenticated |
 | `SWB_HEARTBEAT_INTERVAL` | `--heartbeat-interval` | `2s` | Heartbeat interval |
-| `SWB_RECOVER_TIMEOUT` | `--recover-timeout` | `30s` | Time to become promotion-ready before reporting `recovery_timeout` |
+| `SWB_RECOVER_TIMEOUT` | `--recover-timeout` | `30s` | Time without completed recovery work before reporting `recovery_stalled` (paused while awaiting master authority) |
 | `SWB_DURABLE_ROOT` | `--durable-root` | empty (in memory, not durable) | Storage directory; writable by the service user |
-| `SWB_DURABLE_IMPL` | `--durable-impl` | empty (auto) | Auto creates new volumes as `walstore`, opens existing ones with their on-disk format, and refuses a `walstore-chunk` root; so does every explicit value other than `walstore-chunk` (a chunk root holds data that may live only in the remote HEAD: open it with `--durable-impl=walstore-chunk` and its remote configuration). Explicit: `walstore`, `walstore-chunk` (workspace, proof of concept), `smartwal` (experimental). The examples set `walstore`. |
+| `SWB_DURABLE_IMPL` | `--durable-impl` | empty (auto) | Auto creates new volumes as `walstore`, opens existing ones with their on-disk format, and refuses a `walstore-chunk` root; so does every explicit value other than `walstore-chunk` (a chunk root holds data that may live only in the remote HEAD: open it with `--durable-impl=walstore-chunk` and its remote configuration). Explicit: `walstore`, `walstore-chunk` (workspace, proof of concept). The removed experimental engines (`smartwal`, `parallel-walstore`) are refused. The examples set `walstore`. |
 | `SWB_DURABLE_BLOCKS` | `--durable-blocks` | `2048` | Blocks on first create |
 | `SWB_DURABLE_BLOCKSIZE` | `--durable-blocksize` | `4096` | Block size on first create |
 | `SWB_NVME_LISTEN` | `--nvme-listen` | empty (off) | NVMe/TCP target; loopback only, no authentication |
@@ -427,23 +432,29 @@ volume or prove frontend readiness.
 | `SWB_CHUNK_PATH` | `--chunk-path` | `/swblock/chunks` | Filer directory, one directory per volume |
 | `SWB_CHUNK_COLLECTION`, `SWB_CHUNK_REPLICATION` | `--chunk-collection`, `--chunk-replication` | empty (filer default) | Placement of chunk needles |
 | `SWB_CHUNK_CAPTURE_INTERVAL` | `--chunk-capture-interval` | `0` (no timer) | Automatic cut interval, e.g. `15m` |
-| `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period at a per-volume offset, the newest N kept), or `off` |
+| `SWB_CHUNK_SNAPSHOT_SCHEDULE` | `--chunk-snapshot-schedule` | `daily:7` | Scheduled named snapshots: `daily:N` or `weekly:N` (one per period on a stable per-volume grid, the newest N kept), or `off` |
 | `SWB_CHUNK_UPLOAD_CONCURRENCY` | `--chunk-upload-concurrency` | `8` | Parallel chunk uploads (1..64) |
 | `SWB_CHUNK_CONTROL_ENDPOINT` | `--chunk-control-endpoint` | `false` | `/chunk/*` routes on the status listener |
-| `SWB_WORKSPACE_LEASE` | `--workspace-lease` | `false` | Require a master lease; fail closed without one |
+| `SWB_WORKSPACE_LEASE` | `--workspace-lease` | `false` | Required for walstore-chunk: require a master lease; fail closed without one |
 | `SWB_VOLUME_EXTRA_ARGS` | any | empty | Other flags (Kubernetes gate and source-gated flags) |
 
 The `--chunk-*` and `--workspace-lease` flags are refused unless
 `--durable-impl=walstore-chunk`; leave them at their defaults otherwise.
 
 `--chunk-filer` must name the only filer of its filer group. At startup
-blockvolume asks that filer for its masters, then every master for the
-filers in the group. It starts only when a master lists exactly that filer.
-Any master listing another filer, or several, refuses at once. If no master
-lists it yet (a fresh filer registers with its master some seconds after it
-serves), or none answers, blockvolume asks again every second until 60 s,
-then refuses. This is checked at startup only; do not add filers to the
-group while volumes run.
+blockvolume asks that filer for its masters, then requires every configured
+master to answer and name the same leader. Only that leader's list decides:
+it must contain exactly the configured filer, and the selected master must
+confirm its leadership again after listing. A follower's empty list is
+not evidence for or against admission. A leader listing another filer or
+several refuses at once. Missing master answers, disagreement about the
+leader, or an empty leader list retry every second within 60 s, then refuse.
+The check does not detect a second filer started within about 15 seconds
+before the volume, or at any time after it starts, because the leader's
+registration list can lag: do not add filers to the group while volumes run.
+SeaweedFS 4.53 provides the typed `GetMasterConfiguration.leader` report
+(verified against that release's protocol and implementation); other versions
+are not qualified here, and a master lacking the report is refused at the bound.
 
 ## Notes
 
@@ -462,6 +473,12 @@ group while volumes run.
   The device lookup below, and the CSI node plugin's, find the namespace as an `nvmeXnY` entry under
   `/sys/class/nvme-subsystem/nvme-subsysN/`; with multipath off that directory holds no namespace entry and
   neither finds the device. Check: `cat /sys/module/nvme_core/parameters/multipath` must print `Y`.
+- **A partition longer than `--ctrl-loss-tmo` less about 50 s (about 130 s with the 180 s in the commands on this
+  page) removes the disk from the guest:** the holder serves again about 50 s after the link is back, and by then
+  the host has given up on the controller and the namespace's device has gone. A longer value, or
+  `--ctrl-loss-tmo=-1` (retry without end), keeps the device, and its I/O blocks until the holder serves again
+  ([host connect settings](operator-guide.md#host-connect-settings)). The setting retries the configured address
+  only; after a move the guest must connect to the new host.
 - ublk needs root. Use `sw-blockvolume-ublk.service` instead of editing the
   unprivileged unit, and load `ublk_drv` at boot
   (`echo ublk_drv | sudo tee /etc/modules-load.d/ublk.conf`).
@@ -671,9 +688,8 @@ step stops it. In order, it:
   prints `PASS` and the artifact directory. An exit trap unmounts,
   disconnects and stops the processes.
 
-The script's default engine is `SW_BLOCK_DURABLE_IMPL=smartwal`; the command
-above sets `walstore`, the engine used by the Kubernetes chart and the
-workspace path. There is no equivalent script for ublk yet.
+The script's default engine is `SW_BLOCK_DURABLE_IMPL=walstore`, the engine
+used by the Kubernetes chart and the workspace path. There is no equivalent script for ublk yet.
 
 ## Planned workspace hand-over
 
@@ -705,7 +721,12 @@ Perform a clean hand-over in this order:
    what happened, so a seal that runs out still answers within the timeout,
    aborted (nothing published, the volume serves again) or unknown.
    Busy admission refuses the operation. Do not proceed on any failure or
-   unknown outcome. JSON remains on stdout; a successful command also prints
+   unknown outcome. A seal that runs out of time keeps the chunks it uploaded
+   and compared while the volume's process keeps running: rerun the same
+   command, and each rerun reuses the chunks already uploaded and compared,
+   so it advances. Seal a large volume by rerunning, never by a revoke with
+   `--without-seal`, which abandons the writes not yet published.
+   JSON remains on stdout; a successful command also prints
    `sealed HEAD generation: G` on its own stderr line, taken from the same
    JSON `headGen` field on stdout. Copy the positive `G`.
 3. Request revocation using that seal and the identity from `show`:
@@ -766,7 +787,7 @@ The commands below use these placeholders:
 
 ### Scheduled snapshots
 
-- **Schedule:** with the default `--chunk-snapshot-schedule=daily:7`, each attached volume takes one named snapshot (`sched-<UTC time>`) once per 24 h, at a per-volume offset rather than at a wall-clock hour.
+- **Schedule:** with the default `--chunk-snapshot-schedule=daily:7`, each attached volume takes one named snapshot (`sched-<UTC time>`) per 24 h. On attach, HEAD's newest scheduled snapshot seeds the last success and the next due time (the first per-volume grid slot after its creation time); an overdue snapshot or a volume without scheduled history is due immediately. After the immediate first attempt, slots stay spread by a deterministic per-volume offset on a grid anchored at the Unix epoch, independent of boot time. Restarting does not reset that age, shift the grid or postpone a missed attempt. A scheduled creation time ahead of this host's clock is treated as now, so it cannot push the next attempt beyond one period. A recent manual snapshot does not reset the scheduled clock. After seeding, the running worker uses monotonic time; persisted creation times rely on the hosts' wall clocks being synchronized.
 - **Retention:** keeps the newest 7 scheduled snapshots. It counts only the scheduled class, so other snapshots are not affected.
 - **Deleting by hand:** scheduled snapshots are safe to delete with `snapshot-delete` like any other.
 - **Restoring volumes:** a volume still restoring is skipped, and the skip is counted.
@@ -848,10 +869,34 @@ must also match VOLUME; the eight-character directory suffix is not an identity
 check. Source and restore-target chunks are checked in their owners' canonical
 directories using each reference's full owner id.
 
+The default `--depth bindings` (also named `meta`) checks each distinct chunk's
+filer entry and its declared size against its owner's VOLUME geometry (including
+the final partial chunk), then checks the backing needle's existence and size
+using HTTP HEAD without downloading its body. A missing needle behind a present
+entry is MISSING. A successful replica is sufficient; when none succeeds,
+an operational failure makes the pass incomplete rather than proving absence. This does
+not detect same-size content damage; use `--depth data` for the hash check.
+SeaweedFS 4.53 reads only metadata for ordinary uncompressed 4 MiB needles on
+HEAD, but may read small needles internally. Roots and segments are still
+read and decoded, and shared immutable objects are checked once per pass.
+Inline filer entries are checked directly from the content returned by the
+lookup; they have no backing needle and require no needle HEAD.
+
 Verify is read-only: exit 0 means complete with no findings, 3 means complete
 with findings, 1 means incomplete, and 2 means invalid arguments. `--depth data`
 checks chunk hashes and requires an explicit timeout. `--orphans` only reports;
-it never deletes anything. Master connections use the same TLS environment as
+it never deletes anything. Verify checks every named snapshot in turn, without
+pacing; it has no flag to choose snapshots or to set a pace, and a command that
+passes one is refused (exit 2), even with its default value.
+
+`MISSING` and `ORPHAN` findings require matching nonzero generations on the
+HEAD read before the walk and the confirmation read after it. Live dependent
+HEADs used for orphan reachability are confirmed too. A changed, absent,
+unreadable or generation-less HEAD makes the pass incomplete (exit 1), with
+those findings suppressed; retry against a stable volume. HEAD generation advances
+on every cut, snapshot and cleaning pass, so MISSING/ORPHAN verification may never
+complete on a served volume; run it on a stopped volume or between cuts, snapshots
+and cleaning passes. This is an observation window, not a lock against later writes. Master connections use the same TLS environment as
 the other `sw-block ops` commands.
 
 
@@ -908,17 +953,22 @@ A restore makes a new volume from a snapshot. The new volume reads every chunk i
 
    This creates `v2` from the snapshot and prints one JSON document. It is idempotent by `--request-id` (a generated id is printed when you omit it); reuse it to retry an uncertain result. `--master` is required: it resolves each volume's layout id.
 
+   While a large restore is being created, do not move or detach other volumes; a move that fails then is retried after the restore completes.
+
    The JSON `target` is the store directory, `"target":"v2-<id8>"`, where `<id8>` is the first eight hex digits of v2's layout id. The public volume name remains `v2`: keep using `--volume v2`, `--source v2`, `blockvolume --volume-id v2` and status queries with `volume=v2`. The directory printed in the result is not a replacement name for those arguments. Resolve v2's full layout id through the master for `blockvolume --layout-id` as described [above](#resolve-the-local-volumes-layout-id).
 3. **Start v2's blockvolume** with the normal standalone command, its own volume id, endpoints and local root, the source's geometry (`--durable-blocks` and `--durable-blocksize`, for example `65536` and `4096`), and the same chunk settings as the source (`--chunk-filer`, `--chunk-path`, `--chunk-control-endpoint`). v2 serves at once. A start with other geometry flags is refused with `geometry_mismatch` and exits 78, creating no local store; the refusal names the record's values.
 4. **Reads fill v2.** A block in a chunk that v2 does not hold yet is read from the source's snapshot; the read waits for that chunk, which is then kept locally. There is no background copy: a chunk that is never read stays in the source's snapshot.
    - Progress is the volume's count of chunks still absent: `Chunk.Stats.AbsentChunks` in `GET http://STATUS_OF_V2/status/durable?volume=v2` (0 means every chunk is local).
-   - That progress is written to v2's local store at its next checkpoint. If v2's blockvolume is killed before then, the chunks it made local since are absent again after the restart and are fetched again from the source's snapshot on their next read. No data is lost: the source's snapshot still holds them.
+   - That progress is written to v2's local store when v2 is written to, or at its next checkpoint; a volume that has only been read takes none. After any restart of v2's blockvolume before then, clean or not, the chunks it made local are absent again and are fetched again from the source's snapshot on their next read. No data is lost: the source's snapshot still holds them.
    - To make every chunk local, read the whole device once (for example with `dd` to `/dev/null`).
    - **A restored volume takes no scheduled snapshot until its whole device has been read once**: while any chunk is absent, each scheduled snapshot is skipped and counted as `restoring`.
    - A manual snapshot (`ops chunk snapshot`) is taken in that state too. It names the source's chunks for every chunk v2 has not made local, so, like any snapshot of v2, it cannot be restored (below).
 
 #### Lifetime of a restore target
 
+- **v2 never becomes independent of the source snapshot**, not even after its whole device has been read: the
+  snapshot stays pinned while v2 exists and counts toward the source's limit of 10 snapshots, and the source volume
+  cannot be deleted before v2. Making a restored volume independent is planned for a later release.
 - **The source snapshot cannot be deleted** while v2 exists: `ops chunk snapshot-delete` is refused with `snapshot_has_dependents`. Delete v2 first (see [Delete a volume](volume-lifecycle.md#delete-a-volume)); the snapshot can be deleted after that.
 - **A snapshot of v2 cannot be restored:** it names the source's chunks. The restore exits 1 with `"code":"restore_source_not_own"` (from the master's typed reason, not its text) and a message ending in `snapshot names another volume's chunks: "<snapshot>"`. The refused restore changes nothing: the target name stays free, and a restore from the source's own snapshot may use it.
 - **v2's own writes stay in v2:** the source's snapshot never changes.
@@ -977,3 +1027,38 @@ not enable an off schedule or change the subsequent daily/weekly slots. An off
 or stopped schedule returns `schedule_not_running`. The route shares the other
 chunk control routes' opt-in and loopback-only restrictions.
 
+
+### Conditional HEAD startup check
+
+Blockmaster and blockvolume catalog startup first checks the single-filer
+configuration, then probes conditional HEAD updates in a random
+`.startup-head-probe-<id>` directory under the configured chunk path. A fresh
+inline HEAD at generation 1 must reject an update expecting generation 2 and
+remain unchanged. An accepted wrong-generation update, an ambiguous answer or a
+changed probe refuses startup. Only the filer's definite failed-condition answer
+qualifies; a missing-entry answer does not prove the condition was checked.
+A cleanup failure logs the leftover path and does
+not refuse a start whose probe succeeded. No volume HEAD or chunk payload is touched. The random identity labels only this
+probe's HEAD and directory; it is never registered as a lifecycle volume or
+written into a VOLUME entry. The identity-mint guard explicitly classifies this
+isolated capability check; actual volume identities still come from lifecycle
+create.
+
+The exchange is bounded by 10 seconds plus up to 5 seconds for non-recursive
+cleanup, in addition to the single-filer census. The service account needs
+create/read/list/update/delete permission under the chunk path. A failed or lost
+create answer may leave the named probe directory for inspection; the error
+names it. A daemon killed before cleanup can also leave a
+`.startup-head-probe-<id>` directory; these disposable probe directories are safe
+to delete. After the next catalog start proves conditional support and admits
+its caller, a background task lists exact reserved probe names. If any exist,
+it waits the existing 10-second exchange plus 5-second cleanup window before
+removing only the observed HEAD entries and empty directories, non-recursively.
+The wait, listing and removals do not delay catalog readiness. Newly listed
+names with anything other than 32 lower-case nonzero hex digits after the prefix
+are not probes; real volume directories end in a separate `-<8 hex>` suffix.
+Each sweep RPC has a 5-second bound; a failed sweep logs a warning and a later
+start retries. Closing the filer client cancels and joins this background task.
+An undeletable leftover cannot add a sweep delay to later starts. This is an
+admission check, not an ongoing fence against later filer
+configuration changes.

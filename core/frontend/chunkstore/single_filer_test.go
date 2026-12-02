@@ -3,7 +3,9 @@ package chunkstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -40,18 +42,52 @@ type nodesMaster struct {
 	filers []string
 	emptyN int  // the first emptyN calls list no filer (not registered yet)
 	stall  bool // never answers (until the caller's deadline)
-	calls  int
-	got    *masterpb.ListClusterNodesRequest
+	// early, with stall: answers DeadlineExceeded this long BEFORE its own
+	// deadline, as a gRPC server whose deadline (from the client's
+	// grpc-timeout) runs out ahead of the client's context does.
+	early        time.Duration
+	calls        int
+	got          *masterpb.ListClusterNodesRequest
+	leader       string
+	leaderOnList string
+}
+
+func (m *nodesMaster) GetMasterConfiguration(ctx context.Context, _ *masterpb.GetMasterConfigurationRequest) (*masterpb.GetMasterConfigurationResponse, error) {
+	m.mu.Lock()
+	leader, stall, early := m.leader, m.stall, m.early
+	m.mu.Unlock()
+	if stall {
+		if dl, ok := ctx.Deadline(); ok && early > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Until(dl) - early):
+			}
+			return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return &masterpb.GetMasterConfigurationResponse{Leader: leader}, nil
 }
 
 func (m *nodesMaster) ListClusterNodes(ctx context.Context, r *masterpb.ListClusterNodesRequest) (*masterpb.ListClusterNodesResponse, error) {
 	m.mu.Lock()
 	m.got = r
 	m.calls++
-	calls, stall := m.calls, m.stall
+	if m.leaderOnList != "" {
+		m.leader = m.leaderOnList
+	}
+	calls, stall, early := m.calls, m.stall, m.early
 	filers := append([]string(nil), m.filers...)
 	m.mu.Unlock()
 	if stall {
+		if dl, ok := ctx.Deadline(); ok && early > 0 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(time.Until(dl) - early):
+			}
+			return nil, status.Error(codes.DeadlineExceeded, "context deadline exceeded")
+		}
 		<-ctx.Done()
 		return nil, ctx.Err()
 	}
@@ -84,7 +120,11 @@ func startMaster(t *testing.T, m *nodesMaster) string {
 	go func() { _ = srv.Serve(lis) }()
 	t.Cleanup(srv.Stop)
 	_, port, _ := net.SplitHostPort(lis.Addr().String())
-	return "127.0.0.1:9333." + port
+	addr := "127.0.0.1:9333." + port
+	m.mu.Lock()
+	m.leader = addr
+	m.mu.Unlock()
+	return addr
 }
 
 // deadAddress is a gRPC port nothing listens on.
@@ -133,6 +173,11 @@ func cluster(t *testing.T, group string, masters ...func(self string) *nodesMast
 		ms = append(ms, m)
 		addrs = append(addrs, startMaster(t, m))
 	}
+	for _, m := range ms {
+		m.mu.Lock()
+		m.leader = addrs[0]
+		m.mu.Unlock()
+	}
 	f.mu.Lock()
 	f.masters = addrs
 	f.mu.Unlock()
@@ -178,7 +223,8 @@ func refusedAtBound(t *testing.T, what string, c *SWFS) {
 }
 
 // The configured filer passes only as the one filer of its group, listed by
-// a master; also when it registers only after a few rounds.
+// a master, in a round where every master answered; also when it registers
+// only after a few rounds.
 func TestCheckSingleFilerPasses(t *testing.T) {
 	shortBounds(t)
 	c, ms := cluster(t, "g1", lists("self"))
@@ -192,40 +238,44 @@ func TestCheckSingleFilerPasses(t *testing.T) {
 	if err := c.CheckSingleFiler(context.Background()); err != nil || ms[0].callCount() != 4 {
 		t.Fatalf("target registered on the 4th round: %v after %d calls; want a pass", err, ms[0].callCount())
 	}
-	// A dead or stalled first master does not hide a healthy second one, and
-	// a stalled call costs one attempt, not the whole bound.
-	c, _ = cluster(t, "", func(string) *nodesMaster { return &nodesMaster{stall: true} }, lists("self"))
-	start := time.Now()
-	if err := c.CheckSingleFiler(context.Background()); err != nil || time.Since(start) > 2*singleFilerAttempt {
-		t.Fatalf("stalled first master: %v after %s; want a pass within one attempt", err, time.Since(start))
+	// Two masters, both listing the target: a pass (every master answered).
+	c, _ = cluster(t, "", lists("self"), lists("self"))
+	if err := c.CheckSingleFiler(context.Background()); err != nil {
+		t.Fatalf("two masters, both favourable: %v", err)
 	}
+	// Every configured master must answer; a healthy leader cannot hide
+	// an unreachable or partitioned former leader.
+	c, _ = cluster(t, "", func(string) *nodesMaster { return &nodesMaster{stall: true} }, lists("self"))
+	refusedAtBound(t, "stalled first master", c)
 	f := &configFiler{}
 	c, self := startConfigFiler(t, f)
 	f.mu.Lock()
 	f.masters = []string{deadAddress(t), startMaster(t, &nodesMaster{filers: []string{self}})}
 	f.mu.Unlock()
-	if err := c.CheckSingleFiler(context.Background()); err != nil {
-		t.Fatalf("dead first master: %v", err)
-	}
+	refusedAtBound(t, "dead first master", c)
+
 }
 
-// Refusals, in both master orders: several filers, or another filer listed
-// as the sole filer while the target is not registered, refuse at once,
-// whichever master answers first.
+// Only the agreed leader's list decides, regardless of master order.
 func TestCheckSingleFilerRefusesAnotherOrSeveralFilers(t *testing.T) {
 	shortBounds(t)
 	c, _ := cluster(t, "", lists("self", "10.0.0.2:8888"))
 	refusedAtOnce(t, "two filers", c, "10.0.0.2:8888")
 	c, _ = cluster(t, "", lists("10.9.9.9:8888"))
-	refusedAtOnce(t, "another sole filer, target not registered", c, "10.9.9.9:8888")
-	c, _ = cluster(t, "", lists("self"), lists("self", "10.0.0.2:8888"))
-	refusedAtOnce(t, "first master favourable, second lists two", c, "10.0.0.2:8888")
-	c, _ = cluster(t, "", lists("self", "10.0.0.2:8888"), lists("self"))
-	refusedAtOnce(t, "first master lists two, second favourable", c, "10.0.0.2:8888")
-	c, _ = cluster(t, "", lists("self"), lists("10.9.9.9:8888"))
-	refusedAtOnce(t, "masters disagree on the sole filer", c, "10.9.9.9:8888")
-	c, _ = cluster(t, "", lists("10.9.9.9:8888"), lists("self"))
-	refusedAtOnce(t, "masters disagree on the sole filer, reversed", c, "10.9.9.9:8888")
+	refusedAtOnce(t, "another sole filer", c, "10.9.9.9:8888")
+	c, ms := cluster(t, "", lists(), lists("self", "10.0.0.2:8888"))
+	cfg, err := c.fc.GetFilerConfiguration(context.Background(), &filerpb.GetFilerConfigurationRequest{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	leader := cfg.Masters[1]
+	ms[1].mu.Lock()
+	ms[1].leader = leader
+	ms[1].mu.Unlock()
+	ms[0].mu.Lock()
+	ms[0].leader = leader
+	ms[0].mu.Unlock()
+	refusedAtOnce(t, "second master is the leader and lists two", c, "10.0.0.2:8888")
 }
 
 // Distinct scoped IPv6 addresses are different filers; the zone counts, and
@@ -250,17 +300,61 @@ func TestIsTargetComparesScopedAddresses(t *testing.T) {
 	}
 }
 
-// A favourable first master does not pass once the bound has run out while
-// a later master is still being asked: that master's view is unknown.
-func TestCheckSingleFilerFavourableThenStalledRefuses(t *testing.T) {
-	w, r, a := singleFilerWait, singleFilerRetry, singleFilerAttempt
-	singleFilerWait, singleFilerRetry, singleFilerAttempt = 800*time.Millisecond, 100*time.Millisecond, 5*time.Second
-	t.Cleanup(func() { singleFilerWait, singleFilerRetry, singleFilerAttempt = w, r, a })
-	c, _ := cluster(t, "", lists("self"), func(string) *nodesMaster { return &nodesMaster{stall: true} })
-	start := time.Now()
-	err := c.CheckSingleFiler(context.Background())
-	if !errors.Is(err, ErrNotSingleFiler) || time.Since(start) < singleFilerWait {
-		t.Fatalf("favourable then stalled past the bound: %v after %s; want a refusal at the bound", err, time.Since(start))
+// A round passes only when every master answered: with one favourable
+// master, any other master that does not answer (it stalls past its attempt,
+// answers DeadlineExceeded before its deadline, is down, or its address does
+// not parse), in either order, leaves every round unconfirmed, and the start
+// is refused at the bound naming it. No clock decides: the same master is a
+// refusal whenever it does not answer.
+func TestCheckSingleFilerNeedsEveryMasterToAnswer(t *testing.T) {
+	shortBounds(t)
+	for _, c := range []struct {
+		name  string
+		other func(t *testing.T) (string, func(string) *nodesMaster)
+	}{
+		{"stalled", func(t *testing.T) (string, func(string) *nodesMaster) {
+			return "", func(string) *nodesMaster { return &nodesMaster{stall: true} }
+		}},
+		{"deadline answer before its deadline", func(t *testing.T) (string, func(string) *nodesMaster) {
+			return "", func(string) *nodesMaster { return &nodesMaster{stall: true, early: 100 * time.Millisecond} }
+		}},
+		{"down", func(t *testing.T) (string, func(string) *nodesMaster) { return deadAddress(t), nil }},
+		{"address does not parse", func(t *testing.T) (string, func(string) *nodesMaster) { return "m1:9333.notaport", nil }},
+	} {
+		for _, otherFirst := range []bool{false, true} {
+			f := &configFiler{}
+			cl, self := startConfigFiler(t, f)
+			good := startMaster(t, &nodesMaster{filers: []string{self}})
+			bad, mk := c.other(t)
+			if mk != nil {
+				bad = startMaster(t, mk(self))
+			}
+			masters := []string{good, bad}
+			if otherFirst {
+				masters = []string{bad, good}
+			}
+			f.mu.Lock()
+			f.masters = masters
+			f.mu.Unlock()
+			err := cl.CheckSingleFiler(context.Background())
+			// It names the master that did not answer (its gRPC address, or
+			// the address as given when it does not parse) among those that
+			// did not answer in the last round (the bound may also cut the
+			// favourable master's last call).
+			want := bad
+			if g, gerr := grpcAddress(bad); gerr == nil {
+				want = g
+			}
+			const lead = "every master must answer, these did not: "
+			msg := ""
+			if err != nil {
+				msg = err.Error()
+			}
+			i, j := strings.Index(msg, lead), strings.Index(msg, " (rerun when they answer)")
+			if !errors.Is(err, ErrNotSingleFiler) || i < 0 || j < i || !slices.Contains(strings.Split(msg[i+len(lead):j], ", "), want) {
+				t.Errorf("%s (other first %v): %v; want a refusal naming %s among the masters that did not answer", c.name, otherFirst, err, want)
+			}
+		}
 	}
 }
 
@@ -310,4 +404,88 @@ func TestGRPCAddress(t *testing.T) {
 			t.Errorf("%q: got %q %v, want %q", in, got, err, want)
 		}
 	}
+}
+
+// Followers keep no authoritative filer list; their reported leader decides.
+func TestSingleFilerCensusUsesTheAgreedLeader(t *testing.T) {
+	shortBounds(t)
+	t.Run("leader-changes-during-list", func(t *testing.T) {
+		c, ms := cluster(t, "", lists("self"))
+		ms[0].mu.Lock()
+		ms[0].leaderOnList = deadAddress(t)
+		ms[0].mu.Unlock()
+		refusedAtBound(t, "selected master stopped being leader while listing", c)
+	})
+	t.Run("one-leader-two-empty-followers", func(t *testing.T) {
+		c, ms := cluster(t, "", lists("self"), lists(), lists())
+		if err := c.CheckSingleFiler(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if ms[1].callCount() != 0 || ms[2].callCount() != 0 {
+			t.Fatal("queried follower lists")
+		}
+	})
+	for _, agrees := range []bool{true, false} {
+		t.Run(fmt.Sprintf("leader-outside-seed-list/agrees=%t", agrees), func(t *testing.T) {
+			f := &configFiler{}
+			c, self := startConfigFiler(t, f)
+			leader := &nodesMaster{filers: []string{self}}
+			leaderAddr := startMaster(t, leader)
+			follower := &nodesMaster{}
+			followerAddr := startMaster(t, follower)
+			follower.mu.Lock()
+			follower.leader = leaderAddr
+			follower.mu.Unlock()
+			if !agrees {
+				leader.mu.Lock()
+				leader.leader = followerAddr
+				leader.mu.Unlock()
+			}
+			f.mu.Lock()
+			f.masters = []string{followerAddr}
+			f.mu.Unlock()
+			if agrees {
+				if err := c.CheckSingleFiler(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				refusedAtBound(t, "leader does not confirm itself", c)
+			}
+		})
+	}
+	t.Run("leader-two-followers-empty", func(t *testing.T) {
+		c, _ := cluster(t, "", lists("self", "10.0.0.2:8888"), lists(), lists())
+		refusedAtOnce(t, "leader lists two", c, "10.0.0.2:8888")
+	})
+	t.Run("follower-list-is-not-authority", func(t *testing.T) {
+		c, ms := cluster(t, "", lists("self"), lists("10.0.0.2:8888"))
+		if err := c.CheckSingleFiler(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		if ms[1].callCount() != 0 {
+			t.Fatal("queried follower's non-authoritative list")
+		}
+	})
+	t.Run("empty-leader-favourable-follower", func(t *testing.T) {
+		c, _ := cluster(t, "", lists(), lists("self"))
+		refusedAtBound(t, "leader has no filer", c)
+	})
+	t.Run("disagreement", func(t *testing.T) {
+		c, ms := cluster(t, "", lists("self"), lists())
+		ms[1].mu.Lock()
+		ms[1].leader = "127.0.0.1:9333.19999"
+		ms[1].mu.Unlock()
+		refusedAtBound(t, "masters disagree", c)
+	})
+	t.Run("missing-report", func(t *testing.T) {
+		c, ms := cluster(t, "", lists("self"), lists())
+		ms[1].mu.Lock()
+		ms[1].leader = ""
+		ms[1].mu.Unlock()
+		refusedAtBound(t, "missing leader", c)
+	})
+	t.Run("unreachable-follower", func(t *testing.T) {
+		c, _ := cluster(t, "", lists("self"), func(string) *nodesMaster { return &nodesMaster{stall: true} })
+		refusedAtBound(t, "master never answers", c)
+	})
 }

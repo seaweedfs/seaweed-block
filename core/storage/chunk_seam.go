@@ -79,6 +79,10 @@ import (
 // under-report.
 type chunkSink interface {
 	OnExtentWrite(lba uint64, lsn uint64)
+	// OnMapEntryChange is called when the store changes a chunk's map entry
+	// (a write's LSN, or UNKNOWN by a direct/BASE mutation or a reused LSN):
+	// O(1), under WALStore.mu; it takes only a leaf lock.
+	OnMapEntryChange(chunk uint64)
 	BeforeCheckpointAdvance(lsn uint64) error
 	BeginBaseInstall() error
 	EndBaseInstall(frontier uint64) error
@@ -234,11 +238,20 @@ func chunkHeadIsDetached(h chunkHead) bool { return h.State == chunkHeadDetached
 //     writes belongs to the session until CASHead commits it.
 //   - Abort is the notice that a cut ended without a commit. It never
 //     blocks: the remote rolls the session back at its next HEAD read.
+//
+// CASHeadDelta is CASHead by change (cost table K3): next carries HEAD's new
+// identity (epoch, holder, position, state; its Chunks are ignored), and
+// changes the chunks that differ from the HEAD expected names, by index
+// (nil: the index now reads as zeros). The remote reads, builds and checks
+// only what the change touches; the resulting HEAD is the one CASHead of the
+// whole new chunk map would install. Until the engine keeps no flat map
+// (V4-B), it still calls CASHead, which V4-B removes.
 type chunkRemote interface {
 	Put(ctx context.Context, key string, data []byte) error
 	Get(ctx context.Context, key string) ([]byte, error)
 	GetHead(ctx context.Context) (chunkHead, error)
 	CASHead(ctx context.Context, expected chunkHeadVersion, next chunkHead) (uint64, error)
+	CASHeadDelta(ctx context.Context, expected chunkHeadVersion, next chunkHead, changes map[uint64]*chunkRef) (uint64, error)
 	Delete(ctx context.Context, key string) error
 	Begin(ctx context.Context) (string, error)
 	Abort()
@@ -250,6 +263,9 @@ type chunkRemote interface {
 // the same next skips that check.
 type chunkCommitChecker interface {
 	CheckCommit(ctx context.Context, expected chunkHeadVersion, next chunkHead) error
+	// CheckCommitDelta is CheckCommit of the commit by change CASHeadDelta
+	// makes with the same arguments.
+	CheckCommitDelta(ctx context.Context, expected chunkHeadVersion, next chunkHead, changes map[uint64]*chunkRef) error
 }
 
 // chunkHeadStepBounder is a chunkRemote whose CASHead bounds its own HEAD
@@ -310,6 +326,17 @@ type chunkLayerConfig struct {
 	// HEAD (every block absent, read lazily). False means an existing local
 	// volume. Never inferred from the local contents.
 	FreshFromHead bool
+	// FormatLevel is the cluster format level this attach runs at (the
+	// master's, through the assignment): at 0 a v1.0 store stays on the v1.0
+	// format; at 1 the attach upgrades it to v1.1. A store already on v1.1 is
+	// opened as v1.1 at either level, never downgraded. Absent (0) fails
+	// closed: an older master, or none yet, never starts an upgrade.
+	FormatLevel uint8
+	// CleanStop is the clean stop of this root's lineage that the start's
+	// claim was built on (nil: none). The v1.0.x upgrade seeds every whole
+	// local chunk with HEAD's hash only when it holds at the store's synced
+	// position (upgradeChunkRecordSeeded).
+	CleanStop *ChunkCleanStop
 	// CreatedThisStart says this process start created the local store (an
 	// in-memory fact, never persisted). RULE-FRESH-KNOWN-ZERO samples only
 	// with it and FreshFromHead: a fresh marker left by an earlier start, an
@@ -331,6 +358,13 @@ type chunkLayerConfig struct {
 	ReadMissTimeout time.Duration
 	// HydrationWorkers bounds layer-owned fetches (0 defaults to 2).
 	HydrationWorkers int
+	// AttachProgress, when set, observes the attach's completed local work
+	// (HEAD entries copied and marked, presence entries loaded): the HEAD copy
+	// as one report, the per-entry loops in batches of 256, and the rest at
+	// the end of the attempt, failed or not. n is the work completed
+	// since the previous call within this attach. It reports completed work
+	// only, never time. It must not call storage.
+	AttachProgress func(n uint64)
 	// HydrationQueueDepth bounds distinct queued/in-flight chunks (0 defaults to 64).
 	HydrationQueueDepth int
 	// Bitmap persists the legacy dirty-since-HEAD bitmap. Required for v2;
@@ -389,6 +423,17 @@ type SyncPhaseStats struct {
 
 type chunkCutStats struct {
 	SyncPhases SyncPhaseStats // the parts of SyncNs (never added to it)
+	// CandidateVisits counts the chunk indices the barrier's candidate step
+	// visited (scanned entries and set members), the work a pause pays for.
+	CandidateVisits int64
+	// PauseCandidateOps counts per-candidate operations done while the guest
+	// is paused (from the barrier lock to its release): zero when the pause
+	// does O(1) work.
+	PauseCandidateOps int64
+	// PreSyncNs is the sync right before the barrier, outside the guest
+	// pause (never part of BarrierPauseNs): the pause's own sync then has
+	// only what came after it.
+	PreSyncNs int64
 	// Disjoint non-payload intervals within barrier-to-settlement fixed cost.
 	CandidateNs      int64
 	WindowSetupNs    int64
@@ -436,6 +481,17 @@ type chunkCutStats struct {
 	StagedChunksUsed  int
 	BarrierCopyChunks int
 	BarrierOverBound  bool
+
+	// The attempt's manifest work, as the remote counts it when each piece
+	// completes: HEAD's roots and segments read (the commit check's and any
+	// HEAD re-read's), and the roots and segments sent (an acknowledged create;
+	// an object already present sends nothing) with their bytes. ManifestNs is
+	// the commit check's share of that time.
+	ManifestRootReads     int64
+	ManifestSegmentReads  int64
+	ManifestRootWrites    int64
+	ManifestSegmentWrites int64
+	ManifestBytesWritten  int64
 }
 
 // chunkLayerStats are a layer's cumulative cut counters and its last
@@ -475,6 +531,7 @@ type chunkLayerStats struct {
 	CutsNoop          uint64              // cuts with nothing new (no CAS)
 	CutsFailed        uint64              // every other cut failure
 	CutsRefused       map[string]uint64   // refusals by reason: admission, fenced, detached
+	CutsYielded       uint64              // attempts that gave their host slot to a waiting cut at a staging batch boundary
 	CutsAborted       map[string]uint64   // saver_capacity, cow_capacity, no_room_to_cut, free_space_unreadable, budget_revoked, upload
 	CASConflicts      uint64              // HEAD CAS precondition failures
 	CASUnknown        uint64              // HEAD CAS results still unresolved after the re-read
@@ -489,6 +546,13 @@ type chunkLayerStats struct {
 	LastCutH          uint64              // the LSN the last successful cut published
 	LastCutNs         int64               // when it completed (wall clock, Unix ns)
 	CutSeq            uint64              // successful cuts of this layer so far (in-process); the latest cut's identity
+	UpgradePass       UpgradePassStatus   // the upgrade compare pass after a v1.0 store's upgrade (v1.1): none, seeded, running, done or failed
+	// FormatLevelBehindVolume: attached at format level 0 to a store and HEAD
+	// already on v1.1 (format_level_behind_volume): served as v1.1.
+	FormatLevelBehindVolume bool
+	// FormatV11: the layer runs the v1.1 store format (decided at attach
+	// from its format level and the store): what a gate asserts it measured.
+	FormatV11 bool
 	// BarrierOverBound counts cuts whose barrier copied more than the
 	// bound after the staging rounds.
 	BarrierOverBound uint64
@@ -501,7 +565,22 @@ type chunkLayerStats struct {
 	// free_space_unreadable (the free space could not be read).
 	COWSpillCap       int64
 	COWSpillCapReason string `json:",omitempty"`
+	// LastCutFailure is the last failed cut since the last successful one,
+	// whatever requested it; nil after a success. Refusals (admission,
+	// fenced, detached, reconciling) are not failures and leave it alone.
+	LastCutFailure *ChunkCutFailure `json:",omitempty"`
 }
+
+// ChunkCutFailure names why cuts are failing.
+type ChunkCutFailure struct {
+	Code    string // remote_full (the chunk store has no space; retry after adding capacity), remote_unavailable, a CutsAborted reason, or cut_failed
+	Cause   string // the failure's text, at most 1024 bytes
+	Ns      int64  // when it failed (wall clock, Unix ns)
+	Repeats uint64 // failures with this code in a row, this one included
+}
+
+// chunkCutFailureCauseMax bounds a failure's text in status.
+const chunkCutFailureCauseMax = 1024
 
 // chunkCutResult is the outcome of one successful cut.
 //   - H is the cut LSN; Head.RemoteLSN = H when the cut installed a HEAD.
@@ -572,6 +651,11 @@ type chunkLayer interface {
 	// error wrapping errChunkCASOutcomeUnknown leaves it undecided: stay
 	// stopped. It never resumes on top of a possibly detached HEAD.
 	SettleDetach(ctx context.Context) (detachSettlement, chunkCutResult, error)
+	// ForgetAbortedDetach records that the caller settled an unresolved
+	// detach as aborted another way (its session aborted, HEAD live at this
+	// holder's claim, serving resumed): it is never proposed again. Required,
+	// not optional: without it a re-proposal of that detach could land.
+	ForgetAbortedDetach()
 	// MakeRemoteDurable is the durability point for snapshot, detach and
 	// migrate: a Capture whose H >= t. Only a nil return makes t remote
 	// durable; it requires the local Sync to cover t first, and fails
@@ -604,6 +688,10 @@ var (
 	errChunkLayerClosed       = errors.New("storage: chunk layer closed")
 	errChunkBaseInstalling    = errors.New("storage: chunk BASE install in progress")
 	errChunkRemoteUnavailable = errors.New("storage: chunk remote unavailable")
+	// errChunkRemoteFull: the chunk store has no space for a new object
+	// (SeaweedFS has no writable volume and no free volume slot left). A
+	// retry succeeds only after capacity is added.
+	errChunkRemoteFull = errors.New("storage: chunk store full")
 	// errChunkContentMismatch: a chunk read from the remote does not hash
 	// (or size) to the HEAD ref that names it. Its bytes are never served
 	// or installed.

@@ -65,7 +65,7 @@ func TestBuildVolumeStatusReport_ComposesExistingStatusSurfaces(t *testing.T) {
 			{
 				VolumeID:        "v1",
 				Path:            "/var/lib/sw-block/v1.bin",
-				Impl:            "smartwal",
+				Impl:            "walstore",
 				ReplicaID:       "r1",
 				Epoch:           2,
 				EndpointVersion: 3,
@@ -211,7 +211,7 @@ func TestBuildVolumeStatusReport_JSONSchemaShapeIsStable(t *testing.T) {
 			{ReplicaID: "r2", State: "healthy", DataAddr: "127.0.0.1:10001", CtrlAddr: "127.0.0.1:10002", SessionID: 10},
 		},
 		Durable: []durable.VolumeStatus{
-			{VolumeID: "v1", Impl: "smartwal", Path: "/var/lib/sw-block/v1.blk", ReplicaID: "r1", Epoch: 3, EndpointVersion: 4, Latched: true, Operational: true, FrontierKnown: true, DurableLSN: 9, RetainedLSN: 1, HeadLSN: 10},
+			{VolumeID: "v1", Impl: "walstore", Path: "/var/lib/sw-block/v1.blk", ReplicaID: "r1", Epoch: 3, EndpointVersion: 4, Latched: true, Operational: true, FrontierKnown: true, DurableLSN: 9, RetainedLSN: 1, HeadLSN: 10},
 		},
 		Residue: ResidueReport{
 			HostInitiator: HostInitiatorResidue{ISCSISessions: []string{}, NVMESubsystems: []string{}},
@@ -417,7 +417,7 @@ func TestBuildVolumeStatusReport_WritesSampleReportArtifact(t *testing.T) {
 		Durable: []durable.VolumeStatus{
 			{
 				VolumeID:        "v1",
-				Impl:            "smartwal",
+				Impl:            "walstore",
 				Path:            "/var/lib/sw-block/v1.blk",
 				ReplicaID:       "r1",
 				Epoch:           7,
@@ -533,4 +533,43 @@ func firstMapFromSlice(t *testing.T, v any) map[string]any {
 		t.Fatal("expected array to be non-empty")
 	}
 	return asMap(t, items[0])
+}
+
+func TestBuildVolumeStatusReport_PreservesChunkStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		chunk *durable.ChunkStatus
+	}{
+		{name: "walstore-chunk", chunk: &durable.ChunkStatus{Attached: true, RemoteLSN: 42}},
+		{name: "walstore"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			report := BuildVolumeStatusReport(VolumeStatusReportInput{
+				Durable: []durable.VolumeStatus{{VolumeID: "v1", Impl: tc.name, Chunk: tc.chunk}},
+			})
+			data, err := json.Marshal(report)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var decoded struct {
+				Durable []struct {
+					Chunk *durable.ChunkStatus `json:"chunk"`
+				} `json:"durable"`
+			}
+			if err := json.Unmarshal(data, &decoded); err != nil {
+				t.Fatal(err)
+			}
+			if len(decoded.Durable) != 1 {
+				t.Fatalf("durable entries = %d, want 1", len(decoded.Durable))
+			}
+			got := decoded.Durable[0].Chunk
+			if tc.chunk == nil {
+				if got != nil {
+					t.Fatalf("plain walstore has chunk status: %+v", got)
+				}
+			} else if got == nil || !got.Attached || got.RemoteLSN != 42 {
+				t.Fatalf("chunk status lost from report: %s", data)
+			}
+		})
+	}
 }

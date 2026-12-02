@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/signal"
@@ -11,11 +12,13 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/host/volume"
+	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
 const (
 	exitWorkspaceRetry      = 75
 	exitWorkspaceSuperseded = 78
+	exitWorkspaceRevoked    = 79
 	// Post-drain ACK wait; M2 Revoking -> Revoked, Part D. It covers the
 	// guard's stop reply (the resource owner has drained by then) and its
 	// ACK attempts, which the guard repeats until the lease deadline when an
@@ -135,6 +138,16 @@ func reportWorkspaceExit(out workspaceExit) int {
 
 // INV-WS-STARTUP-RETRY-001: one decision combines a newer other-replica
 // authority fact and the provider's generation-bound foreign-HEAD proof.
+// durableOpenFatalExit is the exit of a fatal durable storage open: 78 with
+// reason store_format_newer for a store written by a newer format (no
+// restart can open it), else 1 as before.
+func durableOpenFatalExit(err error) (int, string) {
+	if errors.Is(err, storage.ErrStoreFormatNewer) {
+		return exitWorkspaceSuperseded, "store_format_newer"
+	}
+	return 1, ""
+}
+
 func workspaceRetryOutcome(reason string, h *volume.Host, claimSuperseded bool) workspaceExit {
 	if claimSuperseded || h.IsCurrentReplicaSuperseded() {
 		return workspaceExit{code: exitWorkspaceSuperseded, reason: "superseded"}
@@ -261,13 +274,23 @@ func chooseChunkStartupExit(e *processExit, f flags, h *volume.Host, p chunkStar
 	if identity, ok := p.(interface{ ChunkStartupIdentityRefused(string, uint64) bool }); ok && identity.ChunkStartupIdentityRefused(f.volumeID, gen) {
 		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "layout_identity_mismatch", detail: "VOLUME/HEAD disagrees with --layout-id; retry with the layout id from the master's volume record"}
 	}
+	// A HEAD written by a newer version is permanent for this binary: exit 78,
+	// never the restartable 75 (a restart reads the same HEAD again). A master
+	// final reason below (moved, deleted, revoked) still names the exit.
+	if nv, ok := p.(interface{ ChunkStartupNewerVersion(string, uint64) bool }); ok && nv.ChunkStartupNewerVersion(f.volumeID, gen) {
+		out = workspaceExit{code: exitWorkspaceSuperseded, reason: "head_newer_version", detail: "HEAD was written by a newer version: run a newer binary"}
+	}
 	if h != nil {
-		// A typed MOVED or DELETED master refusal is permanent: 78 at once,
+		// Typed MOVED/DELETED refusals exit 78 and a recorded revocation
+		// (FINAL) exits 79 at once; both are permanent,
 		// never a restart loop to the unit's start limit. It is the reason
 		// that ended the wait, so it names the exit even when a newer
 		// foreign line was also observed (superseded).
 		if _, final := h.MasterWaitState(); final != "" {
 			out = workspaceExit{code: exitWorkspaceSuperseded, reason: final, detail: h.MasterWaitDetail()}
+			if final == "revoked" {
+				out.code = exitWorkspaceRevoked
+			}
 		}
 	}
 	if c, ok := p.(interface{ ChunkStartupCure(string, uint64) string }); ok {

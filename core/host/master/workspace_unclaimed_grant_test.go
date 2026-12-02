@@ -35,7 +35,8 @@ func seedDetachedHead(t *testing.T, ctx context.Context, remote *storage.MemChun
 // then) and is granted on the predecessor's unchanged HEAD. A late claim by
 // the dead grantee never displaces the new owner's higher epoch.
 func TestWorkspaceUnclaimedGrantForcedReassignOverRPC(t *testing.T) {
-	// The real lease horizon (1.5 x the 30 s TTL) plus skew takes ~45 s.
+	// The real lease horizon (1.5 x the 30 s TTL, format level 0) plus skew
+	// takes ~65 s.
 	ctx, cancel := context.WithTimeout(context.Background(), 180*time.Second)
 	defer cancel()
 	remote := storage.NewMemChunkRemote()
@@ -83,7 +84,7 @@ func TestWorkspaceUnclaimedGrantForcedReassignOverRPC(t *testing.T) {
 	if _, err = ws.PlaceWorkspace(ctx, &control.WorkspacePlacement{VolumeId: "vol-a", ServerId: "node-a", ReplicaId: "r1"}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+	if _, err = control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
 		Slots: []*control.HeartbeatSlot{{VolumeId: "vol-a", ReplicaId: "r1", DataAddr: src.DataAddr, CtrlAddr: src.CtrlAddr}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +115,10 @@ func TestWorkspaceUnclaimedGrantForcedReassignOverRPC(t *testing.T) {
 	if st == nil || st.Lease == nil || st.Lease.ReplicaID != "r1" || st.Lease.Epoch != grantee || st.Lease.Revoking {
 		t.Fatalf("the issued move must start node-b's lease: %+v", st)
 	}
-	barrier := time.Unix(0, st.Lease.ExpiresAtNS).Add(skew)
+	// The barrier at either format level: the later of the granted deadline
+	// and (level 0, v1.0's rule) the persisted horizon, plus skew.
+	granted, _ := m.Publisher().WorkspaceLeaseReply("vol-a")
+	barrier := time.Unix(0, max(granted.ExpiresAtNS, st.Lease.ExpiresAtNS)).Add(skew)
 	if q, err := ws.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: "vol-a"}); err != nil || q.GetLease() == nil || q.GetLease().GetEpoch() != grantee {
 		t.Fatalf("QueryWorkspace after the issue: %+v %v", q.GetLease(), err)
 	}

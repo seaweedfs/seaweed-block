@@ -39,6 +39,11 @@ import (
 // lease time gates serving and forced moves; it never erases the last authored
 // line. Only Publisher can mint its replacement.
 type DurableRecord struct {
+	// EnvelopeVersion is the envelope version the store writes the record
+	// in (0: storeEnvelopeVersion). Not part of the body or its checksum: a
+	// master at format level 0 writes version 1, the one a v1.0.x master
+	// reads.
+	EnvelopeVersion int `json:"-"`
 	VolumeID        string
 	ReplicaID       string
 	Epoch           uint64
@@ -117,7 +122,15 @@ type storeEnvelope struct {
 	Checksum string        `json:"checksum"`
 }
 
-const storeEnvelopeVersion = 1
+// storeEnvelopeVersion is the envelope version this master writes. Version 2
+// (v1.1) no longer keeps the lease horizon current (a restarted master waits
+// one period plus skew from its own start instead), so a v1.0.x master,
+// which trusts that horizon, must refuse such a record: it refuses every
+// version but 1. This master reads both.
+const (
+	storeEnvelopeVersion     = 2
+	storeEnvelopeVersionV100 = 1
+)
 
 // ErrCorruptRecord indicates a single record failed integrity
 // checks. Callers skip the record and continue — per-volume fail
@@ -142,8 +155,12 @@ func computeChecksum(r DurableRecord) string {
 // encodeEnvelope serializes a record + checksum into the on-disk
 // JSON envelope format.
 func encodeEnvelope(r DurableRecord) ([]byte, error) {
+	version := r.EnvelopeVersion
+	if version == 0 {
+		version = storeEnvelopeVersion
+	}
 	env := storeEnvelope{
-		Version:  storeEnvelopeVersion,
+		Version:  version,
 		Body:     r,
 		Checksum: computeChecksum(r),
 	}
@@ -164,7 +181,7 @@ func decodeEnvelope(raw []byte, expectedVolumeID string) (DurableRecord, error) 
 	if err := json.Unmarshal(raw, &env); err != nil {
 		return DurableRecord{}, fmt.Errorf("%w: decode: %v", ErrCorruptRecord, err)
 	}
-	if env.Version != storeEnvelopeVersion {
+	if env.Version != storeEnvelopeVersion && env.Version != storeEnvelopeVersionV100 {
 		return DurableRecord{}, fmt.Errorf("%w: envelope version %d unsupported", ErrCorruptRecord, env.Version)
 	}
 	want := computeChecksum(env.Body)

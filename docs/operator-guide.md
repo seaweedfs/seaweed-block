@@ -49,7 +49,24 @@ this path, then finish as a no-op: that recovery cost appears in `total_ms`,
 not necessarily in `commit_ms` or `head_write_ms`. `noop` does not mean the
 invocation made no remote call.
 
-Spans are completion-dependent and rounded to three decimal places in
+The same line carries attempt work even if it aborts: `candidates` is the
+planned set at the last staging/barrier step reached; `compared` counts completed
+chunk reads/hashes compared against HEAD, including repeated staging work;
+`staged` counts completed reusable staging results; `uploaded` counts payload
+PUTs completed or resolved by exact-byte readback in this attempt. A failed batch
+retains the work its workers finished. These are observations, not persistence
+proofs or runner verdict inputs; `noop=true` only says no new image was published.
+
+`work_scope=attempt` applies to the new elapsed work spans: `manifest_read_ms`
+measures root/segment manifest reads; `segment_writes_ms` measures building and
+preparing segments plus their root (including reuse/tag checks); `commit_check_ms`
+measures the commit-check call, including its manifest/root preparation. They
+record elapsed time on errors as well as success, add repeated calls within the
+attempt, and can nest or overlap. They include pending-recovery work when it
+reaches those paths. An unstarted work span is zero; millisecond values are
+rounded to three decimals. Do not sum these spans.
+
+The older publication spans are completion-dependent and rounded to three decimal places in
 milliseconds: zero can mean
 unfinished or unmeasured work, or rounding, rather than no work. A failed
 session begin or upload can consume time without its completion span being
@@ -242,6 +259,25 @@ are its only SeaweedFS flags. Run SeaweedFS on a trusted network; mTLS covers th
   flag and start it again (not run as a test in this release).
 - **Memory:** plan for about 32-36 MiB per running volume. This is a planning figure: with 150-200 volumes on one host
   the sampled peaks were 32.6-37.3 MiB per process.
+  These small-volume measurements do not size a large volume's cut. Each holder
+  derives its Go soft memory limit from 90% of its effective cgroup v2
+  `memory.max` (the smallest finite limit in its cgroup ancestry), rounded down
+  to MiB. The shipped systemd units set `MemoryMax=2G` **per volume replica**,
+  giving a 1,843 MiB Go soft limit; this ceiling is not reserved RAM or a host
+  admission budget. Set a per-instance drop-in for another size and budget the
+  host for all holders together. With no finite cgroup v2 limit the default is
+  256 MiB. An explicit `GOMEMLIMIT` is preserved; `--memory-limit-mib` takes
+  precedence over both it and cgroup detection (`0` preserves the runtime limit).
+  Automatic sizing requires the cgroup v2 memory controller. On cgroup v1,
+  or a hybrid hierarchy without v2 `memory.max`, set `--memory-limit-mib`
+  explicitly for a large volume; otherwise it receives the 256 MiB fallback.
+  A cgroup limit that cannot be derived (unreadable or malformed, or a
+  membership outside the cgroup2 mount visible in the holder's mount namespace)
+  does not stop the holder: it starts on the 256 MiB default and logs one
+  `level=WARN` line naming why. An explicit memory flag or `GOMEMLIMIT` bypasses
+  this detection; only an explicit but invalid one refuses startup.
+  Inspect `Memory.SoftLimitBytes` on the holder's status for the value in force,
+  and `Memory.SoftLimitFallback` for why the default is in force.
 - **Measured throughput on one host** (three runs; 16 cores, 23.2 GiB RAM, one consumer NVMe drive, fsync on every
   volume):
 
@@ -280,6 +316,16 @@ are its only SeaweedFS flags. Run SeaweedFS on a trusted network; mTLS covers th
   back only by the holder's cleaning and then a SeaweedFS vacuum (below). An upload interrupted before its filer entry is
   created can leave an unreferenced needle; include this crash-window overhead in space accounting.
   Do not run volume.fsck with real deletion on a block cluster.
+- **SeaweedFS capacity:** a volume server holds at most `-max` SeaweedFS volumes, each up to the master's
+  `-volumeSizeLimitMB`, so it stores at most `-max` x that size. Across the volume servers of the block collection,
+  provide room for each block volume's written data (up to its size), plus the chunks that retained snapshots still
+  reference after later writes replace them, times the collection's replication copies. Space freed by deleting snapshots returns only after cleaning and a vacuum (above).
+  When the store is full, cuts and snapshots keep failing and are retried. Dirty and staged chunks are kept and guest
+  writes are still acknowledged while local space lasts, but the recovery point stops advancing. A snapshot or cut request
+  then answers `remote_full` (retryable once capacity is added), the durable status shows the code and SeaweedFS's
+  answer in `Chunk.Stats.LastCutFailure`, and the holder logs one `cuts failing` WARN. A full store behind a follower
+  master, or a master with volume growth disabled, still answers `remote_unavailable`. v1.0.1 answers a full store as
+  `remote_unavailable` in every case. Alert on SeaweedFS capacity rather than waiting for this.
 
 Each volume process reports its own heartbeat slot (server, volume and replica).
 The master orders each slot against that slot's previous report. In version 1.0,
@@ -335,18 +381,11 @@ that never served (step 4 of
 delete means this case; retrying the delete alone does not help. Until the release, the source's delete answers
 `snapshot_has_dependents` ("has 1").
 
-Deleting a restore target: if its holder has not restarted since the restore filled its chunks, the first cut
-compares only the chunks written since, and the delete is quick. After a holder restart, the first cut compares up to
-every chunk the target filled by reading (about 1.4 GiB/s measured; about 12 min at 1 TiB, so about three 5-minute
-requests): those whose fill reached disk, which happens at a checkpoint advance after a guest write and when a chunk is
-evicted. A holder that crashed with no guest write since the fills compares none. The
-default `--timeout` of 120 s covers up to about 84 GiB; above that, pass `--timeout 5m` (the server's limit for one
-request). At 256 GiB a full first cut takes about 3 min. While the holder keeps running, a first
-cut that runs out of time keeps the chunks it compared: rerun the same delete until it answers, and each rerun
-compares only the rest (if the holder restarts in between, the next first cut starts over). An `outcome_unknown`
-answer means the volume has stopped I/O while its holder settles the outcome in the background; it resumes serving
-when that settles (the holder logs it), as [after a crash](volume-lifecycle.md#after-a-crash) describes. Then rerun
-the delete with `--timeout 5m`.
+Deleting a restore target: its first cut compares every restored chunk locally, so it reads the target's whole filled
+size. The server bounds one request at 5 minutes: pass `--timeout 5m` for a large target. An `outcome_unknown` answer there means the volume
+has stopped I/O while its holder settles the outcome in the background; it resumes serving when that settles (the
+holder logs it), and nothing acknowledged is lost. Then retry the delete with `--timeout 5m`. The first cut must read the filled size within one
+5-minute request, so the filled size divided by your disk's read rate must fit in it; see the v1.0.1 Known limits.
 
 
 [Standalone deployment: snapshots, restore and space](standalone-deployment.md#snapshots-restore-and-space-walstore-chunk):
@@ -365,6 +404,19 @@ then take it again. A scheduled snapshot refused this way still publishes the vo
 and `GET STATUS/status/durable?volume=<id>` shows `Chunk.ScheduledSnapshot.lastFailure.code: snapshot_limit`, then
 `snapshot_overdue` (`TestScheduledSnapshotAtTheLimitStillPublishes`).
 
+`ops chunk snapshot-delete --name <name>` deletes by name, and so does the holder's `POST /chunk/snapshot/delete`;
+which delete runs follows the volume's HEAD format, at either cluster format level. On a volume in the v1.1 format
+it runs as a delete operation: it prints the incarnation it resolved (`name@gen`) and the operation's request id, and
+retries inside that one run keep both, so a lost reply never deletes a same-name replacement. Running the command
+again is a new delete: it resolves the name again, and if the name was recreated meanwhile it deletes the new one.
+Scripts that need exactly-once pass their own `--request-id` and reuse it on retry; `--gen <gen>` deletes only that
+incarnation and is refused with `snapshot_generation_mismatch` when the name holds another. On a volume still in the
+v1.0 format (one whose holder has not written it since the upgrade) the plain command is v1.0's delete by name,
+retried as in v1.0 (a lost reply followed by a recreate and a retry deletes the new one), and `--request-id` or
+`--gen` is refused with `snapshot_generation_unavailable` until the volume adopts v1.1 (re-attach after the finalize)
+(`TestSnapshotDeleteAfterALostLegacyReplyIsANewIntent`, `TestSnapshotDeleteByNameRoutesOnTheHeadVersion`,
+`TestSnapshotDeleteExplicitIdentityOnAV0HeadIsRefused`).
+
 A snapshot can be refused with `host_slot_busy` / `no background slot` (retryable) while every host slot is held by
 other volumes' cuts; retry with the same request id. With many volumes on a host, a snapshot may wait for a slot:
 measured up to 15 s at 32 volumes with the default 3 slots.
@@ -376,8 +428,15 @@ the snapshot name exists only after a request for it succeeds (check with `sw-bl
 (`TestKnownDefectSnapshotRetryAfterAGenuineConflictCommitsTheDataUnnamed`). A retry that names the snapshot at once is
 planned for a later release.
 
-A snapshot's time grows with the data changed since the volume's last cut: 64 GiB changed took 122 s (about 2 s
-per GiB). `sw-block ops chunk snapshot` waits 60 s by default, so pass `--timeout` above the expected time; the
+A snapshot delete can answer `head_conflict` (HTTP 409, retryable) too: another write to the volume's HEAD, such as the
+holder's cleaning beginning, landed between the delete's read of HEAD and its write. Nothing of the delete applied;
+retry it (`TestSnapshotDeleteRacedByACleanBeginIsAHeadConflict`).
+
+On development builds with snapshot operations, the CLI prints an operation ID before admission. Keep that ID and pass `--request-id` on retries, including after interruption; `--no-wait` returns the typed handle without polling. After asynchronous admission, `--timeout` bounds individual calls, not total observation time. Interrupting observation does not cancel server-owned work. A retained operation answers its original outcome even after the snapshot name is removed or reused. The intended retention contract is: idempotent for the volume's most recent 4096 snapshot operations; a stalled operation is kept until it settles. The bound counts all receipt states. At capacity, admission retires the oldest terminal receipt; if every retained receipt is pending, it refuses retryably. Handles bind an immutable operation instance and sequence. Retired handles answer operation_retired (HTTP 410), including after the client ID is reused. Receipt retirement is implemented on the compact filer index; its native qualification and asynchronous delete remain under development, so this is not a release-branch guarantee. See [the index design and resource costs](design/snapshot-operation-index.md).
+
+The following request-timeout behavior describes released synchronous servers.
+
+A snapshot's time grows with the data changed since the volume's last cut. `sw-block ops chunk snapshot` waits 60 s by default, so pass `--timeout` above the expected time; the
 server bounds one request at 5 minutes whatever `--timeout` says. A request that runs
 out of time answers a retryable code: `remote_unavailable` or `deadline_exceeded` when it ran out before its commit,
 `outcome_unknown` when it ran out during the commit. Before the commit, the name is withdrawn and no later cut
@@ -385,10 +444,11 @@ publishes it; the volume's data is unchanged and stays queued for the next cut.
 After `outcome_unknown`, the commit may have landed with the name.
 Rerun the snapshot with the same name and a larger `--timeout`: a name already in HEAD is answered with the
 snapshot it names, so a rerun never takes a second one. A rerun keeps what a timed-out request already
-uploaded: it finds those chunks and sends only the rest. More than about 150 GiB changed needs more than one 5-minute
-request: at 256 GiB a snapshot published on its second request, after about 9 minutes in all, so rerun
-until it answers. A scheduled snapshot retries by itself (after 1 minute, doubling to 1 hour). A longer or derived
-default is planned for a later release.
+uploaded: it finds those chunks and sends only the rest. A large change can need more than one 5-minute
+request. With a
+`--timeout` above 5 minutes (for example `--timeout 15m`), `sw-block ops chunk snapshot`, `cut` and `detach` repeat
+the 5-minute request with the same body until it answers or the timeout ends; with a shorter one, rerun until it
+answers. A scheduled snapshot retries by itself (after 1 minute, doubling to 1 hour).
 
 With `--host-limit-dir` set (it is off by default), uploads are paced at `--host-limit-upload-bytes-sec` (64 MiB/s by
 default) shared by the host's 4 slots, about 16 MiB/s per volume. Only the bytes a cut sends are paced: a chunk
@@ -455,14 +515,10 @@ acts. The limits, as they show on a running system:
 In the acknowledging modes, acknowledged writes were read back intact in every run that found these limits. What the
 release supports without these limits is the single-replica volume.
 
-**Planned for v1.0.1.** Two replicated configurations are planned to become supported:
-- **RF3 `sync-quorum`, installed on hosts:** writes continue through one replica's fault, and that replica returns
-  by itself.
-- **RF2 `sync-quorum`, with its limit:** no acknowledged write is lost and failover is automatic, but writes stop
-  while either replica is out.
-
-`sync-all` and Kubernetes RF3 stay a preview. In every replicated configuration, an old primary cut off from
-blockmaster by a partition may keep serving reads of older data until its lease ends.
+**Planned for a later release.** Supported replicated volumes are planned for a later release; v1.0.1 keeps every replicated
+configuration a preview. Replicated volumes are a preview: a primary cut off from the block master is not stopped
+by a lease and may serve stale reads to a guest still connected to it; do not use replicated volumes for data you
+cannot lose.
 
 
 ## When a host is lost
@@ -568,6 +624,11 @@ and the volume does not serve. A monitor that only watches for failed units does
   spec all refuse the right host. Fix the address: a cluster-spec edit takes effect after a blockmaster restart, and a change to the unit's flags
   after that unit restarts. Once the master's records match, the waiting unit's next call passes without a restart of
   its own.
+- `workspace bindings uncertain; restart required`, `workspace durable store unavailable or uncertain`, or a move
+  with an `UNKNOWN outcome`: a write of blockmaster's workspace record or binding store had an unknown outcome.
+  Blockmaster keeps that uncertainty in memory only and refuses every renewal, move and delete of the volume, so its
+  holder cannot keep its lease and restarts (exit 75) again and again. Nothing but a blockmaster restart clears it:
+  once the store answers again, restart blockmaster; it reads the record back and serves the volume again.
 
 ## Limits
 
@@ -630,3 +691,15 @@ Every command on the pages above, and the test that runs it.
 | Scheduled snapshots (`--chunk-snapshot-schedule`) on a running volume with a real clock | not run in 1.0 as written: the schedule is tested with a fake clock (`core/frontend/durable/chunk_snapshot_schedule_test.go`) | not run |
 | Periodic capture (`--chunk-capture-interval`) on a running volume | a lab run on the release candidate: automatic cuts while the guest wrote, every acknowledged write read back | lab |
 | SeaweedFS vacuum (`/vol/vacuum`, `volume.vacuum`) | not run in 1.0: a SeaweedFS command; the tests check that the cleaning deletes the chunks, not that SeaweedFS compacts its files | not run |
+
+## Host I/O timeout configuration
+
+The holder cannot discover an initiator's I/O timeout. Set `blockvolume --host-io-timeout` (`host_io_timeout`) to match the hosts using the volume; the default is `30s`. If you raise or lower the hosts' `io_timeout`, change this setting to match. For hosts with different timeouts, use the shortest timeout.
+
+For NVMe/TCP, the per-command WAL-pressure hold limit, `--wal-hold-timeout`, defaults to `25s`. Startup refuses a non-positive hold or a hold that leaves less than five seconds before `--host-io-timeout`: `hold + 5s <= host_io_timeout`. Thus the default `25s` hold and `30s` host timeout are valid. For a `15s` host timeout, set the hold to at most `10s`. The five-second margin allows for network and queueing delay; it does not configure the host.
+
+For NVMe/TCP, a store append with enough space and no waiter proceeds without a queue ticket. Otherwise each store append waiting on WAL capacity keeps its FIFO position until that append returns; a new call cannot bypass a waiter even if reclaim has just made room. A command keeps its arrival cap across batches, and each batch rejoins admission by the original command arrival: an older command precedes younger waiters, while an append already admitted completes first. The ticket is released before read-modify-write reads and replica acknowledgement waits. Reclaimed WAL bytes or successful extent writes renew that command's five-second inactivity window; identical samples and flusher phase changes do not. At the hold cap or a five-second reclaim stall, NVMe returns retryable SC `0x82` (CRD2 when ACRE is negotiated). Permanent storage faults keep their original failure classification.
+
+A five-second reclaim stall also sets diagnostic `Degraded` in status. Read `GET /status/wal-hold?volume=<name>` for atomic hold counters, reclaimed/extent bytes and flusher phase, or `GET /metrics?volume=<name>` for numeric metrics. These endpoints share the status listener's access rules and avoid frontier locks. A degraded reclaim diagnostic does not remove authority or turn frontend readiness off. Successful reclaim/extent progress clears that diagnostic. Hold events name `wal_hold_cap`, `wal_reclaim_stalled`, completion, cancellation or a write failure, with accumulated admission-wait nanoseconds.
+
+The extended WAL-pressure hold policy is currently limited to NVMe/TCP. The serial iSCSI session keeps its existing short write/admission budget (four seconds for a command, about three seconds for WAL admission), returning BUSY under transient pressure; it does not hold its reader for the extended window. Long iSCSI holds require concurrent session command handling and initiator qualification. ublk and NBD retain an explicit four-second backend Write budget and can return a final EIO under pressure. That budget applies only to Write: FUA then performs Sync with the original caller context, exactly as a separate write plus flush; standalone flush keeps that context too. Their final-error 30-second stall policy and device-timeout-derived cap are deferred until actual device timeout configuration and native controls are wired; the network host timeout declaration does not configure those devices. Do not assume the extended slow-reclaim guarantee for ublk/NBD.

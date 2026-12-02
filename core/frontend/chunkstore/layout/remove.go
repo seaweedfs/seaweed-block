@@ -12,6 +12,9 @@ import (
 // authoritative HEAD view; only immutable reachability is cached between pages.
 // It is used serially, and never survives a cleaning session or process restart.
 type Cleaner struct {
+	// intent is set only by the persisted delete-intent consumer. Ordinary
+	// full-sweep cleaners retain their holder + clean-session authority.
+	intent      *ListCursor
 	tagParallel int
 	st          HeadStore
 	r           *Reader
@@ -35,6 +38,18 @@ func NewCleaner(st HeadStore, r *Reader, os ObjectStore, me HolderID, session st
 type RemovalResult struct {
 	Names []string
 	After string
+}
+
+// ListRetirementSkipReason reports opaque work that this binary must preserve.
+type ListRetirementSkipReason string
+
+const SkipNewerPendingWork ListRetirementSkipReason = "newer_pending_work"
+
+func (h Head) ListRetirementSkipReason() ListRetirementSkipReason {
+	if len(h.Lists) != 0 {
+		return SkipNewerPendingWork
+	}
+	return ""
 }
 
 // Page removes unreferenced metadata (RootDir or SegDir) or chunks (PoolDir,
@@ -66,6 +81,12 @@ func (c *Cleaner) Page(ctx context.Context, kind string, shard uint64, names []s
 				return RemovalResult{}, ErrMalformed
 			}
 			rel = n.Path()
+		case ListDir:
+			p, err := (ListRef{Hash: name, Pages: 1}).Path()
+			if err != nil {
+				return RemovalResult{}, err
+			}
+			rel = p
 		default:
 			return RemovalResult{}, ErrMalformed
 		}
@@ -78,7 +99,7 @@ func (c *Cleaner) Page(ctx context.Context, kind string, shard uint64, names []s
 // tags -> HEAD + holder/clean validation -> reachability -> conditional mark ->
 // conditional delete. A reuse after planning or marking defeats the late write.
 func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string, shard uint64) (out RemovalResult, err error) {
-	if c.os == nil || c.r == nil {
+	if c.os == nil || kind != ListDir && c.r == nil {
 		return out, errors.New("layout: removal needs a reader and an object store")
 	}
 	type tag struct {
@@ -117,11 +138,17 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 	if !found {
 		return out, ErrHeadAbsent
 	}
-	if err := h.holderErr(c.me); err != nil {
-		return out, err
-	}
-	if h.Activity != (Activity{Kind: ActClean, Session: c.session}) {
-		return out, fmt.Errorf("%w: HEAD has %s(%s), not clean(%s)", ErrNoSession, h.Activity.Kind, h.Activity.Session, c.session)
+	if c.intent != nil {
+		if err := pendingDeleteIntent(h, c.intent); err != nil {
+			return out, err
+		}
+	} else {
+		if err := h.holderErr(c.me); err != nil {
+			return out, err
+		}
+		if h.Activity != (Activity{Kind: ActClean, Session: c.session}) {
+			return out, fmt.Errorf("%w: HEAD has %s(%s), not clean(%s)", ErrNoSession, h.Activity.Kind, h.Activity.Session, c.session)
+		}
 	}
 	roots := HeadRoots(h)
 	if !c.rootsRead {
@@ -145,7 +172,30 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		}
 	}
 	live := map[string]bool{}
-	if kind == PoolDir {
+	if kind == ListDir {
+		// Reserved producer chains are opaque to this binary. Do not retire
+		// list metadata while any are present: absence from List is not proof
+		// of abandonment. Serving and the existing List consumer continue.
+		if h.ListRetirementSkipReason() != "" {
+			if len(rels) != 0 {
+				out.After = rels[len(rels)-1]
+			}
+			return out, nil
+		}
+		r, ok := c.os.(ListPageReader)
+		if !ok {
+			return out, errors.New("layout: list removal needs a bounded page reader")
+		}
+		if h.List != nil {
+			if err := ReadListChain(ctx, r, h.VolumeID, *h.List, func(ref ListRef, _ ListPage) error {
+				p, _ := ref.Path()
+				live[p] = true
+				return nil
+			}); err != nil {
+				return out, err
+			}
+		}
+	} else if kind == PoolDir {
 		if c.chunks == nil || c.shard != shard {
 			c.chunks, err = reachable(ctx, c.r, c.roots, shard)
 			c.shard = shard
@@ -184,6 +234,9 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		}
 		if err := c.os.Mark(ctx, rel, tag.meta, c.session); err != nil {
 			if errors.Is(err, ErrPrecondition) {
+				if c.intent != nil {
+					return out, err
+				}
 				out.After = rel
 				continue
 			}
@@ -191,6 +244,9 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		}
 		if err := c.os.DeleteMarked(ctx, rel, c.session); err != nil {
 			if errors.Is(err, ErrPrecondition) {
+				if c.intent != nil {
+					return out, err
+				}
 				out.After = rel
 				continue
 			}

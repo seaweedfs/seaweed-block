@@ -47,6 +47,7 @@ import (
 //   - Online resize
 //   - Compaction (the WAL is bounded but periodic checkpoints free space)
 type WALStore struct {
+	walHold        walHoldInstrumentation
 	dataSyncStatus DataSyncStatus // selected before publication; never changes in this open
 
 	// recoveryWarnings and holesSuspected: the last Recover's typed
@@ -87,11 +88,16 @@ type WALStore struct {
 	attachClosed            bool
 	closeComplete           chan struct{}
 	closeResult             error
-	testDestructiveSnapshot func() // nil scheduling control, before any capture lock
-	testCloseSnapshot       func() // nil in production; called without captureMu
+	lastStop                atomic.Pointer[StoreStopPhases]
+	closedCheckpoint        atomic.Pointer[MapCheckpointPhases]
+	ckpt                    checkpointSteps // the flusher checkpoint's per-step timing
+	fenceZeroBytes          atomic.Uint64   // WAL fence bytes written as zeros, counted after the fsync
+	fenceSkips              atomic.Uint64   // fences skipped: the same range was fenced in this open with no WAL write since
+	testDestructiveSnapshot func()          // nil scheduling control, before any capture lock
+	testCloseSnapshot       func()          // nil in production; called without captureMu
 
 	// chunk is the attached chunk layer's hooks; nil when none.
-	chunk     atomic.Pointer[chunkHooks]
+	chunk atomic.Pointer[chunkHooks]
 	// drainHeld (HoldExtentDrainUntilChunkLayer): the flusher drains no
 	// dirty block to the extent until a chunk layer is attached.
 	drainHeld atomic.Bool
@@ -156,11 +162,15 @@ type WALStore struct {
 	// failed. Leaf lock: taken last, nothing is acquired under it.
 	fileSyncMu sync.Mutex
 	// testAfterAdmit, when set, runs in Write, WriteBatch and ApplyEntry
-	// after their entry checks and before the append lock. Tests only.
+	// after entry/capacity checks. Queued calls have not taken the append
+	// lock; no-ticket fast calls already own it. Tests only.
 	testAfterAdmit func()
 	// testBeforeFileSync, when set, runs in syncFile just before fileSyncMu
 	// is taken. Tests only.
-	testBeforeFileSync func()
+	testBeforeFileSync   func()
+	testBeforeFenceWrite func() error // before each fence slice's zero writes (an error fails the write); tests only
+	testBeforeFenceFsync func() error // before each fence slice's fsync (an error fails the fsync); tests only
+	testAfterFenceFsync  func()       // after each fence slice's fsync returns; tests only
 	// Generations cover completed append attempts and recovery publication.
 	walMutation     atomic.Uint64
 	durableMutation atomic.Uint64
@@ -418,6 +428,15 @@ func (s *WALStore) HolesSuspected() uint64 {
 // Idempotent: calling Recover twice on the same on-disk state yields
 // identical results.
 func (s *WALStore) Recover() (frontier uint64, err error) {
+	return s.RecoverContext(context.Background())
+}
+
+// RecoverContext preserves Recover's barriers and publication order, while
+// reporting completed startup work to the shared readiness observer.
+func (s *WALStore) RecoverContext(ctx context.Context) (frontier uint64, err error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	// Drain an attached COW window before taking any lower lock. The lease
 	// blocks a replacement window and retries a racing first attachment.
 	// Legacy fixtures retain their shared barrier ordering with full copying.
@@ -435,6 +454,9 @@ func (s *WALStore) Recover() (frontier uint64, err error) {
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.v3.coverageRecovered = false
+	defer func() { s.v3.coverageRecovered = err == nil }()
 
 	// The store lock orders both epoch boundaries with real map publishers.
 	// START invalidates old candidates; END also invalidates candidates
@@ -465,7 +487,7 @@ func (s *WALStore) Recover() (frontier uint64, err error) {
 	// before s.mu is released, so no read sees recovered bytes first.
 	defer s.noteChunkRecovery()
 
-	return s.recoverV3()
+	return s.recoverV3(ctx)
 
 }
 
@@ -510,8 +532,15 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 	if err := s.writeBudgetError(ctx, deadline); err != nil {
 		return 0, err
 	}
-	if s.admission != nil {
+	fastLocked, err := s.lockFastWALAppend(ctx, deadline, 1)
+	if err != nil {
+		return 0, err
+	}
+	if !fastLocked && s.admission != nil {
 		wait := s.admissionTimeout
+		if holdFor(ctx, s) != nil {
+			wait = 0
+		}
 		if !deadline.IsZero() {
 			wait = time.Until(deadline)
 		}
@@ -524,9 +553,11 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 		h()
 	}
 
-	commitLockStart := time.Now()
-	s.mu.Lock() // a short lock: blocking keeps RWMutex writer preference (#252); the budget is checked below
-	s.instr.recordWriteCommitLockWait(time.Since(commitLockStart))
+	if !fastLocked {
+		commitLockStart := time.Now()
+		s.mu.Lock() // blocking keeps RWMutex writer preference (#252)
+		s.instr.recordWriteCommitLockWait(time.Since(commitLockStart))
+	}
 	if s.closed {
 		s.mu.Unlock()
 		return 0, errors.New("storage: Write after Close")
@@ -545,7 +576,6 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 
 	appendStart := time.Now()
 	var walRelOff uint64
-	var err error
 
 	walRelOff, err = s.appendWriteV3(lba, data, lsn, func() error { return s.writeBudgetError(ctx, deadline) })
 
@@ -559,7 +589,7 @@ func (s *WALStore) WriteContext(ctx context.Context, lba uint32, data []byte) (u
 	}
 	dirtyStart := time.Now()
 	s.dm.put(uint64(lba), walRelOff, lsn, uint32(len(data)))
-	s.noteChunkMutation(uint64(lba))
+	s.noteChunkMutation(uint64(lba), lsn)
 	s.instr.recordDirtyMapUpdate(1, time.Since(dirtyStart))
 
 	s.nextLSN++
@@ -611,8 +641,15 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 	if err := s.writeBudgetError(ctx, deadline); err != nil {
 		return nil, err
 	}
-	if s.admission != nil {
+	fastLocked, err := s.lockFastWALAppend(ctx, deadline, len(blocks))
+	if err != nil {
+		return nil, err
+	}
+	if !fastLocked && s.admission != nil {
 		wait := s.admissionTimeout
+		if holdFor(ctx, s) != nil {
+			wait = 0
+		}
 		if !deadline.IsZero() {
 			wait = time.Until(deadline)
 		}
@@ -625,9 +662,11 @@ func (s *WALStore) WriteBatchContext(ctx context.Context, startLBA uint32, block
 		h()
 	}
 
-	commitLockStart := time.Now()
-	s.mu.Lock() // a short lock: blocking keeps RWMutex writer preference (#252); the budget is checked below
-	s.instr.recordWriteCommitLockWait(time.Since(commitLockStart))
+	if !fastLocked {
+		commitLockStart := time.Now()
+		s.mu.Lock() // blocking keeps RWMutex writer preference (#252)
+		s.instr.recordWriteCommitLockWait(time.Since(commitLockStart))
+	}
 	if s.closed {
 		s.mu.Unlock()
 		return nil, errors.New("storage: WriteBatch after Close")
@@ -1003,9 +1042,9 @@ func (s *WALStore) noteChunkRecovery() {
 
 // noteChunkMutation tells an attached chunk layer that lba changed; it
 // runs after the dirty-map insert that made the change visible.
-func (s *WALStore) noteChunkMutation(lba uint64) {
+func (s *WALStore) noteChunkMutation(lba, lsn uint64) {
 	if h := s.chunk.Load(); h != nil && h.mutated != nil {
-		h.mutated(lba)
+		h.mutated(lba, lsn)
 	}
 }
 
@@ -1103,6 +1142,7 @@ func bytesAllZero(data, zero []byte) bool {
 // fsyncs the file, stops the group committer, and releases the
 // underlying file. Idempotent.
 func (s *WALStore) Close() (err error) {
+	closeStart := time.Now()
 	s.captureMu.Lock()
 	if s.attachClosed {
 		done := s.closeComplete
@@ -1115,15 +1155,32 @@ func (s *WALStore) Close() (err error) {
 	h := s.chunk.Load()
 	s.captureMu.Unlock()
 	defer func() { s.closeResult = err; close(s.closeComplete) }()
+	phases := StoreStopPhases{}
+	defer func() {
+		phases.AtNs = time.Now().UnixNano()
+		phases.TotalNs = time.Since(closeStart).Nanoseconds()
+		if err != nil {
+			phases.Error = err.Error()
+		}
+		s.lastStop.Store(&phases)
+	}()
+
 	if s.testCloseSnapshot != nil {
 		s.testCloseSnapshot()
 	}
 	// No capture or store lock is held while callbacks drain actual I/O.
+	// The layer's final persistence is part of this close's result.
+	var closerErr error
+	defer func() { err = errors.Join(err, closerErr) }()
 	if h != nil {
-		_ = h.closer()
+		start := time.Now()
+		closerErr = h.closer()
+		phases.ChunkCloseNs = time.Since(start).Nanoseconds()
 	}
 
+	lifecycleStart := time.Now()
 	s.lifecycleMu.Lock()
+	phases.LifecycleWaitNs = time.Since(lifecycleStart).Nanoseconds()
 	defer s.lifecycleMu.Unlock()
 	s.mu.Lock()
 	if s.closed {
@@ -1141,10 +1198,14 @@ func (s *WALStore) Close() (err error) {
 	// not checkpoint later writes.
 	var flushErr error
 	if s.flusher != nil {
+		start := time.Now()
 		flushErr = s.flusher.Stop()
+		phases.FlusherStopNs = time.Since(start).Nanoseconds()
 	}
 	if s.committer != nil {
+		start := time.Now()
 		s.committer.Stop()
+		phases.CommitterStopNs = time.Since(start).Nanoseconds()
 	}
 	var closeErrors []error
 	if flushErr != nil {
@@ -1155,13 +1216,18 @@ func (s *WALStore) Close() (err error) {
 	}
 
 	if s.v3.ownedMap != nil {
+		start := time.Now()
+		s.closedCheckpoint.Store(s.v3.ownedMap.lastCheckpoint.Load())
 		if err := s.v3.ownedMap.Close(); err != nil {
 			closeErrors = append(closeErrors, err)
 		}
+		phases.MapCloseNs = time.Since(start).Nanoseconds()
 		s.v3.ownedMap = nil
 	}
 	if s.fd != nil {
+		start := time.Now()
 		closeErr := s.fd.Close()
+		phases.FileCloseNs = time.Since(start).Nanoseconds()
 		s.fd = nil
 		if closeErr != nil {
 			closeErrors = append(closeErrors, closeErr)

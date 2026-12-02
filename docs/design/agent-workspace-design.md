@@ -86,7 +86,7 @@ Per volume, under the chunk base directory in the filer (`core/frontend/chunksto
 
 | Entry | Content | Written |
 |---|---|---|
-| `HEAD` | the published state as JSON; `{gen, epoch, holder}` mirrored in extended attributes (`swb.gen`, `swb.epoch`, `swb.holder`) | conditional update on `{gen, epoch}`; the first HEAD is an exclusive create |
+| `HEAD` | the published state as JSON; the entry's extended attributes carry its generation and volume identity (`swb.layout.gen`, `swb.layout.volume`) | conditional update on `{swb.layout.gen, swb.layout.volume}`; the first HEAD is an exclusive create |
 | `keys/<key>` | one entry per chunk key, naming the needle (fid) that holds the bytes | exclusive create; never rebound |
 | `intents/<id>` | the keys a holder is about to publish (GC roots); id `<gen>-<16 hex>` | created before the first upload, removed after the outcome is known |
 | `VOLUME` | identity, geometry (`NumBlocks`, `BlockSize`, `ChunkBlocks`), origin (create or fork) and parent | write-once |
@@ -149,10 +149,10 @@ Listings carry each snapshot's root and dependents. Usage reports snapshot/depen
 7. **Intent first:** write an intent naming every key, then upload in parallel (`UploadConcurrency`, `--chunk-upload-concurrency`, default 8, 1 to 64).
 8. **Manifest:** build segments; new segments are also covered by an intent before upload (`PrepareManifest`).
 9. **Re-admit** right before the CAS; fence if a superseding holder owns HEAD (`supersededBy`).
-10. **CAS** HEAD on `{gen, epoch}` with `RemoteLSN = H`. On success, drop the intents and settle unchanged owned-map versions, keeping post-cut dirt.
+10. **CAS** HEAD on `{swb.layout.gen, swb.layout.volume}` with `RemoteLSN = H`. On success, drop the intents and settle unchanged owned-map versions, keeping post-cut dirt.
 11. **Unknown outcome:** re-read HEAD; never retry blindly. If unresolved, keep the proposal pending and keep the intents.
 
-`ChunkRemote.CASHead` (`core/frontend/chunkstore/chunk_remote.go`) refuses a lower epoch, any move of a `deleting`, `purging` or `deleted` HEAD, a `{gen, epoch}` mismatch and a lower `RemoteLSN`, then issues the filer's conditional `UpdateEntry` with `expected_extended = {swb.gen, swb.epoch}`. Only a definite refusal is a precondition failure; any other error is an unknown outcome.
+`LayoutRemote.CASHead` (`core/frontend/chunkstore/layout_remote.go`) commits through the layout kernel; the HEAD write itself is `LayoutStore.UpdateHead` (`core/frontend/chunkstore/layout_store.go`), the filer's conditional `UpdateEntry` with `expected_extended = {swb.layout.gen, swb.layout.volume}`. On a refusal it reads HEAD again: a changed claim (epoch, holder or claim id) or a detached HEAD fences the holder, and a `deleting` or `deleted` HEAD ends the commit. Only a definite refusal is a precondition failure; any other error is an unknown outcome.
 
 **Reads after a move.** A block absent locally is fetched from the chunk named in HEAD, by a bounded per-chunk shared worker. Frontend callers share their arrival deadline across attach and all missing chunks; contextless internal readers retain `ReadMissTimeout` (default 30 s). Fetched bytes are installed only if they do not overwrite a newer local extent version; the dirty map is consulted again after the fetch, so a newer WAL-only write still wins on reads, and HEAD's value may sit beneath it as the backing value, which is correct if a crash loses that unsynced write (`OnReadMiss`; walstore `readFromExtent`).
 
@@ -313,7 +313,7 @@ intents remain rooted after restart; elapsed TTL is not a settlement proof.
 
 **Host guard** (`core/host/volume/workspace_lease.go` `WorkspaceLeaseGuard`, enabled with `blockvolume --workspace-lease`; see [workspace lease](../workspace-lease.md)): frontend I/O and cuts are admitted only with a granted, unexpired lease for the exact `{volume, replica, epoch}`. Validity is anchored to the renewal request's start time, and blockmaster's `ValidForNs` already subtracts half the clock-skew bound (`core/host/master/workspace_service.go` `leaseFact`). A late reply cannot extend admission. A fenced guard never reopens. The lease is 30 s (`core/authority/authority.go`, `workspaceTTL`); the skew bound defaults to 20 s (`blockmaster --workspace-max-clock-skew`).
 
-**Master side of a renewal** (`core/authority/workspace_lease_view.go`): blockmaster answers a renewal of an established lease from memory, under a small leaf lock, with no disk write and without waiting for other authority writes. The grant is min(now + TTL, durable horizon), where the horizon is the lease expiry stored on disk; a background extension, an ordinary authority write, keeps the horizon about 1.5·TTL ahead of the last renewal that triggered it. Only the first grant of a lease is written synchronously. If extensions fall behind, grants shrink and the host fences by the horizon minus half the skew bound; a failed extension write makes the volume uncertain and refuses renewals that would issue a new or extended grant (a Revoking lease still gets its bounded drain reply).
+**Master side of a renewal** (`core/authority/workspace_lease_view.go`): blockmaster answers a renewal of an established lease from memory, under a small leaf lock, with no disk write and without waiting for other authority writes. The grant is now + TTL, and nothing is written: a restarted blockmaster does not need a stored expiry, because it grants a different holder only after its restart floor (its own start + TTL + the skew bound, on its own clock), by which time every grant an earlier process made has ended. Only the first grant of a lease (and an expired re-grant, a move issue) is written synchronously. A volume whose authority write failed is uncertain and refuses renewals that would issue a new grant (a Revoking lease still gets its bounded drain reply).
 
 **Uncertain move outcomes** (`INV-AUTH-UNCERTAIN-001`): at a failed move's reply boundary, the publisher's per-volume persistence latch takes precedence over request, forced-admission, HEAD-read and target refusals. Such a reply is UNKNOWN with same-request recovery after reload, without another authority write. Only an ended request context preserves typed cancellation/deadline; dependency context errors with a live request are UNKNOWN. A known successful issued replay remains valid.
 
@@ -328,9 +328,9 @@ flowchart LR
 
 **CLEAN move:** Detach publishes the final cut with `State = detached` in one CAS �' revoke �' the host drains frontend, replication and provider and acknowledges the stored detached HEAD generation �' blockmaster checks the detached HEAD and the matching acknowledgement �' new epoch �' the new host claims HEAD.
 
-**FORCED move:** blockmaster waits until both the persisted lease horizon (at least every grant, so at most TTL/2 later than the last grant) and the granted or conservative restart deadline, plus the full skew bound, have passed (`core/authority/workspace.go` `prepareWorkspaceMoveLocked`). The old host's late CAS fails on the epoch; its uploads become orphans for GC. Writes since the old host's last cut are lost.
+**FORCED move:** blockmaster waits until the granted deadline (the latest grant it made) or, after a restart, its restart floor, plus the full skew bound, has passed; it reads no lease value an earlier process wrote (`core/authority/workspace.go` `prepareWorkspaceMoveLocked`). The old host's late CAS fails on the epoch; its uploads become orphans for GC. Writes since the old host's last cut are lost.
 
-**Move issue starts the new holder's lease.** The write that issues epoch e+1 also writes the new holder's lease (horizon issue + 1.5·TTL, granted deadline issue + TTL), published with the epoch in one lease-view update; the holder's first renewal is an ordinary renewal of it (`core/authority/workspace.go` `issueWorkspaceMove`; `core/authority/workspace_lease_view.go` `publishIssuedLeaseLocked`). A new holder that dies before it renews or claims HEAD therefore expires like any holder, and a forced move away from it waits for that lease's expiry and deadline plus the skew bound, never a predecessor's. Blockmaster reads HEAD for a forced move only after that admission holds (`core/host/master/workspace_service.go` `MoveWorkspace`): the holder then starts no new claim or cut, but a claim it already sent may still land, so HEAD is not frozen. A forced move accepts a HEAD that names the expected holder at the expected epoch, or any HEAD at an older epoch (the expected holder never claimed it, or an earlier holder's late claim landed); its lost range starts at that HEAD's `RemoteLSN`. A HEAD at the expected or a higher epoch that is not the expected holder's is refused. A returning holder is stopped by two fences: its lease-gated attach refuses to claim (its lease has expired), and a HEAD that already carries a higher epoch fences its claim.
+**Move issue starts the new holder's lease.** The write that issues epoch e+1 also writes the new holder's lease (granted deadline issue + TTL), published with the epoch in one lease-view update; the holder's first renewal is an ordinary renewal of it (`core/authority/workspace.go` `issueWorkspaceMove`; `core/authority/workspace_lease_view.go` `publishIssuedLeaseLocked`). A new holder that dies before it renews or claims HEAD therefore expires like any holder, and a forced move away from it waits for that lease's deadline plus the skew bound, never a predecessor's. Blockmaster reads HEAD for a forced move only after that admission holds (`core/host/master/workspace_service.go` `MoveWorkspace`): the holder then starts no new claim or cut, but a claim it already sent may still land, so HEAD is not frozen. A forced move accepts a HEAD that names the expected holder at the expected epoch, or any HEAD at an older epoch (the expected holder never claimed it, or an earlier holder's late claim landed); its lost range starts at that HEAD's `RemoteLSN`. A HEAD at the expected or a higher epoch that is not the expected holder's is refused. A returning holder is stopped by two fences: its lease-gated attach refuses to claim (its lease has expired), and a HEAD that already carries a higher epoch fences its claim.
 
 **Takeover** (`core/storage/chunk_restore.go` `ClaimChunkHead`, called before the chunk layer attaches in `core/frontend/durable/provider_chunk.go`): read HEAD; fence if HEAD has a higher epoch or another holder at the same epoch; seed the local LSN frontier from HEAD (`PrepareRestore`); CAS HEAD to the new epoch and holder with `State = active`; on an unknown outcome, succeed only if a re-read shows the exact proposal. I/O opens afterwards; blocks load lazily on first read.
 
@@ -353,7 +353,7 @@ sequenceDiagram
     A->>A: self-fence when ValidForNs runs out
     M->>M: wait for expiry, restart deadline and skew bound, then mint epoch e+1
   end
-  M->>M: the issue write also starts B's lease (horizon issue+1.5·TTL, deadline issue+TTL)
+  M->>M: the issue write also starts B's lease (deadline issue+TTL)
   Note over M,B: target B may be source A; the same clean proof or forced barrier applies
   M->>B: assignment at epoch e+1 and a lease
   opt B dies before renewing or claiming (HEAD still at epoch e)
@@ -381,17 +381,17 @@ stateDiagram-v2
   state "Lease (blockmaster)" as L {
     [*] --> Granted: first Renew after bind (registered server id, from its registered host)
     [*] --> Granted: move issue starts the new holder's lease
-    Granted --> Granted: Renew before horizon and deadline (from memory; registered server id, from its registered host)
+    Granted --> Granted: Renew before the deadline (from memory, no write; registered server id, from its registered host)
     Granted --> Revoking: BeginWorkspaceRevocation
     Revoking --> Acked: registered host acks detached HEAD gen; publisher-clock validity after half max(configured, persisted) skew is positive
     Acked --> Moved: CLEAN move, including same host, new epoch
-    Granted --> Expired: horizon or deadline passes
+    Granted --> Expired: the deadline passes
     Expired --> Granted: unchanged holder from its registered host, no move/revocation, MAX expiry + skew passed; durable re-grant
     Expired --> Moved: FORCED move after expiry + skew bound, then HEAD read (an older-epoch HEAD is accepted)
     Granted --> DeleteReserved: lifecycle deletion committed, then exclusion published under publisher mu -> leaseMu
     Expired --> DeleteReserved: same permanent reservation
     DeleteReserved --> DeleteReserved: every grant/renewal/extension refuses; restart rebuilds exclusion before serving
-    DeleteReserved --> NoLiveLease: durable horizon and granted/restart deadline plus skew have both passed
+    DeleteReserved --> NoLiveLease: the granted or restart deadline plus skew has passed
   }
 ```
 
@@ -437,7 +437,7 @@ Not done yet:
 ## 10. Tests
 
 - Contract tests C1–C11 for the chunk layer (`core/storage/chunk_layer_contract_test.go`, `chunk_layer_c11_test.go`), with a fake remote that can hold a CAS or create and complete it after the caller gave up.
-- Real SeaweedFS (build tag `chunkstore_integration`, real master, volume and filer processes): `TestIntegration_ChunkRemoteContract` (`core/frontend/chunkstore/chunk_remote_integration_test.go`), `TestIntegration_DeleteVolumeThenGC` (`core/frontend/chunkstore/volume_delete_integration_test.go`), `TestIntegration_RetainAndUsage` (`core/frontend/chunkstore/retention_integration_test.go`), `TestIntegration_OpsChunkGC_RealMasterAndStore` (`cmd/sw-block/chunk_gc_integration_test.go`), and `TestIntegration_ConcurrentHEADCASRealFiler` (`core/frontend/chunkstore/concurrent_cas_integration_test.go`), which holds concurrent HEAD updates until every client has read, then lets the real filer's `expected_extended` check decide.
+- Real SeaweedFS (build tag `chunkstore_integration`, real master, volume and filer processes): `TestIntegration_HeadConditionalWritesRefusedByAStockFiler` (`core/frontend/chunkstore/layout_head_cas_integration_test.go`), `TestIntegration_ObjectMarkAndConditionalDelete` and `TestIntegration_CatalogRestoreAndDelete` (`core/frontend/chunkstore/layout_objects_integration_test.go`), `TestCutoverWriteSnapshotKillRestartRestore` (`cmd/blockvolume/cutover_end_to_end_integration_test.go`), and `TestIntegration_ConcurrentConditionalWritesOneWinner` (`core/frontend/chunkstore/layout_concurrent_cas_integration_test.go`), which releases 16 writers with the same condition together and checks that the real filer's `expected_extended` check lets exactly one through.
 - Binary tests with real `blockvolume` and `blockmaster`, for example `TestBinaryWorkspaceLeaseOptInOwnsCLEANShutdown` (`cmd/blockvolume/workspace_lease_binary_test.go`).
 - Two-host lab lifecycle with Firecracker microVMs (§13).
 - Not covered: several filers sharing a store, a filer that predates `expected_extended`, and power loss on the local host (see [core §2.2](block-design.md#22-what-is-not-covered)).

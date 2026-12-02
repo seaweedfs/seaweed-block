@@ -22,6 +22,11 @@ concurrency:
 jobs:
   paths:
     name: post-merge-review paths
+    # GitHub-hosted: on the self-hosted runners this job ended in 'Set up
+    # job' with no log on every runner (2026-11-29), while spec trace, on the
+    # same runners, passes. Unlabelled PRs only echo here, so the hosted
+    # queue costs little; the merge gate does not wait for it unless the PR
+    # is labelled.
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -46,6 +51,6 @@ jobs:
         run: |
           set -euo pipefail
           bash .github/scripts/post-merge-review-check-test.sh
-          git fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
+          git -c fetch.fsckObjects=true fetch --no-tags origin "+refs/pull/${PR}/head:refs/remotes/pr/head"
           bash .github/scripts/post-merge-review-changed.sh "$BASE" "$HEAD" >changed.bin
           bash .github/scripts/post-merge-review-check.sh .github/post-merge-review-allow.txt <changed.bin

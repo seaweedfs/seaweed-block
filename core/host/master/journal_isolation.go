@@ -1,6 +1,7 @@
 package master
 
 import (
+	"sort"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -13,8 +14,8 @@ import (
 
 // journalIsolation tracks nodes whose durable root shares the authority
 // store's file system. On one ext4 file system every fsync goes through one
-// jbd2 journal: a volume's WAL fsync storm delays the authority journal's
-// lease extensions, grants clamp to the durable horizon and leases run out.
+// jbd2 journal: a volume's WAL fsync storm delays every authority write
+// (grants, moves, revocations) behind it.
 //
 // The colocated set is the latest heartbeat fact per server (memory only): a
 // node that moves its durable root off the store's file system leaves the set
@@ -73,19 +74,25 @@ func (j *journalIsolation) setSelf(id storeident.Identity) {
 // takes neither workspaceMu nor the publisher lock (held across authority
 // store writes), only the published authority lines and the lifecycle
 // stores, whose locks cover only their own file I/O.
-func (h *Host) nodeServesVolumes(server string) bool {
+func (h *Host) nodeServesVolumes(server string) bool { return len(h.volumesServedBy(server)) > 0 }
+
+// volumesServedBy names, sorted and once each, every volume server holds
+// work for: a placement slot (also every line it sources), a live line a
+// move issued to it, or a static topology line on it.
+func (h *Host) volumesServedBy(server string) []string {
+	seen := map[string]bool{}
 	lines := h.Publisher().PublishedAuthorityLines()
 	if h.lifecycle != nil {
 		for _, p := range h.lifecycle.Placements.ListPlacements() {
 			for _, slot := range p.Slots {
 				if slot.ServerID == server {
-					return true // also every line a placement slot sources
+					seen[p.VolumeID] = true
 				}
 			}
 		}
 		for volume, line := range lines {
 			if _, live := h.lifecycle.Volumes.GetVolumeSnapshot(volume); live && line.IssuedHost == server {
-				return true
+				seen[volume] = true
 			}
 		}
 	}
@@ -96,11 +103,16 @@ func (h *Host) nodeServesVolumes(server string) bool {
 		}
 		for _, slot := range v.Slots {
 			if slot.ServerID == server && slot.ReplicaID == line.ReplicaID {
-				return true
+				seen[v.VolumeID] = true
 			}
 		}
 	}
-	return false
+	out := make([]string, 0, len(seen))
+	for v := range seen {
+		out = append(out, v)
+	}
+	sort.Strings(out)
+	return out
 }
 
 // refuseColocatedHeartbeat is the strict heartbeat rule: a co-located node
@@ -122,13 +134,21 @@ func (h *Host) colocatedTargetRefused(server string) bool {
 	return h.cfg.StrictJournalIsolation && h.journal.isColocated(server)
 }
 
-// reconcilePlacements runs the product loop's placement reconcile. Under
-// strict isolation each volume plans against the nodes without co-located
-// ones, except the nodes its existing placement already names: a placement
-// on a co-located node is kept (re-planning it away would move a serving
-// volume), and no new placement chooses a co-located node.
+// newWorkRefused reports whether server may not be given new work: strict
+// isolation refuses a co-located node, and the format gate a node whose
+// binary does not read the cluster's format level.
+func (h *Host) newWorkRefused(server string) bool {
+	return h.colocatedTargetRefused(server) || !h.placementEligible(server)
+}
+
+// reconcilePlacements runs the product loop's placement reconcile. Each
+// volume plans against the nodes new work may go to (newWorkRefused: not
+// co-located under strict isolation, reading the cluster's format level),
+// plus the nodes its existing placement already names: such a placement is
+// kept (re-planning it away would move a serving volume), and no new
+// placement chooses a refused node.
 func (h *Host) reconcilePlacements(stores *LifecycleStores, nodes []lifecycle.NodeRegistration) []lifecycle.ReconcileResult {
-	if !h.cfg.StrictJournalIsolation {
+	if !h.cfg.StrictJournalIsolation && h.formatLevel() == 0 {
 		return lifecycle.ReconcilePlacement(h.readyVolumeRecords(stores.liveVolumes()), nodes, stores.Placements)
 	}
 	var out []lifecycle.ReconcileResult
@@ -141,7 +161,7 @@ func (h *Host) reconcilePlacements(stores *LifecycleStores, nodes []lifecycle.No
 		}
 		allowed := make([]lifecycle.NodeRegistration, 0, len(nodes))
 		for _, n := range nodes {
-			if placed[n.ServerID] || !h.journal.isColocated(n.ServerID) {
+			if placed[n.ServerID] || !h.newWorkRefused(n.ServerID) {
 				allowed = append(allowed, n)
 			}
 		}
@@ -189,38 +209,19 @@ func ValidateControlListen(flag, addr string) error {
 	return fmt.Errorf("--%s %q is not a loopback address: an unauthenticated listener stays on loopback", flag, addr)
 }
 
-// WorkspaceLeaseStatus is the GET /status/workspace-lease body.
+// WorkspaceLeaseStatus is the GET /status/workspace-lease body: the
+// journal-isolation counters. (The lease horizon's headroom, clamp and
+// extension-write counters are gone with the horizon: renewals write
+// nothing.)
 type WorkspaceLeaseStatus struct {
-	ColocatedNodes         int    `json:"colocated_nodes"`
-	HeadroomAlarms         uint64 `json:"headroom_alarms"`
-	ClampsTotal            uint64 `json:"clamps_total"`
-	ClampsLastMinute       uint64 `json:"clamps_last_minute"`
-	MinHeadroomMS          int64  `json:"min_headroom_ms"` // -1: no grant observed yet
-	StrictJournalIsolation bool   `json:"strict_journal_isolation"`
-	// Lease extension store write latency, the earliest lag signal.
-	ExtensionWriteLastMS          int64 `json:"extension_write_last_ms"`            // -1: no extension write yet
-	ExtensionWriteMaxLastMinuteMS int64 `json:"extension_write_max_last_minute_ms"` // -1: none in the last minute
+	ColocatedNodes         int  `json:"colocated_nodes"`
+	StrictJournalIsolation bool `json:"strict_journal_isolation"`
 }
 
-// WorkspaceLeaseStatus returns the journal-isolation and lease headroom
-// counters served by the status endpoint.
+// WorkspaceLeaseStatus returns the journal-isolation counters served by the
+// status endpoint.
 func (h *Host) WorkspaceLeaseStatus() WorkspaceLeaseStatus {
-	st := WorkspaceLeaseStatus{ColocatedNodes: h.journal.count(), MinHeadroomMS: -1, StrictJournalIsolation: h.cfg.StrictJournalIsolation,
-		ExtensionWriteLastMS: -1, ExtensionWriteMaxLastMinuteMS: -1}
-	if p := h.Publisher(); p != nil {
-		s := p.WorkspaceLeaseStats()
-		st.HeadroomAlarms, st.ClampsTotal, st.ClampsLastMinute = s.HeadroomAlarms, s.ClampsTotal, s.ClampsLastMinute
-		if s.MinHeadroomObserved {
-			st.MinHeadroomMS = s.MinHeadroom.Milliseconds()
-		}
-		if s.ExtensionWriteObserved {
-			st.ExtensionWriteLastMS = s.ExtensionWriteLast.Milliseconds()
-		}
-		if s.ExtensionWriteInLastMinute {
-			st.ExtensionWriteMaxLastMinuteMS = s.ExtensionWriteMaxLastMinute.Milliseconds()
-		}
-	}
-	return st
+	return WorkspaceLeaseStatus{ColocatedNodes: h.journal.count(), StrictJournalIsolation: h.cfg.StrictJournalIsolation}
 }
 
 func (h *Host) statusHandler() http.Handler {

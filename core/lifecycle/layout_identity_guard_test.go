@@ -11,11 +11,22 @@ import (
 )
 
 func TestLayoutIdentityWriterAndReaders(t *testing.T) {
+	// Product volume identities still come only from lifecycle create. The
+	// one other mint is an isolated metadata capability probe, never a VOLUME
+	// or a lifecycle record; its RPC containment is tested at catalog startup.
+	mintSites := map[string]string{
+		"core/lifecycle/store.go CreateVolume":                                "durable lifecycle volume identity",
+		"core/lifecycle/store.go RedrawPendingLayoutID":                       "only a rejected unplaced ordinary create; TestRedrawPendingLayoutID and TestCreateVolumeExclusiveCollisionRedraws",
+		"core/frontend/chunkstore/startup_head_probe.go checkConditionalHead": "disposable HEAD only, exclusive create in its random probe namespace; TestCatalogStartupRequiresWrongGenerationHeadRefusal",
+	}
+	seenMints := map[string]bool{}
 	want := map[string]bool{
 		"core/lifecycle/store.go CreateVolume":                            true,
 		"core/lifecycle/store.go volumeSpecsCompatible":                   true,
 		"core/lifecycle/store.go validateSpec":                            true,
 		"core/lifecycle/store.go MarkStoreReady":                          true,
+		"core/lifecycle/store.go RedrawPendingLayoutID":                   true,
+		"core/lifecycle/store.go settlePendingLayoutIDLocked":             true,
 		"core/lifecycle/workload_plan.go PlanBlockVolumeWorkloads":        true,
 		"core/host/master/services.go lifecycleVolumeResponse":            true,
 		"core/host/master/services.go CreateVolume":                       true,
@@ -24,12 +35,14 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		"core/launcher/k8s_renderer.go blockVolumeArgs":                   true,
 		"core/launcher/k8s_renderer.go durableRoot":                       true,
 		"cmd/blockvolume/main.go runVolume":                               true,
-		"cmd/blockvolume/main.go parseFlags":                              true,
-		"cmd/blockmaster/layout_create.go layoutVolumeCreator":            true,
-		"cmd/blockmaster/layout_create.go layoutVolumeReader":             true,
-		"cmd/blockmaster/layout_create.go layoutHeadReader":               true,
-		"cmd/blockmaster/layout_create.go layoutTargetCreator":            true,
-		"cmd/sw-block/chunk_b.go chunkRestore":                            true,
+		// Same validated identity and local-root selection, now in the parser behind parseFlags.
+		// TestBlockvolumeLayoutIdentitySelectsTheLocalRoot still exercises it through parseFlags.
+		"cmd/blockvolume/main.go parseFlagsWithCgroup":         true,
+		"cmd/blockmaster/layout_create.go layoutVolumeCreator": true,
+		"cmd/blockmaster/layout_create.go layoutVolumeReader":  true,
+		"cmd/blockmaster/layout_create.go layoutHeadReader":    true,
+		"cmd/blockmaster/layout_create.go layoutTargetCreator": true,
+		"cmd/sw-block/chunk_b.go chunkRestore":                 true,
 		// TestOpsVolumeCreateRefusesUnreadyOrMismatchedAnswers probes malformed identity replies before binding or placement.
 		"cmd/sw-block/volume_create.go runOpsVolumeCreate":   true,
 		"core/rpc/lifecycleclient/identity.go ResolveVolume": true,
@@ -85,8 +98,11 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 								t.Errorf("layout identity reader/writer needs a probe: %s", site)
 							}
 						}
-						if s.Sel.Name == "NewVolumeID" && site != "core/lifecycle/store.go CreateVolume" {
-							t.Errorf("layout identity minted outside lifecycle create: %s", site)
+						if s.Sel.Name == "NewVolumeID" {
+							seenMints[site] = true
+							if mintSites[site] == "" {
+								t.Errorf("layout identity mint needs a classified reason and probe: %s", site)
+							}
 						}
 					}
 					return true
@@ -96,6 +112,11 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 		})
 		if err != nil {
 			t.Fatal(err)
+		}
+	}
+	for site := range mintSites {
+		if !seenMints[site] {
+			t.Errorf("classified identity mint site no longer exists: %s", site)
 		}
 	}
 	for site := range want {
@@ -109,11 +130,14 @@ func TestLayoutIdentityWriterAndReaders(t *testing.T) {
 // Adding a new reader or writer requires a binding probe at that site.
 func TestRestoreSourceIdentitySites(t *testing.T) {
 	want := map[string]bool{
-		"core/lifecycle/store.go CreateVolume":               true,
-		"core/lifecycle/store.go volumeSpecsCompatible":      true,
-		"core/lifecycle/store.go validateSpec":               true,
-		"core/host/master/services.go CreateVolume":          true,
-		"core/host/master/services.go createLifecycleVolume": true,
+		// Restore records are excluded; TestRedrawPendingLayoutID probes both paths.
+		"core/lifecycle/store.go RedrawPendingLayoutID":       true,
+		"core/lifecycle/store.go settlePendingLayoutIDLocked": true,
+		"core/lifecycle/store.go CreateVolume":                true,
+		"core/lifecycle/store.go volumeSpecsCompatible":       true,
+		"core/lifecycle/store.go validateSpec":                true,
+		"core/host/master/services.go CreateVolume":           true,
+		"core/host/master/services.go createLifecycleVolume":  true,
 	}
 	seen := map[string]bool{}
 	root := filepath.Join("..", "..")

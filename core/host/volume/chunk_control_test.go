@@ -15,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/engine"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
@@ -218,12 +219,29 @@ func TestStatusServer_ChunkErrorBodyIsTyped(t *testing.T) {
 		{fmt.Errorf("%w: %w", storage.ErrChunkReconciling, context.DeadlineExceeded), "reconciling", 409, true},
 		{fmt.Errorf("x: %w", storage.ErrChunkCASOutcomeUnknown), "outcome_unknown", 503, true},
 		{fmt.Errorf("x: %w", storage.ErrChunkHeadPrecondition), "head_conflict", 409, true},
+		{fmt.Errorf("x: %w", layout.ErrPrecondition), "head_conflict", 409, true}, // a raced catalog transition (snapshot delete)
+		{fmt.Errorf("x: %w", layout.ErrQueueFull), "queue_full", 409, true},
+		// The precondition is the last cause to decide: joined with any
+		// terminal one, that one is reported.
+		{errors.Join(storage.ErrChunkLayerClosed, layout.ErrPrecondition), "closing", 503, false},
+		{errors.Join(storage.ErrChunkLayerDetached, layout.ErrPrecondition), "closing", 409, false},
+		{errors.Join(errFrozenDetachUnsupported, layout.ErrPrecondition), "frozen_detach_unsupported", 409, false},
+		{errors.Join(storage.ErrInvalidFreezeBudget, layout.ErrPrecondition), "invalid_freeze_budget", 400, false},
+		{errors.Join(durable.ErrNotChunkVolume, layout.ErrPrecondition), "not_chunk_volume", 409, false},
 		{fmt.Errorf("save: %w", storage.ErrCutCOWAborted), "cut_aborted", 503, true},
 		// Local capacity abort cancels the in-flight remote PUT.
 		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkRemoteUnavailable, context.Canceled, errors.New("storage: saver capacity")), "cut_aborted", 503, true},
 		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkCASOutcomeUnknown, storage.ErrChunkRemoteUnavailable), "outcome_unknown", 503, true},
 		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkLayerFenced, storage.ErrChunkRemoteUnavailable), "fenced", 409, false},
 		{fmt.Errorf("x: %w", storage.ErrChunkRemoteUnavailable), "remote_unavailable", 503, true},
+		// A full chunk store, as a cut's upload reports it (joined with the
+		// unavailable cause every upload failure carries).
+		{fmt.Errorf("x: %w", storage.ErrChunkRemoteFull), "remote_full", 503, true},
+		{errors.Join(storage.ErrChunkRemoteUnavailable, errors.New("storage: cut upload failed"), fmt.Errorf("%w: chunkstore: assign", storage.ErrChunkRemoteFull)), "remote_full", 503, true},
+		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkRemoteFull), "cut_aborted", 503, true},
+		{errors.Join(storage.ErrChunkCASOutcomeUnknown, storage.ErrChunkRemoteFull), "outcome_unknown", 503, true},
+		{errors.Join(storage.ErrChunkLayerFenced, storage.ErrChunkRemoteFull), "fenced", 409, false},
+		{errors.Join(storage.ErrChunkLayerClosed, storage.ErrChunkRemoteFull), "closing", 503, false},
 		{fmt.Errorf("x: %w", storage.ErrChunkLayerClosed), "closing", 503, false},
 		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkLayerClosed, storage.ErrChunkRemoteUnavailable, context.Canceled), "closing", 503, false},
 		{errors.Join(storage.ErrCutCOWAborted, storage.ErrChunkLayerDetached, storage.ErrChunkRemoteUnavailable, context.Canceled), "closing", 409, false},
@@ -319,5 +337,17 @@ func TestStatusServer_ChunkBodyIsOneJSONObject(t *testing.T) {
 	ctl := &fakeChunkControl{}
 	if w := serve(t, chunkServer(t, ctl, true), http.MethodPost, "/chunk/cut", "{\"volumeID\":\"v1\"}\n", ""); w.Code != 200 || ctl.calls != 1 {
 		t.Fatalf("one object and a newline: %d %s", w.Code, w.Body)
+	}
+}
+
+// A request refused while the upgrade compare pass runs answers its own
+// code, in_progress, retryable, also when wrapped.
+func TestChunkErrorCodeUpgradePassInProgress(t *testing.T) {
+	refusal := &storage.ErrUpgradePassInProgress{Compared: 3, Total: 16, Cursor: 2}
+	for _, err := range []error{refusal, fmt.Errorf("cut: %w", refusal)} {
+		status, code, retryable := chunkErrorCode(err)
+		if status != http.StatusConflict || code != "in_progress" || !retryable {
+			t.Fatalf("%v: %d %q %v, want 409 in_progress retryable", err, status, code, retryable)
+		}
 	}
 }

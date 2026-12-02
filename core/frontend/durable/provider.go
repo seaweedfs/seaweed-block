@@ -41,8 +41,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/geometry"
 	"github.com/seaweedfs/seaweed-block/core/storage"
-	"github.com/seaweedfs/seaweed-block/core/storage/parallelwal"
-	"github.com/seaweedfs/seaweed-block/core/storage/smartwal"
 )
 
 // ImplName is the user-facing selector for the LogicalStorage
@@ -54,16 +52,8 @@ const (
 	// ImplAuto (the zero value) opens an existing volume with the
 	// implementation its on-disk superblock names, and creates a new
 	// volume as ImplWALStore.
-	ImplAuto ImplName = ""
-	// ImplSmartWAL is experimental: in-place overwrites have no rollback
-	// on a torn write, blocks lose their per-block CRC once their ring
-	// records recycle, and it has no chunk-snapshot support. Selected only
-	// explicitly, or by auto for an existing smartwal volume.
-	ImplSmartWAL ImplName = "smartwal"
+	ImplAuto     ImplName = ""
 	ImplWALStore ImplName = "walstore"
-	// ImplParallelWALStore is the explicit Phase 167 candidate. It remains
-	// opt-in until the full recovery, replication, and mounted close gates pass.
-	ImplParallelWALStore ImplName = "parallel-walstore"
 	// ImplWALStoreChunk is a walstore volume with an attached chunk layer:
 	// an asynchronous remote copy of immutable chunks published by a HEAD
 	// compare-and-swap. On disk it is a walstore file. Requires
@@ -79,6 +69,44 @@ const DefaultChunkBlocks = 1024
 // tests can errors.Is on it.
 var ErrImplKindMismatch = errors.New("durable: impl kind mismatch between selector and on-disk superblock")
 
+// RemovedEngineAdvice is what an operator is told about a volume created by an
+// experimental engine that this release no longer carries (smartwal,
+// parallel-walstore): it does not open, and nothing converts it in place.
+const RemovedEngineAdvice = "created by a removed experimental engine; copy the data to a walstore volume with v1.0.x first"
+
+// removedEngines maps each removed experimental engine's selector name to its
+// on-disk magic. Only the names and magics remain, so both are refused typed.
+var removedEngines = map[ImplName]string{"smartwal": "SWAW", "parallel-walstore": "SWPW"}
+
+// parallelHeaderSlot1 is the offset of a parallel-walstore volume's second
+// header, which carries the same magic: a volume whose first header is torn is
+// still recognised (and refused) by it.
+const parallelHeaderSlot1 = 4096
+
+// RemovedEngineError refuses a selector naming a removed experimental engine
+// (Path empty), or a volume such an engine created (Path set). Match it with
+// errors.As.
+type RemovedEngineError struct {
+	Engine ImplName
+	Path   string
+}
+
+func (e *RemovedEngineError) Error() string {
+	if e.Path != "" {
+		return fmt.Sprintf("durable: %s was %s (engine %s)", e.Path, RemovedEngineAdvice, e.Engine)
+	}
+	return fmt.Sprintf("durable: impl %q is a removed experimental engine; a volume it %s", e.Engine, RemovedEngineAdvice)
+}
+
+// RemovedEngineName returns the typed refusal for a selector naming a removed
+// experimental engine, or nil.
+func RemovedEngineName(name string) error {
+	if _, ok := removedEngines[ImplName(name)]; ok {
+		return &RemovedEngineError{Engine: ImplName(name)}
+	}
+	return nil
+}
+
 // ErrVolumeNotOpen is returned by RecoverVolume / Close when the
 // volumeID has not been Open'd.
 var ErrVolumeNotOpen = errors.New("durable: volume not opened")
@@ -93,6 +121,14 @@ var ErrDetachOutcomeUnknown = errors.New("durable: detach outcome unknown; I/O s
 
 // ProviderConfig configures a DurableProvider.
 type ProviderConfig struct {
+	WALHold frontend.WALHoldConfig
+	// RecoveryProgress observes completed local-create and local-open work
+	// before RecoverVolume.
+	RecoveryProgress func(storage.RecoveryPhase, uint64)
+	// AuthorityWait observes the chunk layer's wait for master authority:
+	// true when a recovered volume starts waiting, false when the wait ends.
+	// The wait is bounded by the master, not by local recovery progress.
+	AuthorityWait func(waiting bool)
 	// Impl selects which LogicalStorage implementation to open or
 	// create. Zero value (ImplAuto): an existing volume opens with its
 	// on-disk implementation, and a new volume is created as walstore.
@@ -113,8 +149,10 @@ type ProviderConfig struct {
 	OpenTimeout time.Duration
 
 	// ChunkAssignmentTimeout bounds deferred startup waiting for a healthy,
-	// nonzero master assignment and attach. Local recovery returns first so
-	// the host can apply its assignment. Zero defaults to 30s.
+	// nonzero master assignment. Attach attempts use per-fetch bounds and
+	// recovery progress, not this total allowance; failed attempts check it
+	// before retrying. Local recovery returns first so the host can apply
+	// its assignment. Zero defaults to 30s.
 	ChunkAssignmentTimeout time.Duration
 
 	// ChunkMasterWait, when set, replaces ChunkAssignmentTimeout's fixed
@@ -134,9 +172,6 @@ type ProviderConfig struct {
 	//   - ImplWALStore (append-only): WAL retention is purely the
 	//     scan-time gate; non-zero value relaxes the gate to
 	//     fromLSN > checkpointLSN - WALRetentionLSNs.
-	//   - ImplSmartWAL (fixed-size ring): retention is implicit from
-	//     ring capacity (--durable-blocks). This flag is informational
-	//     for ImplSmartWAL; operators size retention via NumBlocks.
 	//
 	// Pinned by: INV-G6-RETENTION-POLICY-OPERATOR-VISIBLE.
 	WALRetentionLSNs uint64
@@ -201,9 +236,9 @@ type ProviderConfig struct {
 	ChunkMaintenanceTimeout  time.Duration
 	ChunkMaintenance         func(context.Context, string) error
 	// ChunkSnapshotPeriod schedules a named snapshot of each attached
-	// healthy volume once per period, at a per-volume offset (zero
-	// disables it). ChunkScheduledSnapshot takes one: it cuts through cut
-	// (one urgent cut) and records the snapshot of the HEAD cut returns. A
+	// healthy volume on its stable per-volume grid after HEAD's latest snapshot
+	// (zero disables it; no history means due now). ChunkScheduledSnapshot
+	// takes one: it cuts through cut (one urgent cut) and records the snapshot of the HEAD cut returns. A
 	// *SnapshotSkip skips the attempt, counted by reason; a
 	// *SnapshotFailure carries the failure's code.
 	ChunkSnapshotPeriod    time.Duration
@@ -307,6 +342,9 @@ type volHandle struct {
 	// startupIdentityRefused is the definite full-id refusal for startupEnded.
 	// endChunkStartup is its decision writer, guarded by p.mu.
 	startupIdentityRefused bool
+	// startupNewerVersion: startupEnded's refusal was a HEAD written by a
+	// newer version (layout.ErrHeadNewerVersion). endChunkStartup writes it.
+	startupNewerVersion bool
 
 	// ImplWALStoreChunk. fresh: the local volume is new and starts from
 	// the remote HEAD. It mirrors the durable fresh marker beside the
@@ -360,11 +398,13 @@ type volHandle struct {
 // handle. It intentionally exposes lineage and readiness facts without giving
 // callers a control surface.
 type VolumeStatus struct {
+	WALHold               *storage.WALHoldStatus               `json:",omitempty"` // WAL-pressure hold health and cumulative metrics
+	Degraded              bool                                 // diagnostic WAL reclaim stall; does not alter authority or readiness
 	UnknownOutcome        map[layout.HeadWriteCause]uint64     // unknown HEAD-write answers by cause since catalog start; never implies persistence
 	HeadWrites            map[layout.HeadWriteCause]uint64     // acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded
 	VolumeID              string                               // the volume
 	Path                  string                               // its store path under --durable-root
-	Impl                  string                               // the durable implementation (walstore, smartwal, walstore-chunk, ...)
+	Impl                  string                               // the durable implementation (walstore or walstore-chunk)
 	ReplicaID             string                               // the replica this store holds
 	StoreID               string                               `json:",omitempty"` // the store's superblock UUID (hex); empty when it carries none
 	Epoch                 uint64                               // the epoch the store is latched to; 0 before an assignment
@@ -398,6 +438,7 @@ type ChunkStatus struct {
 	Maintenance       *MaintenanceStatus        `json:",omitempty"` // the holder maintenance loop; absent when disabled
 	Attached          bool                      // the chunk layer is attached to the remote
 	AwaitingAuthority bool                      // recovered; the layer waits for master authority to attach
+	AuthorityGap      string                    `json:",omitempty"` // while awaiting: the projection fields that withhold authority
 	Fenced            bool                      // a newer holder fenced this layer: it publishes nothing
 	RemoteLSN         uint64                    // the LSN of the remote HEAD (what the remote holds durably)
 	Stats             storage.ChunkLayerStats   // the layer's cut counters; zero until attached
@@ -410,18 +451,31 @@ type ChunkStatus struct {
 type CutScheduleStatus struct {
 	HostSlotWaits       uint64 // automatic cuts refused because every host slot was held
 	HostSlotWaitSinceNs int64  // wall time of the first such refusal since the last successful cut; 0 when not waiting
+	TicketDueHostNs     int64  `json:",omitempty"` // the waiting cut's host ticket: its due time on the host monotonic clock; absent when not waiting
+	TicketsSkipped      uint64 `json:",omitempty"` // earlier tickets the waiting cut passed by the skip rule
+	TicketDropReason    string `json:",omitempty"` // why the last ticket was given up before admission, when it was a refusal that waiting cannot fix
+	CutYields           uint64 `json:",omitempty"` // automatic cut attempts that yielded their host slot to a waiting cut (not failures)
 }
 
 // NewDurableProvider constructs a provider. view is the ONLY
 // source of authority lineage the provider is allowed to consult
 // (sketch §9 boundary).
 func NewDurableProvider(cfg ProviderConfig, view frontend.ProjectionView) (*DurableProvider, error) {
+	if cfg.WALHold == (frontend.WALHoldConfig{}) {
+		cfg.WALHold = frontend.DefaultWALHoldConfig()
+	}
+	if err := cfg.WALHold.Validate(); err != nil {
+		return nil, err
+	}
 	if cfg.StorageRoot == "" {
 		return nil, fmt.Errorf("durable: ProviderConfig.StorageRoot required")
 	}
-	if cfg.Impl != ImplAuto && cfg.Impl != ImplSmartWAL && cfg.Impl != ImplWALStore && cfg.Impl != ImplParallelWALStore && cfg.Impl != ImplWALStoreChunk {
-		return nil, fmt.Errorf("durable: unknown impl %q (want auto (empty), %q, %q, %q, or %q)",
-			cfg.Impl, ImplSmartWAL, ImplWALStore, ImplParallelWALStore, ImplWALStoreChunk)
+	if err := RemovedEngineName(string(cfg.Impl)); err != nil {
+		return nil, err
+	}
+	if cfg.Impl != ImplAuto && cfg.Impl != ImplWALStore && cfg.Impl != ImplWALStoreChunk {
+		return nil, fmt.Errorf("durable: unknown impl %q (want auto (empty), %q, or %q)",
+			cfg.Impl, ImplWALStore, ImplWALStoreChunk)
 	}
 	if (cfg.ChunkLayoutHeadFor == nil) != (cfg.ChunkLayoutRemoteFor == nil) {
 		return nil, errors.New("durable: both layout factories are required")
@@ -801,6 +855,9 @@ func (p *DurableProvider) DurableStatuses() []VolumeStatus {
 		st := h.backend.durableStatus(volumeID, h.path, string(h.impl))
 		if cv, ok := chunks[volumeID]; ok {
 			cs := &ChunkStatus{AwaitingAuthority: cv.awaiting}
+			if cv.awaiting {
+				cs.AuthorityGap = chunkAuthorityGap(p.view.Projection(), volumeID)
+			}
 			if counts, ok := cv.head.(interface {
 				HeadWriteOutcomes() (map[layout.HeadWriteCause]uint64, map[layout.HeadWriteCause]uint64)
 			}); ok {
@@ -933,15 +990,24 @@ func (p *DurableProvider) verifyImplOnDisk(path string) (ImplName, error) {
 	if _, err := io.ReadFull(f, magic); err != nil {
 		return "", fmt.Errorf("durable: read magic: %w", err)
 	}
+	// A volume a removed experimental engine created is refused typed under
+	// every selector, before any selector comparison.
+	for engine, m := range removedEngines {
+		if string(magic) == m {
+			return "", &RemovedEngineError{Engine: engine, Path: path}
+		}
+	}
 	diskImpl, ok := magicToImpl(string(magic))
 	if !ok {
-		// parallelwal has two independently checksummed headers. Slot 0
-		// may be torn while slot 1 remains authoritative, so fall back to
-		// the format's real header selector instead of rejecting on byte 0.
-		if err := parallelwal.ProbeStore(path); err == nil {
-			diskImpl, ok = ImplParallelWALStore, true
-		} else if err := storage.ProbeWALStoreV3(path); err == nil {
+		if err := storage.ProbeWALStoreV3(path); err == nil {
 			diskImpl, ok = ImplWALStore, true
+		} else {
+			// a parallel-walstore volume whose first header is torn still
+			// carries its magic in the second
+			slot1 := make([]byte, 4)
+			if _, err := f.ReadAt(slot1, parallelHeaderSlot1); err == nil && string(slot1) == removedEngines["parallel-walstore"] {
+				return "", &RemovedEngineError{Engine: "parallel-walstore", Path: path}
+			}
 		}
 	}
 	if !ok {
@@ -961,17 +1027,12 @@ func (p *DurableProvider) verifyImplOnDisk(path string) (ImplName, error) {
 	return diskImpl, nil
 }
 
-// magicToImpl maps a 4-byte magic to ImplName. Hardcoded per
-// on-disk magic constants in core/storage and core/storage/smartwal.
-// Keep in sync when new impls land (caught at T3c matrix test time).
+// magicToImpl maps a 4-byte magic to ImplName, per the on-disk magic
+// constant in core/storage. The removed engines' magics are refused before it.
 func magicToImpl(magic string) (ImplName, bool) {
 	switch magic {
 	case "SWBK":
 		return ImplWALStore, true
-	case "SWAW":
-		return ImplSmartWAL, true
-	case "SWPW":
-		return ImplParallelWALStore, true
 	default:
 		return "", false
 	}
@@ -988,7 +1049,7 @@ func (p *DurableProvider) openExisting(volumeID, path string, impl ImplName) (*v
 		if p.testWALStoreFactory != nil {
 			ws, err = p.testWALStoreFactory(path, false)
 		} else {
-			ws, err = storage.OpenWALStore(path)
+			ws, err = storage.OpenWALStoreWithOptions(path, storage.WALStoreOptions{RecoveryProgress: p.cfg.RecoveryProgress})
 		}
 		if err != nil {
 			return nil, fmt.Errorf("durable: OpenWALStore %s: %w", path, err)
@@ -1014,18 +1075,6 @@ func (p *DurableProvider) openExisting(volumeID, path string, impl ImplName) (*v
 			ws.DisableAutoFlushForRecoveryTest()
 		}
 		s = ws
-	case ImplSmartWAL:
-		sw, err := smartwal.OpenStore(path)
-		if err != nil {
-			return nil, fmt.Errorf("durable: smartwal.OpenStore %s: %w", path, err)
-		}
-		s = sw
-	case ImplParallelWALStore:
-		pw, err := parallelwal.OpenStore(path)
-		if err != nil {
-			return nil, fmt.Errorf("durable: parallelwal.OpenStore %s: %w", path, err)
-		}
-		s = pw
 	default:
 		return nil, fmt.Errorf("durable: unknown impl %q", impl)
 	}
@@ -1048,7 +1097,7 @@ func (p *DurableProvider) createFresh(volumeID, path string, impl ImplName) (*vo
 		if p.testWALStoreFactory != nil {
 			ws, err = p.testWALStoreFactory(path, true)
 		} else {
-			ws, err = storage.CreateWALStoreWithOptions(path, p.cfg.NumBlocks, p.cfg.BlockSize, storage.WALStoreOptions{ChunkBlocks: p.cfg.ChunkBlocks})
+			ws, err = storage.CreateWALStoreWithOptions(path, p.cfg.NumBlocks, p.cfg.BlockSize, storage.WALStoreOptions{ChunkBlocks: p.cfg.ChunkBlocks, RecoveryProgress: p.cfg.RecoveryProgress})
 		}
 		if err != nil {
 			return nil, fmt.Errorf("durable: CreateWALStore %s: %w", path, err)
@@ -1077,18 +1126,6 @@ func (p *DurableProvider) createFresh(volumeID, path string, impl ImplName) (*vo
 			ws.DisableAutoFlushForRecoveryTest()
 		}
 		s = ws
-	case ImplSmartWAL:
-		sw, err := smartwal.CreateStore(path, p.cfg.NumBlocks, p.cfg.BlockSize)
-		if err != nil {
-			return nil, fmt.Errorf("durable: smartwal.CreateStore %s: %w", path, err)
-		}
-		s = sw
-	case ImplParallelWALStore:
-		pw, err := parallelwal.CreateStore(path, p.cfg.NumBlocks, p.cfg.BlockSize)
-		if err != nil {
-			return nil, fmt.Errorf("durable: parallelwal.CreateStore %s: %w", path, err)
-		}
-		s = pw
 	default:
 		return nil, fmt.Errorf("durable: unknown impl %q", impl)
 	}
@@ -1107,6 +1144,7 @@ func (p *DurableProvider) wrap(volumeID, path string, impl ImplName, s storage.L
 		EndpointVersion: proj.EndpointVersion,
 	}
 	b := NewStorageBackend(s, p.view, id)
+	b.walHold = p.cfg.WALHold
 	return &volHandle{storage: s, backend: b, path: path, impl: impl}, nil
 }
 
@@ -1149,9 +1187,10 @@ func (p *DurableProvider) RecoverVolume(ctx context.Context, volumeID string) (R
 		h.startupEnded = 0
 		h.startupSuperseded = false
 		h.startupIdentityRefused = false
+		h.startupNewerVersion = false
 		p.mu.Unlock()
 	}
-	report := Recover(h.storage, volumeID)
+	report := recoverContext(ctx, h.storage, volumeID)
 	if report.Err != nil {
 		h.backend.setRecoveryFailure(report.Evidence, report.Err)
 		return report, report.Err
@@ -1255,3 +1294,21 @@ func chunkSidecars(path string) ([]string, error) {
 
 // Compile-time check.
 var _ frontend.Provider = (*DurableProvider)(nil)
+
+// WALHoldStatuses exposes only atomic hold/reclaim observations. It avoids the
+// general durable status path's frontier locks while a slow disk is diagnosed.
+func (p *DurableProvider) WALHoldStatuses() map[string]storage.WALHoldStatus {
+	p.mu.Lock()
+	stores := make(map[string]storage.LogicalStorage, len(p.volumes))
+	for id, h := range p.volumes {
+		stores[id] = h.storage
+	}
+	p.mu.Unlock()
+	out := make(map[string]storage.WALHoldStatus, len(stores))
+	for id, s := range stores {
+		if reporter, ok := s.(interface{ WALHoldStatus() storage.WALHoldStatus }); ok {
+			out[id] = reporter.WALHoldStatus()
+		}
+	}
+	return out
+}

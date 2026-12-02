@@ -14,18 +14,22 @@ The volume's authority and health projection. Go type `volume.StatusProjection`.
 
 | Field | Type | Meaning |
 |---|---|---|
+| `Degraded` | bool | WAL reclaim stalled for at least five seconds; diagnostic, not an authority or readiness change |
+| `DegradedReason` | string | — (omitted when empty) |
 | `VolumeID` | string | the volume this host serves |
 | `ReplicaID` | string | this host's replica of it |
 | `Epoch` | uint64 | the authority epoch of the current assignment |
 | `EndpointVersion` | uint64 | the assignment's endpoint version within the epoch |
 | `Healthy` | bool | the replica may serve I/O at this epoch |
+| `FormatLevel` | uint32 | FormatLevel is the cluster format level the master's assignment carries (0 when absent: an older master, or none yet): an attach may raise a store to the v1.1 format only at level 1. |
 | `Version` | string | Version is the build revision plus modified flag, matching master product_revision. Unknown provenance does not prove that two builds are equal. |
 | `Memory` | object | Memory is the process's memory use at the time of the request. |
 | `Memory.HeapAllocBytes` | uint64 | Go heap bytes in live objects (runtime.MemStats.HeapAlloc) |
 | `Memory.HeapInuseBytes` | uint64 | Go heap bytes in in-use spans (HeapInuse) |
 | `Memory.HeapSysBytes` | uint64 | Go heap bytes obtained from the OS (HeapSys) |
 | `Memory.HeapReleasedBytes` | uint64 | Go heap bytes returned to the OS (HeapReleased) |
-| `Memory.SoftLimitBytes` | int64 | the Go soft memory limit in force (--memory-limit-mib or GOMEMLIMIT) |
+| `Memory.SoftLimitBytes` | int64 | the Go soft memory limit in force (flag, GOMEMLIMIT or cgroup-derived default) |
+| `Memory.SoftLimitFallback` | string | why SoftLimitBytes is the 256 MiB default instead of a cgroup-derived limit (the derivation's error) (omitted when empty) |
 | `Memory.RSSBytes` | uint64 | resident set size from /proc/self/status (VmRSS); 0 off Linux |
 | `Memory.AnonymousRSSBytes` | uint64 | anonymous resident memory (RssAnon); 0 off Linux |
 | `FrontendPrimaryReady` | bool | FrontendPrimaryReady: this replica is the healthy, non-superseded primary, its local durable backend admits I/O, and it may serve guest I/O (INV-FE-PRIMARY-READY-OPERATIONAL-001). |
@@ -34,6 +38,7 @@ The volume's authority and health projection. Go type `volume.StatusProjection`.
 | `ReplicationRole` | string | ReplicationRole is none (a primary), recovering, not_ready, replica_ready or unknown. |
 | `RoleAdmissionFailure` | string | RoleAdmissionFailure (G1) explains a not-Healthy projection caused by a failed role call on the replica listener; empty otherwise. (omitted when empty) |
 | `UnhealthyReason` | string | UnhealthyReason is the slot's explicit unhealthy report (#128 rule 6), the value its heartbeat carries; empty when healthy. (omitted when empty) |
+| `RecoveryWait` | string | RecoveryWait names a wait that pauses the recovery_stalled window: awaiting_authority while the recovered volume waits for master authority (the master bounds it); empty otherwise. (omitted when empty) |
 | `CatchUp` | object | CatchUp shows a supporting replica's catch-up progress while it is not yet replica_ready; it is visible without being an alert. (omitted when empty) |
 | `CatchUp.ElapsedMs` | int64 | ElapsedMs is the time since this replica was admitted as a supporting replica at its current epoch. |
 | `CatchUp.LagLSN` | uint64 | LagLSN is the engine's H-R (primary head minus this replica's durable frontier) as last observed; 0 when unknown or caught up. |
@@ -75,11 +80,26 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `ReplicaID` | string | this host's replica |
 | `VolumeCount` | int | number of entries in Volumes |
 | `Volumes[]` | object | the durable store state of the served volume |
+| `Volumes[].WALHold` | object | WAL-pressure hold health and cumulative metrics (omitted when empty) |
+| `Volumes[].WALHold.OpenSequence` | uint64 | process-local store-open observation scope; compare with the status process identity |
+| `Volumes[].WALHold.ReclaimedBytes` | uint64 | — |
+| `Volumes[].WALHold.ExtentBytes` | uint64 | — |
+| `Volumes[].WALHold.Degraded` | bool | — |
+| `Volumes[].WALHold.Reason` | string | — |
+| `Volumes[].WALHold.ActiveWaiters` | int64 | — |
+| `Volumes[].WALHold.Commands` | uint64 | — |
+| `Volumes[].WALHold.StallAnswers` | uint64 | — |
+| `Volumes[].WALHold.CapAnswers` | uint64 | — |
+| `Volumes[].WALHold.WaitNanos` | uint64 | — |
+| `Volumes[].WALHold.LastWaitNanos` | int64 | — |
+| `Volumes[].WALHold.LastReason` | string | — |
+| `Volumes[].WALHold.FlusherPhase` | string | — |
+| `Volumes[].Degraded` | bool | diagnostic WAL reclaim stall; does not alter authority or readiness |
 | `Volumes[].UnknownOutcome{}` | uint64 | unknown HEAD-write answers by cause since catalog start; never implies persistence |
 | `Volumes[].HeadWrites{}` | uint64 | acknowledged HEAD writes by cause since holder catalog start; unknown replies excluded |
 | `Volumes[].VolumeID` | string | the volume |
 | `Volumes[].Path` | string | its store path under --durable-root |
-| `Volumes[].Impl` | string | the durable implementation (walstore, smartwal, walstore-chunk, ...) |
+| `Volumes[].Impl` | string | the durable implementation (walstore or walstore-chunk) |
 | `Volumes[].ReplicaID` | string | the replica this store holds |
 | `Volumes[].StoreID` | string | the store's superblock UUID (hex); empty when it carries none (omitted when empty) |
 | `Volumes[].Epoch` | uint64 | the epoch the store is latched to; 0 before an assignment |
@@ -212,6 +232,20 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].CheckpointPersistence.CheckpointLSN` | uint64 | the persisted checkpoint LSN |
 | `Volumes[].CheckpointPersistence.Advances` | uint64 | successes that moved CheckpointLSN forward |
 | `Volumes[].CheckpointPersistence.LastAdvance` | time (RFC 3339) | when the latest advance happened; zero if none in this open |
+| `Volumes[].CheckpointPersistence.ReclaimedBytes` | uint64 | WAL bytes the checkpoint advances released in this open |
+| `Volumes[].CheckpointPersistence.BoundedCycles` | uint64 | flusher cycles that stopped at the batch bound (a sixteenth of the WAL) with entries left for the next |
+| `Volumes[].CheckpointPersistence.FlusherPhase` | string | idle, drain_held (before the chunk layer attaches), wal_sync (every dirty entry above the synced WAL), writing, extent_sync or checkpoint |
+| `Volumes[].CheckpointPersistence.CycleStarted` | time (RFC 3339) | when the flusher cycle in progress started; zero when none is |
+| `Volumes[].CheckpointPersistence.CycleExtentBytes` | uint64 | extent bytes the cycle in progress (or the latest) has written |
+| `Volumes[].CheckpointPersistence.LastExtentWrite` | time (RFC 3339) | when the flusher last wrote extent bytes; zero if never in this open |
+| `Volumes[].CheckpointPersistence.CheckpointSteps` | object | the checkpoint's step in progress and its per-step time, count and bytes |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Step` | string | the step in progress: hooks, map_write, map_fsync, leader_wait, store_lock_wait, slot_write, slot_fsync or retire (omitted when empty) |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Since` | time (RFC 3339) | when the step in progress started (omitted when empty) |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Nanos{}` | uint64 | cumulative nanoseconds per step name (omitted when empty) |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Count{}` | uint64 | how many times each step ran (omitted when empty) |
+| `Volumes[].CheckpointPersistence.CheckpointSteps.Bytes{}` | uint64 | bytes each writing step wrote (map_write: the owned map file; slot_write: the store file's descriptor slots) (omitted when empty) |
+| `Volumes[].CheckpointPersistence.FenceZeroed` | uint64 | WAL fence bytes written as zeros in this open, counted per 4 MiB slice after its fsync |
+| `Volumes[].CheckpointPersistence.FenceSkips` | uint64 | recovery fences skipped: the same range was fenced in this open with no WAL write since |
 | `Volumes[].Chunk` | object | Chunk is the chunk layer's state and cut counters; walstore-chunk volumes only. |
 | `Volumes[].Chunk.CurrentCut` | object | active cut phase; absent when idle (omitted when empty) |
 | `Volumes[].Chunk.CurrentCut.attempt_started_at` | time (RFC 3339) | start of the whole attempt, unchanged across phase visits |
@@ -223,20 +257,24 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Maintenance.inProgress` | bool | a maintenance callback is running |
 | `Volumes[].Chunk.Maintenance.currentStartNs` | int64 | unix ns start of the running pass; zero when idle |
 | `Volumes[].Chunk.Maintenance.lastPass` | object | absent until a pass ends (omitted when empty) |
+| `Volumes[].Chunk.Maintenance.lastPass.skipReason` | ListRetirementSkipReason (string) | conservative list-page retirement skip; never changes serving or the pass outcome (omitted when empty) |
 | `Volumes[].Chunk.Maintenance.lastPass.atNs` | int64 | unix ns when the pass ended |
 | `Volumes[].Chunk.Maintenance.lastPass.planned` | int64 | all objects considered for removal |
 | `Volumes[].Chunk.Maintenance.lastPass.removed` | int64 | all objects removed |
 | `Volumes[].Chunk.Maintenance.lastPass.plannedChunks` | int64 | chunk objects considered for removal |
 | `Volumes[].Chunk.Maintenance.lastPass.plannedRoots` | int64 | root objects considered for removal |
 | `Volumes[].Chunk.Maintenance.lastPass.plannedSegments` | int64 | segment objects considered for removal |
+| `Volumes[].Chunk.Maintenance.lastPass.plannedLists` | int64 | immutable list pages considered for removal |
 | `Volumes[].Chunk.Maintenance.lastPass.removedChunks` | int64 | chunk objects removed |
 | `Volumes[].Chunk.Maintenance.lastPass.removedRoots` | int64 | root objects removed |
 | `Volumes[].Chunk.Maintenance.lastPass.removedSegments` | int64 | segment objects removed |
+| `Volumes[].Chunk.Maintenance.lastPass.removedLists` | int64 | immutable list pages removed |
 | `Volumes[].Chunk.Maintenance.lastPass.error` | string | one-line callback error; empty when the callback completed |
 | `Volumes[].Chunk.Maintenance.lastPass.headGenError` | string | diagnostic HEAD read error; empty when read |
 | `Volumes[].Chunk.Maintenance.lastPass.headGen` | uint64 | observed cleaning HEAD generation; diagnostic only |
 | `Volumes[].Chunk.Attached` | bool | the chunk layer is attached to the remote |
 | `Volumes[].Chunk.AwaitingAuthority` | bool | recovered; the layer waits for master authority to attach |
+| `Volumes[].Chunk.AuthorityGap` | string | while awaiting: the projection fields that withhold authority (omitted when empty) |
 | `Volumes[].Chunk.Fenced` | bool | a newer holder fenced this layer: it publishes nothing |
 | `Volumes[].Chunk.RemoteLSN` | uint64 | the LSN of the remote HEAD (what the remote holds durably) |
 | `Volumes[].Chunk.Stats` | object | the layer's cut counters; zero until attached |
@@ -255,6 +293,7 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Stats.CutsNoop` | uint64 | cuts with nothing new (no CAS) |
 | `Volumes[].Chunk.Stats.CutsFailed` | uint64 | every other cut failure |
 | `Volumes[].Chunk.Stats.CutsRefused{}` | uint64 | refusals by reason: admission, fenced, detached |
+| `Volumes[].Chunk.Stats.CutsYielded` | uint64 | attempts that gave their host slot to a waiting cut at a staging batch boundary |
 | `Volumes[].Chunk.Stats.CutsAborted{}` | uint64 | saver_capacity, cow_capacity, no_room_to_cut, free_space_unreadable, budget_revoked, upload |
 | `Volumes[].Chunk.Stats.CASConflicts` | uint64 | HEAD CAS precondition failures |
 | `Volumes[].Chunk.Stats.CASUnknown` | uint64 | HEAD CAS results still unresolved after the re-read |
@@ -271,6 +310,9 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Stats.LastCut.SyncPhases.storeWaitNs` | int64 | waiting for the store lock |
 | `Volumes[].Chunk.Stats.LastCut.SyncPhases.groupCommitNs` | int64 | in the group commit that made the data durable |
 | `Volumes[].Chunk.Stats.LastCut.SyncPhases.completionWaitNs` | int64 | waiting for the sync leader role to validate the completion |
+| `Volumes[].Chunk.Stats.LastCut.CandidateVisits` | int64 | CandidateVisits counts the chunk indices the barrier's candidate step visited (scanned entries and set members), the work a pause pays for. |
+| `Volumes[].Chunk.Stats.LastCut.PauseCandidateOps` | int64 | PauseCandidateOps counts per-candidate operations done while the guest is paused (from the barrier lock to its release): zero when the pause does O(1) work. |
+| `Volumes[].Chunk.Stats.LastCut.PreSyncNs` | int64 | PreSyncNs is the sync right before the barrier, outside the guest pause (never part of BarrierPauseNs): the pause's own sync then has only what came after it. |
 | `Volumes[].Chunk.Stats.LastCut.CandidateNs` | int64 | Disjoint non-payload intervals within barrier-to-settlement fixed cost. |
 | `Volumes[].Chunk.Stats.LastCut.WindowSetupNs` | int64 | (group of `CandidateNs`) Disjoint non-payload intervals within barrier-to-settlement fixed cost. |
 | `Volumes[].Chunk.Stats.LastCut.PublishPrepareNs` | int64 | (group of `CandidateNs`) Disjoint non-payload intervals within barrier-to-settlement fixed cost. |
@@ -305,17 +347,35 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.Stats.LastCut.StagedChunksUsed` | int | (group of `StageRounds`) Pre-copy (staging by the copy-on-write side budget, M5 Stage): StageRounds staging rounds staged StagedChunks chunks outside the barrier; StagedChunksUsed of the uploads in HEAD came from staging. BarrierCopyChunks were copied under the barrier. BarrierOverBound: more than the legacy fixture BarrierBound; always false in production, where that bound is zero. |
 | `Volumes[].Chunk.Stats.LastCut.BarrierCopyChunks` | int | (group of `StageRounds`) Pre-copy (staging by the copy-on-write side budget, M5 Stage): StageRounds staging rounds staged StagedChunks chunks outside the barrier; StagedChunksUsed of the uploads in HEAD came from staging. BarrierCopyChunks were copied under the barrier. BarrierOverBound: more than the legacy fixture BarrierBound; always false in production, where that bound is zero. |
 | `Volumes[].Chunk.Stats.LastCut.BarrierOverBound` | bool | (group of `StageRounds`) Pre-copy (staging by the copy-on-write side budget, M5 Stage): StageRounds staging rounds staged StagedChunks chunks outside the barrier; StagedChunksUsed of the uploads in HEAD came from staging. BarrierCopyChunks were copied under the barrier. BarrierOverBound: more than the legacy fixture BarrierBound; always false in production, where that bound is zero. |
+| `Volumes[].Chunk.Stats.LastCut.ManifestRootReads` | int64 | The attempt's manifest work, as the remote counts it when each piece completes: HEAD's roots and segments read (the commit check's and any HEAD re-read's), and the roots and segments sent (an acknowledged create; an object already present sends nothing) with their bytes. ManifestNs is the commit check's share of that time. |
+| `Volumes[].Chunk.Stats.LastCut.ManifestSegmentReads` | int64 | (group of `ManifestRootReads`) The attempt's manifest work, as the remote counts it when each piece completes: HEAD's roots and segments read (the commit check's and any HEAD re-read's), and the roots and segments sent (an acknowledged create; an object already present sends nothing) with their bytes. ManifestNs is the commit check's share of that time. |
+| `Volumes[].Chunk.Stats.LastCut.ManifestRootWrites` | int64 | (group of `ManifestRootReads`) The attempt's manifest work, as the remote counts it when each piece completes: HEAD's roots and segments read (the commit check's and any HEAD re-read's), and the roots and segments sent (an acknowledged create; an object already present sends nothing) with their bytes. ManifestNs is the commit check's share of that time. |
+| `Volumes[].Chunk.Stats.LastCut.ManifestSegmentWrites` | int64 | (group of `ManifestRootReads`) The attempt's manifest work, as the remote counts it when each piece completes: HEAD's roots and segments read (the commit check's and any HEAD re-read's), and the roots and segments sent (an acknowledged create; an object already present sends nothing) with their bytes. ManifestNs is the commit check's share of that time. |
+| `Volumes[].Chunk.Stats.LastCut.ManifestBytesWritten` | int64 | (group of `ManifestRootReads`) The attempt's manifest work, as the remote counts it when each piece completes: HEAD's roots and segments read (the commit check's and any HEAD re-read's), and the roots and segments sent (an acknowledged create; an object already present sends nothing) with their bytes. ManifestNs is the commit check's share of that time. |
 | `Volumes[].Chunk.Stats.LastCutH` | uint64 | the LSN the last successful cut published |
 | `Volumes[].Chunk.Stats.LastCutNs` | int64 | when it completed (wall clock, Unix ns) |
 | `Volumes[].Chunk.Stats.CutSeq` | uint64 | successful cuts of this layer so far (in-process); the latest cut's identity |
+| `Volumes[].Chunk.Stats.UpgradePass` | object | the upgrade compare pass after a v1.0 store's upgrade (v1.1): none, seeded, running, done or failed |
+| `Volumes[].Chunk.Stats.UpgradePass.State` | string | none, seeded, running, done or failed; carried across a stop (read the status, never the pass's cursor file) |
+| `Volumes[].Chunk.Stats.UpgradePass.Compared` | uint64 | chunks the pass found unknown and compared, across stops |
+| `Volumes[].Chunk.Stats.UpgradePass.Total` | uint64 | chunks the pass walks |
+| `Volumes[].Chunk.Stats.UpgradePass.Superseded` | uint64 | Superseded counts chunks written during their own compare (in this process): not hashed, not counted as compared; each is dirty and the next cut takes it as any written chunk. |
+| `Volumes[].Chunk.Stats.UpgradePass.Outcome` | string | why a failed pass stopped; while the pass has not ended a cut, snapshot, backup or sealing detach is refused with code in_progress (omitted when empty) |
+| `Volumes[].Chunk.Stats.FormatLevelBehindVolume` | bool | FormatLevelBehindVolume: attached at format level 0 to a store and HEAD already on v1.1 (format_level_behind_volume): served as v1.1. |
+| `Volumes[].Chunk.Stats.FormatV11` | bool | FormatV11: the layer runs the v1.1 store format (decided at attach from its format level and the store): what a gate asserts it measured. |
 | `Volumes[].Chunk.Stats.BarrierOverBound` | uint64 | BarrierOverBound counts cuts whose barrier copied more than the bound after the staging rounds. |
 | `Volumes[].Chunk.Stats.AbsentChunks` | int | AbsentChunks is the number of HEAD-named chunks still absent with a block not local (what HydrateAll would still fetch); 0 = fully local. |
 | `Volumes[].Chunk.Stats.COWSpillCap` | int64 | COWSpillCap is the last cut's side-file cap in bytes, read once per cut; COWSpillCapReason is why it is 0, when the free space made it so: no_room_to_cut (half the free space is within the 1 GiB reserve) or free_space_unreadable (the free space could not be read). |
 | `Volumes[].Chunk.Stats.COWSpillCapReason` | string | (group of `COWSpillCap`) COWSpillCap is the last cut's side-file cap in bytes, read once per cut; COWSpillCapReason is why it is 0, when the free space made it so: no_room_to_cut (half the free space is within the 1 GiB reserve) or free_space_unreadable (the free space could not be read). (omitted when empty) |
+| `Volumes[].Chunk.Stats.LastCutFailure` | object | LastCutFailure is the last failed cut since the last successful one, whatever requested it; nil after a success. Refusals (admission, fenced, detached, reconciling) are not failures and leave it alone. (omitted when empty) |
+| `Volumes[].Chunk.Stats.LastCutFailure.Code` | string | remote_full (the chunk store has no space; retry after adding capacity), remote_unavailable, a CutsAborted reason, or cut_failed |
+| `Volumes[].Chunk.Stats.LastCutFailure.Cause` | string | the failure's text, at most 1024 bytes |
+| `Volumes[].Chunk.Stats.LastCutFailure.Ns` | int64 | when it failed (wall clock, Unix ns) |
+| `Volumes[].Chunk.Stats.LastCutFailure.Repeats` | uint64 | failures with this code in a row, this one included |
 | `Volumes[].Chunk.HostBudget` | interface | the host background-cut budget state, with --host-limit-dir (omitted when empty) |
 | `Volumes[].Chunk.ScheduledSnapshot` | object | the scheduled-snapshot state; absent when the schedule is off or its loop has not started (omitted when empty) |
 | `Volumes[].Chunk.ScheduledSnapshot.periodNs` | int64 | PeriodNs is the schedule period; zero means off. |
-| `Volumes[].Chunk.ScheduledSnapshot.lastOkNs` | int64 | LastOkNs is when the last scheduled snapshot succeeded; zero: none since the schedule started. |
+| `Volumes[].Chunk.ScheduledSnapshot.lastOkNs` | int64 | LastOkNs is when the last scheduled snapshot succeeded; zero: none in HEAD or since the schedule started. |
 | `Volumes[].Chunk.ScheduledSnapshot.nextDueNs` | int64 | NextDueNs is when the next attempt is due. |
 | `Volumes[].Chunk.ScheduledSnapshot.lastFailure` | object | LastFailure is the last failed attempt since the last success. (omitted when empty) |
 | `Volumes[].Chunk.ScheduledSnapshot.lastFailure.code` | string | Code is the failure's code, as the control endpoint reports it. |
@@ -326,8 +386,35 @@ Durable store state of the served volume. Go type `volume.durableStatusBody`.
 | `Volumes[].Chunk.CutSchedule` | object | the automatic-cut timer's state; absent when the timer is off or its loop has not started (omitted when empty) |
 | `Volumes[].Chunk.CutSchedule.HostSlotWaits` | uint64 | automatic cuts refused because every host slot was held |
 | `Volumes[].Chunk.CutSchedule.HostSlotWaitSinceNs` | int64 | wall time of the first such refusal since the last successful cut; 0 when not waiting |
+| `Volumes[].Chunk.CutSchedule.TicketDueHostNs` | int64 | the waiting cut's host ticket: its due time on the host monotonic clock; absent when not waiting (omitted when empty) |
+| `Volumes[].Chunk.CutSchedule.TicketsSkipped` | uint64 | earlier tickets the waiting cut passed by the skip rule (omitted when empty) |
+| `Volumes[].Chunk.CutSchedule.TicketDropReason` | string | why the last ticket was given up before admission, when it was a refusal that waiting cannot fix (omitted when empty) |
+| `Volumes[].Chunk.CutSchedule.CutYields` | uint64 | automatic cut attempts that yielded their host slot to a waiting cut (not failures) (omitted when empty) |
 | `Volumes[].Warnings[]` | string | Warnings are the store's typed recovery warnings (e.g. wal_hole_suspected, issue #51); they do not change readiness. HolesSuspected counts the recoveries that found a WAL hole. (omitted when empty) |
 | `Volumes[].HolesSuspected` | uint64 | (group of `Warnings`) Warnings are the store's typed recovery warnings (e.g. wal_hole_suspected, issue #51); they do not change readiness. HolesSuspected counts the recoveries that found a WAL hole. (omitted when empty) |
+
+### `GET /status/wal-hold`
+
+Atomic WAL hold observations scoped to this process and store open. Go type `volume.walHoldStatusBody`.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `ProcessID` | string | holder process incarnation |
+| `VolumeID` | string | the served volume |
+| `WALHold` | object | atomic store-open observations |
+| `WALHold.OpenSequence` | uint64 | process-local store-open observation scope; compare with the status process identity |
+| `WALHold.ReclaimedBytes` | uint64 | — |
+| `WALHold.ExtentBytes` | uint64 | — |
+| `WALHold.Degraded` | bool | — |
+| `WALHold.Reason` | string | — |
+| `WALHold.ActiveWaiters` | int64 | — |
+| `WALHold.Commands` | uint64 | — |
+| `WALHold.StallAnswers` | uint64 | — |
+| `WALHold.CapAnswers` | uint64 | — |
+| `WALHold.WaitNanos` | uint64 | — |
+| `WALHold.LastWaitNanos` | int64 | — |
+| `WALHold.LastReason` | string | — |
+| `WALHold.FlusherPhase` | string | — |
 
 ### `GET /status/recovery`
 

@@ -31,8 +31,7 @@ import (
 // alone resolves the owner's directory and is verified by name.
 // sessionStore is what the remote writes through: HEAD and the objects.
 type sessionStore interface {
-	layout.HeadStore
-	layout.ObjectStore
+	layout.ListChainStore
 }
 
 type LayoutRemote struct {
@@ -40,6 +39,12 @@ type LayoutRemote struct {
 	r   *layout.Reader
 	vol VolumeRef
 	me  layout.HolderID
+
+	// headV11: commits write a v1.1 HEAD (SetHeadFormat, at attach), at
+	// the format level headLevel (the HEAD write guard's input);
+	// readV11: the HEAD last read is version 1 (HeadV11).
+	headV11, readV11 atomic.Bool
+	headLevel        atomic.Uint32
 
 	mu      sync.Mutex
 	session string
@@ -59,6 +64,9 @@ type LayoutRemote struct {
 	// abandoned is set by the engine when a cut ends without a commit
 	// (Abort): the next call drops the session and the pending name.
 	abandoned atomic.Bool
+	// dropped is set by the engine's Abort: it dropped its staged uploads,
+	// so none of them waits for a commit any more (uncommitted).
+	dropped atomic.Bool
 	// checked is the commit whose object check passed (CheckCommit), in
 	// that open session: the expected version and next HEAD it was asked
 	// for, and its prepared request (manifests, root and segments written,
@@ -70,6 +78,8 @@ type LayoutRemote struct {
 		session  string
 		expected storage.ChunkHeadVersion
 		next     storage.ChunkHead
+		delta    bool
+		changes  map[uint64]*storage.ChunkRef // a commit by change's changes
 		req      layout.CommitRequest
 	}
 	pending *pendingSnapshot
@@ -82,11 +92,18 @@ type LayoutRemote struct {
 	cleanCancel context.CancelFunc
 	cleanDone   chan struct{}
 	lastCommit  layout.Head
+	// uncommitted: an upload since the last cut's commit. The cleaning waits
+	// for that commit: between two requests of one long cut HEAD is idle, and
+	// a staged upload no root names yet must stay for the commit to adopt.
+	uncommitted bool
 }
 
 type pendingSnapshot struct {
 	name string
 	meta layout.SnapshotMeta
+	// from is the log position of the last write acknowledged when the
+	// name was set: only a commit at or past it may record the name.
+	from uint64
 }
 
 // ProbeSnapshots reads only the snapshot names for maintenance scheduling. A
@@ -117,12 +134,22 @@ func (l *LayoutRemote) ProbeSnapshots(ctx context.Context) (map[string]struct{},
 }
 
 var (
-	_ storage.ChunkRemote = (*LayoutRemote)(nil)
-	_ storage.ChunkKeyer  = (*LayoutRemote)(nil)
+	_ storage.ChunkRemote          = (*LayoutRemote)(nil)
+	_ storage.ChunkKeyer           = (*LayoutRemote)(nil)
+	_ storage.ChunkCommitChecker   = (*LayoutRemote)(nil)
+	_ storage.ChunkHeadStepBounder = (*LayoutRemote)(nil)
+	_ storage.ChunkHeadRootReader  = (*LayoutRemote)(nil)
 )
 
 // NewLayoutRemote returns the remote of volume v for the holder me (the
 // line its Start claimed).
+// The layout remote implements the whole seam, the commit by change
+// included (a required method, never an optional capability).
+var (
+	_ storage.ChunkRemote        = (*LayoutRemote)(nil)
+	_ storage.ChunkCommitChecker = (*LayoutRemote)(nil)
+)
+
 func NewLayoutRemote(cat *BCatalog, v VolumeRef, me layout.HolderID) (*LayoutRemote, error) {
 	if me.Epoch == 0 || me.Holder == "" || me.ClaimID == "" {
 		return nil, errors.New("chunkstore: layout remote needs the holder's epoch, holder and claim id")
@@ -134,12 +161,16 @@ func NewLayoutRemote(cat *BCatalog, v VolumeRef, me layout.HolderID) (*LayoutRem
 	return &LayoutRemote{st: st, r: r, vol: v, me: me}, nil
 }
 
-// SetSnapshot names the snapshot the next commit records, with its
-// retention facts; a commit consumes it.
-func (l *LayoutRemote) SetSnapshot(name string, meta layout.SnapshotMeta) {
+// SetSnapshot names the snapshot the next commit at or past position from
+// records, with its retention facts: from is the last write acknowledged
+// when the request arrived, so every such write is in the image. A commit
+// before it (a cut already past its barrier) commits unnamed and leaves the
+// name pending for the request's own cut; the commit that records it
+// consumes it.
+func (l *LayoutRemote) SetSnapshot(name string, meta layout.SnapshotMeta, from uint64) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.pending = &pendingSnapshot{name: name, meta: meta}
+	l.pending = &pendingSnapshot{name: name, meta: meta, from: from}
 }
 
 // DropSnapshot withdraws a pending snapshot name whose request gave up (its
@@ -199,30 +230,41 @@ func (l *LayoutRemote) openSessionLocked(ctx context.Context) error {
 	if l.session != "" {
 		return nil
 	}
+	_, err := l.beginSessionLocked(ctx)
+	return err
+}
+
+// beginSessionLocked opens a new session (no session is open) and returns
+// the HEAD its begin wrote.
+func (l *LayoutRemote) beginSessionLocked(ctx context.Context) (layout.Head, error) {
 	if err := l.stopCleaningLocked(ctx); err != nil {
-		return err
+		return layout.Head{}, err
 	}
 	if _, err := l.rollBackLocked(ctx); err != nil {
-		return err
+		return layout.Head{}, err
 	}
 	var b [16]byte
 	if _, err := rand.Read(b[:]); err != nil {
-		return err
+		return layout.Head{}, err
 	}
 	s := "s-" + hex.EncodeToString(b[:])
 	h, err := layout.RunBegin(ctx, l.st, l.me, s)
 	if err != nil {
-		return layoutRemoteErr(err)
+		return layout.Head{}, layoutRemoteErr(err)
 	}
 	l.session, l.ownGen = s, h.Gen
-	return nil
+	return h, nil
 }
 
 // rollBackLocked rolls back a session of this holder that HEAD shows open
 // but this process does not hold (it died with the process), and returns
 // HEAD.
 func (l *LayoutRemote) rollBackLocked(ctx context.Context) (layout.Head, error) {
-	h, found, err := l.st.ReadHead(ctx)
+	// Within an attach every object call here (the HEAD read, a rollback's
+	// writes) carries its own bound, as each manifest fetch does.
+	rctx, cancel := attachFetchBound(ctx)
+	h, found, err := l.st.ReadHead(rctx)
+	cancel()
 	if err != nil {
 		return layout.Head{}, err
 	}
@@ -233,12 +275,18 @@ func (l *LayoutRemote) rollBackLocked(ctx context.Context) (layout.Head, error) 
 	mine := h.Epoch == l.me.Epoch && h.Holder == l.me.Holder && h.ClaimID == l.me.ClaimID
 	switch {
 	case mine && h.Activity.Kind == layout.ActSnap && h.Activity.Session != l.session:
-		if h, err = layout.RunAbort(ctx, l.st, l.me, h.Activity.Session, layout.CauseSessionRollback); err != nil {
+		actx, cancel := attachFetchBound(ctx)
+		h, err = layout.RunAbort(actx, l.st, l.me, h.Activity.Session, layout.CauseSessionRollback)
+		cancel()
+		if err != nil {
 			return layout.Head{}, layoutRemoteErr(err)
 		}
 		l.ownGen = h.Gen
 	case mine && h.Activity.Kind == layout.ActClean && h.Activity.Session != l.cleaning:
-		if h, err = layout.RunEndClean(ctx, l.st, l.me, h.Activity.Session, layout.CauseSessionRollback); err != nil {
+		actx, cancel := attachFetchBound(ctx)
+		h, err = layout.RunEndClean(actx, l.st, l.me, h.Activity.Session, layout.CauseSessionRollback)
+		cancel()
+		if err != nil {
 			return layout.Head{}, layoutRemoteErr(err)
 		}
 		l.ownGen = h.Gen
@@ -263,12 +311,21 @@ func (l *LayoutRemote) PutPaced(ctx context.Context, key string, data []byte, be
 		return fmt.Errorf("%w: %q is not this volume's name for these bytes", storage.ErrChunkKeyInvalid, key)
 	}
 	l.mu.Lock()
-	defer l.mu.Unlock()
 	l.takeAbandonLocked()
 	if err := l.openSessionLocked(ctx); err != nil {
+		l.mu.Unlock()
 		return err
 	}
-	return layoutRemoteErr(layout.EnsureObjectPaced(ctx, l.st, ref.Chunk.Path(), data, l.session, beforeSend))
+	session := l.session
+	// An upload of this session starts: the cleaning waits for the commit
+	// that names it (or the engine dropping it), even if the session ends
+	// during the send.
+	l.uncommitted = true
+	l.mu.Unlock()
+	// Pacing and payload I/O do not serialize the upload workers or HEAD
+	// reads. Keep this upload's session even if it ends during the send:
+	// the next commit adopts an object of an ended session of this volume.
+	return layoutRemoteErr(layout.EnsureObjectPaced(ctx, l.st, ref.Chunk.Path(), data, session, beforeSend))
 }
 
 // Get reads a chunk by its key through the volume's reader: the owner's
@@ -289,48 +346,178 @@ func (l *LayoutRemote) Get(ctx context.Context, key string) ([]byte, error) {
 func (l *LayoutRemote) GetHead(ctx context.Context) (storage.ChunkHead, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.takeAbandonLocked()
-	h, err := l.rollBackLocked(ctx)
-	if err != nil {
-		return storage.ChunkHead{}, err
-	}
-	if h.State == layout.StateDeleting || h.State == layout.StateDeleted {
-		return storage.ChunkHead{}, storage.ErrChunkHeadDeleted
-	}
-	// Another claim at this holder's own epoch is another owner of HEAD: the
-	// head the engine sees carries no claim id, so it must not read as its own.
-	if h.Epoch == l.me.Epoch && h.Holder == l.me.Holder && h.ClaimID != l.me.ClaimID {
-		return storage.ChunkHead{}, fmt.Errorf("%w: HEAD is held by %s at epoch %d (claim %q)", storage.ErrChunkLayerFenced, h.Holder, h.Epoch, h.ClaimID)
-	}
-	out := storage.ChunkHead{Gen: l.visible, Epoch: h.Epoch, Holder: h.Holder, RemoteLSN: h.Position, Chunks: map[uint64]storage.ChunkRef{}, State: "active"}
-	if h.State == layout.StateDetached {
-		out.State = "detached"
-		out.DetachedBy = &storage.ChunkDetachedBy{Holder: h.Holder, Epoch: h.Epoch, Gen: h.Gen}
-	}
-	if h.Current == nil {
-		return out, nil
+	h, out, err := l.headIdentityLocked(ctx)
+	if err != nil || h.Current == nil {
+		return out, err
 	}
 	m, err := l.manifest(ctx, *h.Current)
 	if err != nil {
 		return storage.ChunkHead{}, err
 	}
+	// Within an attach the conversion reports its completed entries too.
+	af, _ := storage.AttachFetchFrom(ctx)
+	var pending uint64
 	for idx, ref := range m {
 		out.Chunks[idx] = storage.ChunkRef{Key: LayoutKey(ref), SHA256: ref.Chunk.Hash, Encoding: "full"}
+		if af.Done != nil {
+			if pending++; pending == 256 {
+				af.Done(pending)
+				pending = 0
+			}
+		}
+	}
+	if af.Done != nil && pending > 0 {
+		af.Done(pending)
 	}
 	return out, nil
 }
 
-// manifest is the chunk map root names.
+// GetHeadRoot is GetHead without the manifest (storage.ChunkHeadRootReader):
+// the same view of HEAD, its generation token, epoch, holder, position and
+// state, after the same rollback and refusals, with no chunk listed. It reads
+// HEAD only, never a root or a segment, so it does not grow with the volume.
+// The token changes whenever HEAD's root does, so a caller that kept the
+// chunks of a HEAD with the same token still has them.
+func (l *LayoutRemote) GetHeadRoot(ctx context.Context) (storage.ChunkHead, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, out, err := l.headIdentityLocked(ctx)
+	out.Chunks = nil
+	return out, err
+}
+
+// headIdentityLocked reads HEAD as the engine's view, without its manifest:
+// the rollback of a session this process does not hold, the deleted and
+// other-claim refusals, and HEAD's identity (Chunks empty).
+func (l *LayoutRemote) headIdentityLocked(ctx context.Context) (layout.Head, storage.ChunkHead, error) {
+	l.takeAbandonLocked()
+	h, err := l.rollBackLocked(ctx)
+	if err != nil {
+		return layout.Head{}, storage.ChunkHead{}, err
+	}
+	if h.State == layout.StateDeleting || h.State == layout.StateDeleted {
+		return layout.Head{}, storage.ChunkHead{}, storage.ErrChunkHeadDeleted
+	}
+	// Another claim at this holder's own epoch is another owner of HEAD: the
+	// head the engine sees carries no claim id, so it must not read as its own.
+	if h.Epoch == l.me.Epoch && h.Holder == l.me.Holder && h.ClaimID != l.me.ClaimID {
+		return layout.Head{}, storage.ChunkHead{}, fmt.Errorf("%w: HEAD is held by %s at epoch %d (claim %q)", storage.ErrChunkLayerFenced, h.Holder, h.Epoch, h.ClaimID)
+	}
+	l.readV11.Store(h.Version >= layout.HeadVersion1)
+	out := storage.ChunkHead{Gen: l.visible, Epoch: h.Epoch, Holder: h.Holder, RemoteLSN: h.Position, Chunks: map[uint64]storage.ChunkRef{}, State: "active"}
+	if h.State == layout.StateDetached {
+		out.State = "detached"
+		out.DetachedBy = &storage.ChunkDetachedBy{Holder: h.Holder, Epoch: h.Epoch, Gen: h.Gen}
+	}
+	return h, out, nil
+}
+
+// manifest is the chunk map root names. Within an attach (ctx carries
+// storage.AttachFetch) it is read fetch by fetch: the root and each segment
+// under their own bound, each completed segment reported as progress, and
+// no bound on the read as a whole (the segment count grows with the volume).
 func (l *LayoutRemote) manifest(ctx context.Context, rn layout.RootName) (map[uint64]layout.Ref, error) {
+	defer storage.MeasureCutWork(ctx, storage.CutManifestRead)()
 	m := map[uint64]layout.Ref{}
-	err := l.r.EachRef(ctx, rn, layout.AllShards, func(idx uint64, ref layout.Ref) bool {
-		m[idx] = ref
-		return true
+	err := walkSegments(ctx, l.r, rn, func(_ uint64, seg map[uint64]layout.Ref) error {
+		for idx, ref := range seg {
+			m[idx] = ref
+		}
+		return nil
 	})
 	if err != nil {
 		return nil, layoutRemoteErr(err)
 	}
 	return m, nil
+}
+
+// walkSegments reads root rn and then each segment it names, one at a time,
+// handing each to fn (its shard and its references by chunk index): the
+// root and every segment, each read counted; within an attach each fetch is
+// bounded by the attach's fetch bound and the completed references are
+// reported. Only one segment is held at a time.
+func walkSegments(ctx context.Context, r *layout.Reader, rn layout.RootName, fn func(shard uint64, seg map[uint64]layout.Ref) error) error {
+	af, attach := storage.AttachFetchFrom(ctx)
+	fetchCtx := func() (context.Context, context.CancelFunc) {
+		if attach && af.Bound > 0 {
+			return context.WithTimeout(ctx, af.Bound)
+		}
+		return context.WithCancel(ctx)
+	}
+	c, cancel := fetchCtx()
+	img, err := r.Open(c, rn)
+	cancel()
+	if err != nil {
+		return err
+	}
+	storage.CountCutWork(ctx, storage.CountRootReads, 1)
+	for _, sh := range img.Shards() {
+		c, cancel := fetchCtx()
+		seg, _, err := img.Segment(c, sh)
+		cancel()
+		if err != nil {
+			return err
+		}
+		storage.CountCutWork(ctx, storage.CountSegmentReads, 1)
+		if err := fn(sh, seg.Chunks); err != nil {
+			return err
+		}
+		if attach && af.Done != nil {
+			af.Done(uint64(len(seg.Chunks)))
+		}
+	}
+	return nil
+}
+
+// boundedManifest is the whole manifest of rn read under an attach's fetch
+// bound af (walkSegments within that attach).
+func boundedManifest(ctx context.Context, r *layout.Reader, rn layout.RootName, af storage.AttachFetch) (map[uint64]layout.Ref, error) {
+	m := map[uint64]layout.Ref{}
+	err := walkSegments(storage.WithAttachFetch(ctx, af), r, rn, func(_ uint64, seg map[uint64]layout.Ref) error {
+		for idx, ref := range seg {
+			m[idx] = ref
+		}
+		return nil
+	})
+	return m, err
+}
+
+// The layer's v1.1 attach reads HEAD through it segment by segment.
+var _ storage.ChunkSegmentReader = (*LayoutRemote)(nil)
+
+// EachSegment is GetHead one segment at a time (storage.ChunkSegmentReader):
+// HEAD's identity as GetHead returns it (no chunk listed), and fn called for
+// each segment HEAD's root names with its chunk range [first, end) (a
+// shard's range: the caller clamps it to its volume) and its references.
+// Only one segment is held at a time. A HEAD with no image calls fn never.
+func (l *LayoutRemote) EachSegment(ctx context.Context, fn func(first, end uint64, refs map[uint64]storage.ChunkRef) error) (storage.ChunkHead, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	h, out, err := l.headIdentityLocked(ctx)
+	out.Chunks = nil
+	if err != nil || h.Current == nil {
+		return out, err
+	}
+	err = walkSegments(ctx, l.r, *h.Current, func(shard uint64, seg map[uint64]layout.Ref) error {
+		refs := make(map[uint64]storage.ChunkRef, len(seg))
+		for idx, ref := range seg {
+			refs[idx] = storage.ChunkRef{Key: LayoutKey(ref), SHA256: ref.Chunk.Hash, Encoding: "full"}
+		}
+		return fn(shard*layout.ShardSize, (shard+1)*layout.ShardSize, refs)
+	})
+	if err != nil {
+		return storage.ChunkHead{}, layoutRemoteErr(err)
+	}
+	return out, nil
+}
+
+// attachFetchBound bounds one object call of an attach's manifest read by
+// the AttachFetch bound ctx carries; without one it is ctx unchanged.
+func attachFetchBound(ctx context.Context) (context.Context, context.CancelFunc) {
+	if af, ok := storage.AttachFetchFrom(ctx); ok && af.Bound > 0 {
+		return context.WithTimeout(ctx, af.Bound)
+	}
+	return context.WithCancel(ctx)
 }
 
 // CASHead commits next as this cut's session: the root of next's chunk
@@ -340,7 +527,12 @@ func (l *LayoutRemote) manifest(ctx context.Context, rn layout.RootName) (map[ui
 // a foreign claim or detached/deleted state remains a final refusal.
 // prepareCommitLocked reads HEAD and builds next's commit request in the
 // open session, its root and segments written (CASHead and CheckCommit).
-func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (layout.Head, layout.CommitRequest, bool, error) {
+//
+// A commit by change (delta: CASHeadDelta, CheckCommitDelta) reads HEAD's
+// current root and the previous segment of each changed shard only, and
+// writes the changed shards' new segments and the root; its plan is built
+// here and carried in the request.
+func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, delta bool, changes map[uint64]*storage.ChunkRef) (layout.Head, layout.CommitRequest, bool, error) {
 	l.takeAbandonLocked()
 	if expected.Epoch != l.me.Epoch || next.Epoch != l.me.Epoch {
 		return layout.Head{}, layout.CommitRequest{}, false, storage.ErrChunkHeadPrecondition
@@ -356,22 +548,53 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 	if expected.Gen != l.visible {
 		return layout.Head{}, layout.CommitRequest{}, false, storage.ErrChunkHeadPrecondition
 	}
-	if l.isCheckedLocked(expected, next) {
+	if l.isCheckedLocked(expected, next, delta, changes) {
 		// The checked commit, in its still open session: its manifests, root
 		// and segments are already prepared and its plan built.
 		return h, l.checked.req, true, nil
 	}
-	prev, nextM, err := l.manifests(ctx, h, next)
+	var prev, nextM map[uint64]layout.Ref
+	var d layout.CommitDelta
+	if delta {
+		d, err = l.deltaLocked(ctx, h, changes)
+	} else {
+		prev, nextM, err = l.manifests(ctx, h, next)
+	}
 	if err != nil {
 		return layout.Head{}, layout.CommitRequest{}, false, err
 	}
-	if err := l.openSessionLocked(ctx); err != nil {
-		return layout.Head{}, layout.CommitRequest{}, false, err
+	if l.session == "" {
+		// No upload of this cut opened its session (every chunk was staged
+		// in an earlier one, which a timed-out request aborted): open it
+		// here and check the commit against the HEAD the begin wrote.
+		if h, err = l.beginSessionLocked(ctx); err != nil {
+			return layout.Head{}, layout.CommitRequest{}, false, err
+		}
 	}
-	if err := l.writeRootLocked(ctx, nextM); err != nil {
-		return layout.Head{}, layout.CommitRequest{}, false, err
+	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive, V11: l.manifestSizesV11()}
+	if delta {
+		plan, err := layout.PlanCommit(l.vol.Name, layout.CommitRequest{Delta: &d}, true)
+		if err != nil {
+			return layout.Head{}, layout.CommitRequest{}, false, layoutRemoteErr(err)
+		}
+		if err := l.writeDeltaRootLocked(ctx, plan); err != nil {
+			return layout.Head{}, layout.CommitRequest{}, false, err
+		}
+		req.Delta, req.Plan = &d, &plan
+		if l.manifestSizesV11() {
+			if req.ManifestBytes, err = deltaManifestSize(h.CurrentBytes, d, plan); err != nil {
+				return layout.Head{}, layout.CommitRequest{}, false, err
+			}
+		}
+	} else {
+		size, err := l.writeRootLocked(ctx, nextM)
+		if err != nil {
+			return layout.Head{}, layout.CommitRequest{}, false, err
+		}
+		if l.manifestSizesV11() {
+			req.ManifestBytes = &size
+		}
 	}
-	req := layout.CommitRequest{Session: l.session, Prev: prev, Next: nextM, Position: next.RemoteLSN, State: layout.StateLive}
 	if next.State == "detached" {
 		req.State = layout.StateDetached
 	}
@@ -385,25 +608,41 @@ func (l *LayoutRemote) prepareCommitLocked(ctx context.Context, expected storage
 // CASHead skips those lookups for this (session, root). A failed check
 // leaves the session open for a retry.
 func (l *LayoutRemote) CheckCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) error {
+	return l.checkCommit(ctx, expected, next, false, nil)
+}
+
+// CheckCommitDelta is CheckCommit of the commit by change CASHeadDelta
+// makes with the same arguments: it reads, writes and looks up only what
+// the change touches.
+func (l *LayoutRemote) CheckCommitDelta(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, changes map[uint64]*storage.ChunkRef) error {
+	return l.checkCommit(ctx, expected, next, true, changes)
+}
+
+func (l *LayoutRemote) checkCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, delta bool, changes map[uint64]*storage.ChunkRef) error {
+	if delta {
+		next.Chunks, next.Segments = nil, nil // a commit by change names its identity only
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.takeAbandonLocked()
-	if l.isCheckedLocked(expected, next) {
+	if l.isCheckedLocked(expected, next, delta, changes) {
 		// Already checked in this open session (a re-proposal after an
 		// unknown outcome): the check holds for every attempt of the
 		// session, and redoing it would look up every object again.
 		return nil
 	}
 	l.clearCheckedLocked()
-	h, req, _, err := l.prepareCommitLocked(ctx, expected, next)
+	h, req, _, err := l.prepareCommitLocked(ctx, expected, next, delta, changes)
 	if err != nil {
 		return err
 	}
-	plan, err := layout.PlanCommit(l.vol.Name, req, true)
-	if err != nil {
-		return err
+	if req.Plan == nil {
+		plan, err := layout.PlanCommit(l.vol.Name, req, true)
+		if err != nil {
+			return err
+		}
+		req.Plan = &plan
 	}
-	req.Plan = &plan
 	if err := layout.CheckCommitObjects(ctx, h, l.st, l.vol.Name, l.me, req); err != nil {
 		if errors.Is(err, layout.ErrNotPrepared) {
 			l.forceView = true // as CASHead: the re-read drops what the ended session staged
@@ -412,7 +651,25 @@ func (l *LayoutRemote) CheckCommit(ctx context.Context, expected storage.ChunkHe
 		return layoutRemoteErr(err)
 	}
 	l.checked.session, l.checked.expected, l.checked.next, l.checked.req = req.Session, expected, cloneChunkHead(next), req
+	l.checked.delta, l.checked.changes = delta, cloneChanges(changes)
 	return nil
+}
+
+// cloneChanges copies a commit by change's changes, so a later change by
+// the caller cannot make another commit compare equal.
+func cloneChanges(c map[uint64]*storage.ChunkRef) map[uint64]*storage.ChunkRef {
+	if c == nil {
+		return nil
+	}
+	out := make(map[uint64]*storage.ChunkRef, len(c))
+	for i, r := range c {
+		if r != nil {
+			v := *r
+			r = &v
+		}
+		out[i] = r
+	}
+	return out
 }
 
 // cloneChunkHead copies h with its maps and pointer, so a later change by
@@ -445,19 +702,29 @@ func cloneChunkHead(h storage.ChunkHead) storage.ChunkHead {
 func (l *LayoutRemote) commitStepLocked(ctx context.Context, req layout.CommitRequest) (layout.Head, error) {
 	step, cancel := headStep(ctx)
 	defer cancel()
-	return layout.RunCommit(step, l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
+	return layout.RunCommit(l.atFormatLevel(step), l.st, l.st, l.vol.Name, l.me, req, layout.CauseCommit)
 }
 
 // isCheckedLocked reports whether expected and next are exactly the checked
 // commit, in its still open session.
-func (l *LayoutRemote) isCheckedLocked(expected storage.ChunkHeadVersion, next storage.ChunkHead) bool {
+func (l *LayoutRemote) isCheckedLocked(expected storage.ChunkHeadVersion, next storage.ChunkHead, delta bool, changes map[uint64]*storage.ChunkRef) bool {
 	c := &l.checked
-	return c.session != "" && c.session == l.session && c.expected == expected && reflect.DeepEqual(c.next, next)
+	if c.session == "" || c.session != l.session || c.expected != expected || c.delta != delta {
+		return false
+	}
+	if delta {
+		// A commit by change: its identity and changes, never the whole map.
+		n := next
+		n.Chunks, n.Segments = nil, nil
+		return reflect.DeepEqual(c.next, n) && reflect.DeepEqual(c.changes, changes)
+	}
+	return reflect.DeepEqual(c.next, next)
 }
 
 // clearCheckedLocked forgets the checked commit.
 func (l *LayoutRemote) clearCheckedLocked() {
 	l.checked.session, l.checked.expected, l.checked.next, l.checked.req = "", storage.ChunkHeadVersion{}, storage.ChunkHead{}, layout.CommitRequest{}
+	l.checked.delta, l.checked.changes = false, nil
 }
 
 // BoundsHeadStep: CASHead bounds its own HEAD step by
@@ -476,26 +743,39 @@ func headStep(ctx context.Context) (context.Context, context.CancelFunc) {
 }
 
 func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (uint64, error) {
+	return l.casHead(ctx, expected, next, false, nil)
+}
+
+// CASHeadDelta is CASHead by change (storage.ChunkRemote): it reads HEAD's
+// current root and the changed shards' previous segments, writes their new
+// segments and the root, and looks up the new chunks, the new segments and
+// the root. An unchanged segment is not read, written or looked up.
+func (l *LayoutRemote) CASHeadDelta(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, changes map[uint64]*storage.ChunkRef) (uint64, error) {
+	next.Chunks, next.Segments = nil, nil // a commit by change names its identity only
+	return l.casHead(ctx, expected, next, true, changes)
+}
+
+func (l *LayoutRemote) casHead(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, delta bool, changes map[uint64]*storage.ChunkRef) (uint64, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	// The checked commit's preparation is reused on every attempt of this
 	// session; any other commit is prepared and planned (with its lookups)
 	// here. Either way the preparation runs under ctx, the caller's budget:
 	// only each attempt's HEAD step is bounded by the step budget.
-	h, req, reused, err := l.prepareCommitLocked(ctx, expected, next)
+	h, req, reused, err := l.prepareCommitLocked(ctx, expected, next, delta, changes)
 	if err != nil {
 		return 0, err
 	}
 	if reused {
 		req.ObjectsChecked = true
-	} else {
+	} else if req.Plan == nil {
 		plan, err := layout.PlanCommit(l.vol.Name, req, true)
 		if err != nil {
 			return 0, layoutRemoteErr(err)
 		}
 		req.Plan = &plan
 	}
-	if l.pending != nil {
+	if l.pending != nil && next.RemoteLSN >= l.pending.from {
 		if err := layout.CheckSnapshot(l.pending.name, l.pending.meta); err != nil {
 			// A name or facts the commit would refuse: the cut commits
 			// unnamed and the request gets the refusal.
@@ -560,7 +840,10 @@ func (l *LayoutRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVe
 		// which also re-derives this session from HEAD (syncSessionLocked).
 		return 0, layoutRemoteErr(err)
 	}
-	l.session, l.pending, l.lastCommit = "", nil, got
+	l.session, l.lastCommit, l.uncommitted = "", got, false
+	if req.Snapshot != "" {
+		l.pending = nil // recorded; a name this commit was before stays pending
+	}
 	l.ownGen, l.visible, l.seen = got.Gen, got.Gen, imageOf(got)
 	l.clearCheckedLocked() // the session is closed: its check covers nothing more
 	return got.Gen, nil
@@ -595,15 +878,191 @@ func (l *LayoutRemote) manifests(ctx context.Context, h layout.Head, next storag
 	return prev, nm, nil
 }
 
+// deltaLocked is a commit by change's base: HEAD's current root (read, not
+// its segments), the previous segment of each changed shard it names, and
+// the changes as layout references (a key the engine got from HEAD keeps its
+// reference; a chunk it uploaded is this volume's by name). It reads one
+// root and at most one segment per changed shard.
+func (l *LayoutRemote) deltaLocked(ctx context.Context, h layout.Head, changes map[uint64]*storage.ChunkRef) (layout.CommitDelta, error) {
+	defer storage.MeasureCutWork(ctx, storage.CutManifestRead)()
+	d := layout.CommitDelta{Changes: make(map[uint64]*layout.Ref, len(changes)), Prev: map[uint64]layout.Segment{}}
+	for idx, c := range changes {
+		if c == nil {
+			d.Changes[idx] = nil
+			continue
+		}
+		if c.Encoding != "full" {
+			return layout.CommitDelta{}, fmt.Errorf("%w: chunk %d encoding %q (only full: the stored bytes are the logical bytes)", ErrUnsupportedEncoding, idx, c.Encoding)
+		}
+		ref, err := ParseLayoutKey(c.Key)
+		if err != nil {
+			return layout.CommitDelta{}, err
+		}
+		if ref.Chunk.Index != idx || ref.Chunk.Hash != c.SHA256 {
+			return layout.CommitDelta{}, fmt.Errorf("%w: chunk %d key %q does not name its bytes", storage.ErrChunkKeyInvalid, idx, c.Key)
+		}
+		d.Changes[idx] = &ref
+	}
+	if h.Current == nil {
+		return d, nil
+	}
+	img, err := l.r.Open(ctx, *h.Current)
+	if err != nil {
+		return layout.CommitDelta{}, layoutRemoteErr(err)
+	}
+	storage.CountCutWork(ctx, storage.CountRootReads, 1)
+	base := *h.Current
+	d.Base, d.BaseRoot = &base, img.Root()
+	shards, _ := layout.ChangesByShard(d.Changes)
+	for _, sh := range shards {
+		seg, ok, err := img.Segment(ctx, sh)
+		if err != nil {
+			return layout.CommitDelta{}, layoutRemoteErr(err)
+		}
+		if ok {
+			storage.CountCutWork(ctx, storage.CountSegmentReads, 1)
+			d.Prev[sh] = seg
+		}
+	}
+	return d, nil
+}
+
+// writeDeltaRootLocked writes a commit by change's new segments and root in
+// this session, so the commit finds them prepared.
+func (l *LayoutRemote) writeDeltaRootLocked(ctx context.Context, plan layout.CommitPlan) error {
+	defer storage.MeasureCutWork(ctx, storage.CutSegmentWrites)()
+	_, err := layout.PrepareRootDelta(ctx, manifestSends{l.st}, plan.RootObject(), plan.Segments(), l.session)
+	return layoutRemoteErr(err)
+}
+
 // writeRootLocked writes next's segments and root in this session, so the
-// commit finds them prepared.
-func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layout.Ref) error {
+// commit finds them prepared, and returns the manifest's size (the root and
+// every segment it names).
+func (l *LayoutRemote) writeRootLocked(ctx context.Context, next map[uint64]layout.Ref) (uint64, error) {
+	defer storage.MeasureCutWork(ctx, storage.CutSegmentWrites)()
 	root, segs, err := layout.Build(next)
+	if err != nil {
+		return 0, err
+	}
+	size, err := manifestSize(root, segs)
+	if err != nil {
+		return 0, err
+	}
+	_, err = layout.PrepareRoot(ctx, manifestSends{l.st}, root, segs, l.session)
+	return size, layoutRemoteErr(err)
+}
+
+// SetHeadFormat is storage.ChunkHeadFormatter: the attaching layer's format
+// decides whether this remote's commits write a v1.1 HEAD (version 1, the
+// manifest sizes), and its format level is what each commit's HEAD write
+// runs at (layout.WithFormatLevel). Set once at attach, before any commit.
+func (l *LayoutRemote) SetHeadFormat(v11 bool, level uint8) bool {
+	l.headV11.Store(v11)
+	l.headLevel.Store(uint32(level))
+	return true
+}
+
+// atFormatLevel is ctx carrying this remote's format level for a HEAD write.
+// This package's tests that force the v1.1 sizes on (manifestSizesTestOverride)
+// write as a level-1 attach would.
+func (l *LayoutRemote) atFormatLevel(ctx context.Context) context.Context {
+	level := uint8(l.headLevel.Load())
+	if f := manifestSizesTestOverride; f != nil && f() {
+		level = 1
+	}
+	return layout.WithFormatLevel(ctx, level)
+}
+
+// HeadV11 is storage.ChunkHeadFormatter: whether the HEAD this remote last
+// read is version 1 (a v1.1 HEAD).
+func (l *LayoutRemote) HeadV11() bool { return l.readV11.Load() }
+
+// manifestSizesV11 says whether commits write the manifest sizes (v1.1 HEAD
+// fields): the attaching layer's format. manifestSizesTestOverride, set by
+// this package's tests only, replaces it.
+func (l *LayoutRemote) manifestSizesV11() bool {
+	if f := manifestSizesTestOverride; f != nil {
+		return f()
+	}
+	return l.headV11.Load()
+}
+
+var manifestSizesTestOverride func() bool
+
+// manifestSize is the size of a root and the segments given.
+func manifestSize(root layout.Root, segs map[layout.SegName][]byte) (uint64, error) {
+	rb, err := root.Encode()
+	if err != nil {
+		return 0, err
+	}
+	n := uint64(len(rb))
+	for _, b := range segs {
+		n += uint64(len(b))
+	}
+	return n, nil
+}
+
+// deltaManifestSize is a commit by change's manifest size, from the size
+// HEAD names for its base (prev) with no lookups: the base root and the
+// replaced segments it already read come out, the new root and the new
+// segments go in. With no base every object is new; with an unknown prev
+// the size stays unknown (nil) until a full commit.
+func deltaManifestSize(prev *uint64, d layout.CommitDelta, plan layout.CommitPlan) (*uint64, error) {
+	added, err := manifestSize(plan.RootObject(), plan.Segments())
+	if err != nil {
+		return nil, err
+	}
+	if d.Base == nil {
+		return &added, nil
+	}
+	if prev == nil {
+		return nil, nil
+	}
+	removed, err := manifestSize(d.BaseRoot, nil)
+	if err != nil {
+		return nil, err
+	}
+	for shard, seg := range d.Prev {
+		// A touched shard whose segment came out unchanged is still named
+		// by the new root: it stays in the size (and is not in the plan's
+		// new segments either).
+		if name, kept := plan.RootObject().Segments[shard]; kept && name == d.BaseRoot.Segments[shard] {
+			continue
+		}
+		b, err := seg.Encode()
+		if err != nil {
+			return nil, err
+		}
+		removed += uint64(len(b))
+	}
+	if removed > *prev {
+		return nil, nil // HEAD's size cannot have held these objects: unknown
+	}
+	size := *prev - removed + added
+	return &size, nil
+}
+
+// manifestSends counts each root and segment object a commit actually sends
+// (an acknowledged Create, with its bytes) as it completes. An object already
+// present costs no Create and counts nothing; a Create whose answer is lost
+// is not counted (its outcome is unknown).
+type manifestSends struct{ layout.ObjectStore }
+
+func (m manifestSends) Create(ctx context.Context, rel string, data []byte, session string) error {
+	err := m.ObjectStore.Create(ctx, rel, data, session)
 	if err != nil {
 		return err
 	}
-	_, err = layout.PrepareRoot(ctx, l.st, root, segs, l.session)
-	return layoutRemoteErr(err)
+	switch {
+	case strings.HasPrefix(rel, layout.SegDir+"/"):
+		storage.CountCutWork(ctx, storage.CountSegmentWrites, 1)
+	case strings.HasPrefix(rel, layout.RootDir+"/"):
+		storage.CountCutWork(ctx, storage.CountRootWrites, 1)
+	default:
+		return nil
+	}
+	storage.CountCutWork(ctx, storage.CountManifestBytesWritten, int64(len(data)))
+	return nil
 }
 
 // Begin opens the cut's session on HEAD (the kernel's Begin), or replays
@@ -680,16 +1139,26 @@ func (l *LayoutRemote) CommitPendingSnapshot(ctx context.Context) error {
 		return layout.ErrHeadAbsent
 	}
 	l.viewLocked(h)
+	if h.Position < p.from {
+		// HEAD's image is older than the request: naming it would leave out
+		// writes acknowledged before the request.
+		return fmt.Errorf("%w: HEAD at position %d is before the snapshot request's %d", storage.ErrChunkHeadPrecondition, h.Position, p.from)
+	}
 	m := map[uint64]layout.Ref{}
 	if h.Current != nil {
 		if m, err = l.manifest(ctx, *h.Current); err != nil {
 			return err
 		}
 	}
-	if err := l.writeRootLocked(ctx, m); err != nil {
+	size, err := l.writeRootLocked(ctx, m)
+	if err != nil {
 		return err
 	}
-	got, err := layout.RunCommit(ctx, l.st, l.st, l.vol.Name, l.me, layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta}, layout.CauseSnapshotUnchanged)
+	req := layout.CommitRequest{Session: l.session, Prev: m, Next: m, Position: h.Position, State: layout.StateLive, Snapshot: p.name, Meta: p.meta, V11: l.manifestSizesV11()}
+	if l.manifestSizesV11() {
+		req.ManifestBytes = &size
+	}
+	got, err := layout.RunCommit(l.atFormatLevel(ctx), l.st, l.st, l.vol.Name, l.me, req, layout.CauseSnapshotUnchanged)
 	if err != nil {
 		if snapshotRefusal(err) {
 			l.pending = nil
@@ -791,7 +1260,11 @@ func (l *LayoutRemote) LastCommit() layout.Head {
 	return l.lastCommit
 }
 
-// Clean runs one cleaning of this holder between sessions: clean(c) opens
+// Clean first resumes a persisted snapshot-delete intent between sessions,
+// using the same cancellation/join as the subsequent compatibility sweep.
+// The attached holder is checked before intent effects; the intent itself
+// remains receipt-independent authority under its live-root guards.
+// Then clean(c) opens
 // HEAD, run removes unreachable names under session c, and clean(c) ends.
 // A cut or a stop that needs HEAD meanwhile cancels run's context and
 // waits for it to end: neither waits on a cleaning nor fails busy. A pass
@@ -800,11 +1273,14 @@ func (l *LayoutRemote) LastCommit() layout.Head {
 func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, me layout.HolderID, session string) error) error {
 	l.mu.Lock()
 	l.takeAbandonLocked()
-	if l.session != "" || l.cleaning != "" {
+	// An upload not yet named by a commit (a cut over several requests,
+	// HEAD idle between them) holds the cleaning until that commit.
+	if l.session != "" || l.cleaning != "" || l.uncommitted {
 		l.mu.Unlock()
 		return layout.ErrBusy
 	}
-	if _, err := l.rollBackLocked(ctx); err != nil {
+	h, err := l.rollBackLocked(ctx)
+	if err != nil {
 		l.mu.Unlock()
 		return err
 	}
@@ -814,15 +1290,42 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 		return err
 	}
 	c := "c-" + hex.EncodeToString(b[:])
-	bh, err := layout.RunBeginClean(ctx, l.st, l.me, c)
-	if err != nil {
+	// Validate the attached holder before applying offline intent effects. The
+	// pure transition performs the same guard without opening clean activity:
+	// the persisted intent consumer requires HEAD to remain idle.
+	if _, _, err := h.BeginClean(l.me, c); err != nil {
 		l.mu.Unlock()
 		return layoutRemoteErr(err)
 	}
-	l.ownGen = bh.Gen
 	cctx, cancel := context.WithCancel(ctx)
 	done := make(chan struct{})
 	l.cleaning, l.cleanCancel, l.cleanDone = c, cancel, done
+	l.mu.Unlock()
+	defer func() {
+		cancel()
+		l.mu.Lock()
+		l.cleaning, l.cleanCancel = "", nil
+		close(done)
+		l.mu.Unlock()
+	}()
+
+	// Resume only the dedicated delete intent. A generic list is consumed by
+	// its own protocol; membership alone must not grant delete authority.
+	for h.List != nil && h.List.Kind == layout.ListSnapshotDeleteIntent {
+		if err := cctx.Err(); err != nil {
+			return err
+		}
+		h, err = layout.RunConsumeSnapshotDeleteIntent(cctx, l.st, l.r)
+		if err != nil {
+			return layoutRemoteErr(err)
+		}
+	}
+	bh, err := layout.RunBeginClean(cctx, l.st, l.me, c)
+	if err != nil {
+		return layoutRemoteErr(err)
+	}
+	l.mu.Lock()
+	l.ownGen = bh.Gen
 	l.mu.Unlock()
 
 	runErr := run(cctx, l.me, c)
@@ -836,8 +1339,6 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 	if endErr == nil {
 		l.ownGen = eh.Gen
 	}
-	l.cleaning, l.cleanCancel = "", nil
-	close(done)
 	l.mu.Unlock()
 	if runErr != nil && !errors.Is(runErr, context.Canceled) {
 		return runErr
@@ -888,17 +1389,24 @@ func imageOf(h layout.Head) imageTuple {
 	return t
 }
 
-// Abort is the engine's notice that a cut ended without a commit. It
-// never blocks: the next call drops the session (HEAD's read then rolls
-// it back) and the pending snapshot name, which never rides onto a later
-// cut.
-func (l *LayoutRemote) Abort() { l.abandoned.Store(true) }
+// Abort is the engine's notice that a cut ended without a commit and its
+// staged uploads are dropped. It never blocks: the next call drops the
+// session (HEAD's read then rolls it back) and the pending snapshot name,
+// which never rides onto a later cut, and releases the cleaning's hold on
+// those uploads.
+func (l *LayoutRemote) Abort() {
+	l.dropped.Store(true)
+	l.abandoned.Store(true)
+}
 
 func (l *LayoutRemote) takeAbandonLocked() {
 	if l.abandoned.Swap(false) {
-		// Uploads the engine staged in the dropped session are caught by the
-		// commit (not prepared), which forces the view then.
+		// Uploads the engine staged in the dropped session are adopted by
+		// the next commit (CheckCommitObjects) while the engine keeps them.
 		l.session, l.pending = "", nil
+	}
+	if l.dropped.Swap(false) {
+		l.uncommitted = false // the engine dropped what it staged: nothing waits for a commit
 	}
 }
 

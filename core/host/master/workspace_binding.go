@@ -9,6 +9,16 @@ import (
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 )
 
+// workspaceBindingStore is the persistence boundary used by the master.
+// The file-backed store remains the production implementation.
+type workspaceBindingStore interface {
+	Get(string) ([]lifecycle.WorkspaceBinding, bool, error)
+	CheckAvailable(lifecycle.WorkspaceBinding) error
+	Register(lifecycle.WorkspaceBinding) error
+	Retire(string, string, uint64) error
+	DeleteVolume(string) error
+}
+
 func bindingFact(b lifecycle.WorkspaceBinding) *control.WorkspaceBinding {
 	return &control.WorkspaceBinding{VolumeId: b.VolumeID, ServerId: b.ServerID, DataAddr: b.DataAddr, CtrlAddr: b.CtrlAddr, Retired: b.Retired}
 }
@@ -22,7 +32,7 @@ func (s *services) RegisterWorkspaceBinding(ctx context.Context, q *control.Work
 	if err := ctx.Err(); err != nil {
 		return nil, workspaceError(err)
 	}
-	if err := s.host.reconcileWorkspaceBindings(); err != nil {
+	if err := s.host.reconcileWorkspaceCall(q.GetVolumeId()); err != nil {
 		return nil, workspaceError(err)
 	}
 	if _, ok := s.host.lifecycle.Nodes.GetNode(q.GetServerId()); !ok {
@@ -123,29 +133,56 @@ func (h *Host) placementSourceHost(volume, replica string) string {
 // Recover retirement after a crash between the authority ACK/issued record
 // and binding persistence. Epoch-tagged retirements cannot retire a later
 // re-registration when an old Move/ACK is retried or replayed on restart.
-// Caller owns workspaceMu, or Host.New has not exposed the host yet.
+// Caller owns workspaceMu, or Host.New has not exposed the host yet. Every
+// volume: the start's pass.
 func (h *Host) reconcileWorkspaceBindings() error {
 	for _, v := range h.lifecycle.Volumes.ListVolumes() {
-		volume := v.Spec.VolumeID
-		state := h.Publisher().WorkspaceState(volume)
-		if state == nil {
-			continue
+		if err := h.reconcileWorkspaceBinding(v.Spec.VolumeID); err != nil {
+			return err
 		}
-		for _, m := range state.Moves {
-			// A move must not retire its own target reservation. A same-host
-			// successor reuses it; a later ACK still retires that epoch below.
-			if m.Issued && m.OldHost != m.NewHost {
-				if err := h.lifecycle.WorkspaceBindings.Retire(volume, m.OldHost, m.OldEpoch); err != nil {
-					return err
-				}
+	}
+	return nil
+}
+
+// reconcileWorkspaceCall is a call's reconcile (a register, an ACK, a move):
+// the call's own volume, and every volume whose reconcile failed before, so a
+// failed retirement is retried by the next call as the whole pass did, at the
+// cost of the volumes it touches, not every volume. workspaceMu held.
+func (h *Host) reconcileWorkspaceCall(volume string) error {
+	if h.bindingRetry == nil {
+		h.bindingRetry = map[string]bool{}
+	}
+	h.bindingRetry[volume] = true
+	for v := range h.bindingRetry {
+		if err := h.reconcileWorkspaceBinding(v); err != nil {
+			return err
+		}
+		delete(h.bindingRetry, v)
+	}
+	return nil
+}
+
+// reconcileWorkspaceBinding retires the bindings one volume's moves and ACK
+// left behind.
+func (h *Host) reconcileWorkspaceBinding(volume string) error {
+	state := h.Publisher().WorkspaceState(volume)
+	if state == nil {
+		return nil
+	}
+	for _, m := range state.Moves {
+		// A move must not retire its own target reservation. A same-host
+		// successor reuses it; a later ACK still retires that epoch below.
+		if m.Issued && m.OldHost != m.NewHost {
+			if err := h.lifecycle.WorkspaceBindings.Retire(volume, m.OldHost, m.OldEpoch); err != nil {
+				return err
 			}
 		}
-		if a := state.Ack; a != nil {
-			host := h.workspaceSourceHost(volume, a.ReplicaID, a.Epoch)
-			if host != "" {
-				if err := h.lifecycle.WorkspaceBindings.Retire(volume, host, a.Epoch); err != nil {
-					return err
-				}
+	}
+	if a := state.Ack; a != nil {
+		host := h.workspaceSourceHost(volume, a.ReplicaID, a.Epoch)
+		if host != "" {
+			if err := h.lifecycle.WorkspaceBindings.Retire(volume, host, a.Epoch); err != nil {
+				return err
 			}
 		}
 	}
@@ -183,6 +220,11 @@ func (s *services) PlaceWorkspace(ctx context.Context, q *control.WorkspacePlace
 	if p, ok := s.host.lifecycle.Placements.GetPlacement(q.GetVolumeId()); !(ok && identical(p)) && s.host.colocatedTargetRefused(binding.ServerID) {
 		return nil, workspaceError(fmt.Errorf("workspace placement: node %q shares the authority store's file system (strict journal isolation)", binding.ServerID))
 	}
+	if p, ok := s.host.lifecycle.Placements.GetPlacement(q.GetVolumeId()); !(ok && identical(p)) {
+		if err := s.host.formatRefusal("workspace placement: ", binding.ServerID); err != nil {
+			return nil, err
+		}
+	}
 	err = s.host.Publisher().RecordWorkspacePlacement(ctx, q.GetVolumeId(), func() error {
 		if p, ok := s.host.lifecycle.Placements.GetPlacement(q.GetVolumeId()); ok {
 			if identical(p) {
@@ -207,6 +249,14 @@ func (s *services) PlaceWorkspace(ctx context.Context, q *control.WorkspacePlace
 // admitWorkspacePublication owns the last local boundary before an ordinary
 // Publisher mint. Guarded Move already owns workspaceMu in its RPC path.
 func (h *Host) admitWorkspacePublication(ask authority.AssignmentAsk, publish func() error) error {
+	if hook := h.testPublicationAdmission; hook != nil {
+		return hook(ask, func() error { return h.admitWorkspacePublicationNow(ask, publish) })
+	}
+	return h.admitWorkspacePublicationNow(ask, publish)
+}
+
+// admitWorkspacePublicationNow is the publication admission itself.
+func (h *Host) admitWorkspacePublicationNow(ask authority.AssignmentAsk, publish func() error) error {
 	// A volume's first bind records its initial replicas before the line
 	// exists, so its primary is never served without the wait.
 	if err := h.openStoreRecord(ask.VolumeID); err != nil {
@@ -235,6 +285,20 @@ func (h *Host) admitWorkspacePublication(ask authority.AssignmentAsk, publish fu
 		epoch = line.Epoch
 	}
 	server := h.workspaceSourceHost(ask.VolumeID, ask.ReplicaID, epoch)
+	// The format gate at the grant (r2.875): an authority line is published
+	// only to a server whose own report reads the cluster's level; no report
+	// means no grant (the ask waits for it), and an ask decided on
+	// observations taken before its server reported a lower level is not
+	// published.
+	// A line with no recorded owner (a static topology's) goes to the process
+	// the facts show at the ask's endpoints; its server is the one judged.
+	grantServer := server
+	if grantServer == "" && h.obs != nil {
+		grantServer, _ = h.obs.Store().ServerOfSlotAt(ask.VolumeID, ask.ReplicaID, ask.DataAddr, ask.CtrlAddr)
+	}
+	if why := h.grantTooOld(grantServer, ask.VolumeID); why != "" {
+		return fmt.Errorf("workspace publication: %s", why)
+	}
 	b := lifecycle.WorkspaceBinding{VolumeID: ask.VolumeID, ServerID: server, DataAddr: ask.DataAddr, CtrlAddr: ask.CtrlAddr}
 	if bound {
 		matched := false

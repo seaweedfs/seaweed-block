@@ -459,6 +459,11 @@ func TestCheckpointV3_AppendRolloverFaultRefusesHeldCandidate(t *testing.T) {
 // Max-LSN map entries may include unsynced writes above both cp and W. A
 // reused LSN can then set UNKNOWN without changing the prefix proof token.
 func TestCheckpointV3_SpeculativeMaximumAfterDroppedSuffix(t *testing.T) {
+	// v1.0 format: the test tears records 2 and 3 after a clean layer stop. On
+	// v1.1 the stop writes the chunk record's page that shows them, and a page
+	// is written only after the WAL is synced through what it shows, so they
+	// are durable and cannot tear.
+	v10Only(t)
 	s, path := newMappedCheckpointStoreV3(t)
 	remote := newFakeChunkRemote()
 	layer := mustAttach(t, s, remote, ctConfig(1))
@@ -474,7 +479,7 @@ func TestCheckpointV3_SpeculativeMaximumAfterDroppedSuffix(t *testing.T) {
 	if _, err := layer.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)
 	}
-	if s.v3.mapEntries[0].Unknown {
+	if s.v3.mapEntries.at(int(0)).Unknown {
 		t.Fatal("setup: initial definite cut did not clear UNKNOWN")
 	}
 	if _, err := s.Write(1, blk(0xA2)); err != nil {
@@ -488,7 +493,7 @@ func TestCheckpointV3_SpeculativeMaximumAfterDroppedSuffix(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := s.v3.pub.current()
-	e := prepared.candidate.entries[0]
+	e := prepared.candidate.entries.at(int(0))
 	if e.LSN != 3 || e.Unknown || d.CheckpointLSN != 1 || d.W != 1 {
 		t.Fatalf("speculative maximum: entry%+v cp%d W%d", e, d.CheckpointLSN, d.W)
 	}
@@ -512,20 +517,20 @@ func TestCheckpointV3_SpeculativeMaximumAfterDroppedSuffix(t *testing.T) {
 	if _, err := r.Recover(); err != nil {
 		t.Fatal(err)
 	}
-	if r.NextLSN() != 2 || r.v3.mapEntries[0].LSN != 3 {
+	if r.NextLSN() != 2 || r.v3.mapEntries.at(int(0)).LSN != 3 {
 		t.Fatal("dropped suffix did not leave the conservative persisted maximum")
 	}
 	held, err := r.prepareOwnedMapCheckpointV3(1)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if held.candidate.entries[0].Unknown {
+	if held.candidate.entries.at(int(0)).Unknown {
 		t.Fatal("setup: held candidate already UNKNOWN")
 	}
 	if lsn, err := r.Write(1, blk(0xB2)); err != nil || lsn != 2 {
 		t.Fatalf("reused LSN: %d %v", lsn, err)
 	}
-	if !r.v3.mapEntries[0].Unknown || r.v3.mapEntries[0].LSN != 3 {
+	if !r.v3.mapEntries.at(int(0)).Unknown || r.v3.mapEntries.at(int(0)).LSN != 3 {
 		t.Fatal("reused LSN did not conservatively set UNKNOWN beneath the high maximum")
 	}
 	if !held.proof.validV3(r.v3.mapProof) {
@@ -550,7 +555,7 @@ func TestCheckpointV3_SpeculativeMaximumAfterDroppedSuffix(t *testing.T) {
 	if _, err := r2.Recover(); err != nil {
 		t.Fatal(err)
 	}
-	if !r2.v3.mapEntries[0].Unknown || !bytes.Equal(readV3(t, r2, 1), blk(0xB2)) {
+	if !r2.v3.mapEntries.at(int(0)).Unknown || !bytes.Equal(readV3(t, r2, 1), blk(0xB2)) {
 		t.Fatal("replay did not restore UNKNOWN and exact reused-LSN bytes")
 	}
 	restored := mustAttach(t, r2, remote, ctConfig(2))
@@ -681,13 +686,13 @@ func TestCheckpointV3_DefiniteCutClearInvalidatesHeldProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !s.v3.mapEntries[0].Unknown {
+	if !s.v3.mapEntries.at(int(0)).Unknown {
 		t.Fatal("setup: no UNKNOWN to clear")
 	}
 	if _, err := layer.Cut(ctTimeout(t)); err != nil {
 		t.Fatal(err)
 	}
-	if s.v3.mapEntries[0].Unknown {
+	if s.v3.mapEntries.at(int(0)).Unknown {
 		t.Fatal("definite cut did not clear UNKNOWN")
 	}
 	// Inspect the proof itself so the newer map generation cannot mask a missing

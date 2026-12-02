@@ -32,9 +32,10 @@ func (s *stalledGuardStore) Put(r authority.DurableRecord) error {
 }
 
 // Control 1 (host side): with the master's store stalled for good, a real
-// guard keeps serving on clamped grants and fences by the durable horizon
-// minus half the skew bound, not earlier and not later than the horizon.
-func TestWorkspaceLeaseGuardFencesByHorizonUnderStalledStore(t *testing.T) {
+// guard keeps serving: a renewal writes nothing, so a stalled store cannot
+// make a grant short or late. The guard stays healthy for more than two TTLs
+// and no lease write reaches the stalled store.
+func TestWorkspaceLeaseGuardServesThroughAStalledStore(t *testing.T) {
 	disk, err := authority.NewFileAuthorityStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +51,6 @@ func TestWorkspaceLeaseGuardFencesByHorizonUnderStalledStore(t *testing.T) {
 	dir := &skewDirective{asks: make(chan authority.AssignmentAsk, 1)}
 	p := authority.NewPublisher(dir, authority.WithStore(stall), authority.WithWorkspaceLeaseConfig(3*time.Second, nil))
 	seedSkewPublisher(t, p, dir)
-	t.Cleanup(p.CloseWorkspaceExtenders)
 	var releaseOnce sync.Once
 	t.Cleanup(func() { releaseOnce.Do(func() { close(stall.release) }) }) // runs first: unblock the extender
 	var stops atomic.Int32
@@ -76,36 +76,24 @@ func TestWorkspaceLeaseGuardFencesByHorizonUnderStalledStore(t *testing.T) {
 			t.Fatal("first grant did not arrive")
 		}
 	}
-	lease := p.WorkspaceState("v").Lease
-	horizon := time.Unix(0, lease.ExpiresAtNS)
-	halfSkew := time.Duration(lease.MaxClockSkewNS) / 2
 	stall.armed.Store(true)
-	var fencedAt time.Time
-	for deadline := horizon.Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+	for end := time.Now().Add(2*3*time.Second + time.Second); time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
 		if !g.Projection().Healthy {
-			fencedAt = time.Now()
-			break
+			t.Fatal("the guard fenced while the master's store was stalled: a renewal waited on the store")
 		}
 	}
-	if fencedAt.IsZero() {
-		t.Fatalf("guard still serving 2 s past the durable horizon %s", horizon.Format(time.RFC3339Nano))
+	if n := stall.puts.Load(); n != 0 {
+		t.Fatalf("%d lease writes reached the stalled store during renewals, want 0", n)
 	}
-	if fencedAt.After(horizon.Add(300 * time.Millisecond)) {
-		t.Fatalf("guard fenced %s after the durable horizon", fencedAt.Sub(horizon))
+	if stops.Load() != 0 {
+		t.Fatalf("the guard stopped the volume %d times", stops.Load())
 	}
-	if early := horizon.Add(-halfSkew - 500*time.Millisecond); fencedAt.Before(early) {
-		t.Fatalf("guard fenced %s before horizon - skew/2: grants did not clamp to the horizon", early.Sub(fencedAt))
-	}
-	if stall.puts.Load() == 0 {
-		t.Fatal("no extender write reached the stalled store")
-	}
-	t.Logf("guard fenced %s before the durable horizon (half skew %s)", horizon.Sub(fencedAt).Round(time.Millisecond), halfSkew)
 }
 
 // Control 6a and the reply clamp: through the services layer, QueryWorkspace
 // and RevokeWorkspace report the granted expiry, not the durable horizon; a
 // renewal during a held reservation write of the SAME volume (revoked and
-// ACKed, so deletion is admitted) returns the revoking lease without waiting,
+// ACKed, so deletion is admitted) returns typed FINAL without waiting,
 // and once the reservation is published renewals are refused.
 func TestWorkspaceRenewalRPCDuringHeldSameVolumeReservation(t *testing.T) {
 	h, c, ctx := reviewBindingHost(t)
@@ -128,6 +116,12 @@ func TestWorkspaceRenewalRPCDuringHeldSameVolumeReservation(t *testing.T) {
 	rv, err := svc.RevokeWorkspace(ctx, id)
 	if err != nil || !rv.Revoking || rv.ExpiresAtNs != first.ExpiresAtNs {
 		t.Fatalf("RevokeWorkspace must report the grant %d, got %+v %v", first.ExpiresAtNs, rv, err)
+	}
+	// Before the ACK is recorded, the holder must still receive the
+	// revoking grant so it can drain and acknowledge the stop.
+	beforeAck, err := svc.RenewWorkspaceLease(loopbackPeer(ctx), id)
+	if err != nil || beforeAck == nil || !beforeAck.Revoking || beforeAck.ExpiresAtNs != first.ExpiresAtNs {
+		t.Fatalf("renewal before the ACK: %+v %v; want the revoking lease with granted expiry", beforeAck, err)
 	}
 	if _, err := svc.AckWorkspaceRevoked(loopbackPeer(ctx), &control.WorkspaceRevocationAck{Identity: id, HeadGen: 9}); err != nil {
 		t.Fatal(err)
@@ -212,8 +206,9 @@ func TestWorkspaceRenewalRPCDuringHeldSameVolumeReservation(t *testing.T) {
 	case f := <-renewed:
 		err := <-renewErr
 		renewErr <- err
-		if err != nil || !f.Revoking || f.ExpiresAtNs != first.ExpiresAtNs {
-			t.Fatalf("renewal during the held same-volume reservation: %+v %v; want the revoking lease with the granted expiry", f, err)
+		_, kind := refusalOf(t, "renewal during held same-volume reservation", err)
+		if f != nil || kind == nil || kind.GetKind() != control.WorkspaceLeaseRefusal_FINAL {
+			t.Fatalf("renewal after recorded ACK during the held reservation: %+v %v; want typed FINAL", f, err)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("renewal waited on the held reservation write")

@@ -2,7 +2,12 @@
 
 Usage: required-tests-check.py [--status STATUS_FILE] NAMES_FILE EVENTS_FILE...
 
-NAMES_FILE holds one top-level test name per line (# starts a comment).
+NAMES_FILE holds one top-level test name per line (# starts a comment). A
+name whose comment says `nongating=#N` (an open issue) is non-gating: it runs
+and is reported like every other, but its failure does not fail the run; its
+line says NON-GATING and names the issue, and a failure-process exit after it
+is its own, not the binary's. A non-gating test that never ran still fails:
+a test that is not run is not reported.
 EVENTS_FILE is `go test -json` (or `go tool test2json`) output. A named test
 that skipped, failed, never started or never ended is a failure: a test that
 cannot start proves nothing, so it is not allowed to read as a pass. A name
@@ -16,8 +21,9 @@ then fails, panics or hangs on its way out is not a pass. Prints one line per na
 seconds, then the total.
 
 For every named test that did not pass, its own reported lines (the test's
-file:line messages, not the harness's log dumps) and its last lines follow the
-table, so a run's log carries its own reasons.
+file:line messages with the last lines of each one's continuation, not the
+harness's log dumps) and its last lines follow the table, so a run's log
+carries its own reasons.
 
 Exit 0: every named test passed. 1: at least one did not. 2: usage or an
 unreadable input.
@@ -34,13 +40,45 @@ OWN_LINE = re.compile(r'^    [^ \t]+\.go:\d+: ')   # the test's own t.Log/t.Erro
 NOISE = re.compile(r' log:\s*$|---- .* ----\s*$|: exit 0\s*$')
 
 
+CONT = 20  # the last continuation lines shown of each own message
+CONT_LINE = re.compile(r'^        ')   # a message's next line, as go test indents it
+
+
+def own_messages(text):
+    """The test's own messages, each its file:line line and the last CONT of
+    the continuation lines after it (a reason, such as a process's log tail,
+    is often on those). A harness header's lines are not kept, nor its dump."""
+    msgs, cur = [], None
+    for line in text:
+        if OWN_LINE.match(line):
+            cur = None
+            if not NOISE.search(line):
+                cur = [line, []]
+                msgs.append(cur)
+        elif cur is not None and CONT_LINE.match(line):
+            cur[1].append(line)
+        else:
+            cur = None
+    return [[head] + cont[-CONT:] for head, cont in msgs]
+
+
+NONGATING = re.compile(r'\bnongating=(#\d+)')
+
+
 def names_of(path):
-    names, seen = [], set()
+    """The named tests, in order, and the non-gating ones with their issue."""
+    names, seen, nongating = [], set(), {}
     with open(path, encoding='utf-8') as f:
         for n, raw in enumerate(f, 1):
-            line = raw.split('#', 1)[0].strip()
+            line, _, comment = raw.partition('#')
+            line = line.strip()
             if not line:
                 continue
+            m = NONGATING.search('#' + comment)
+            if m:
+                nongating[line] = m.group(1)
+            elif 'nongating' in comment:
+                raise ValueError('%s:%d: %r: nongating needs an issue, nongating=#N' % (path, n, raw.strip()))
             if not line.startswith('Test') or '/' in line or ' ' in line:
                 raise ValueError('%s:%d: %r is not a top-level test name' % (path, n, line))
             if line in seen:
@@ -49,7 +87,7 @@ def names_of(path):
             names.append(line)
     if not names:
         raise ValueError('%s: no test names' % path)
-    return names
+    return names, nongating
 
 
 def statuses_of(path):
@@ -68,10 +106,12 @@ def statuses_of(path):
 
 def outcomes(paths):
     """Test name -> list of (action, elapsed) for its terminal events, the
-    names that started (action run), and the number of package-level
-    failure events."""
-    ends, started, pkg_fail, output = {}, set(), 0, {}
+    names that started (action run), the package-level failure events (each
+    with the test last started in its stream before it, or None), and each
+    test's output."""
+    ends, started, pkg_fail, output = {}, set(), [], {}
     for path in paths:
+        last = None
         with open(path, encoding='utf-8', errors='replace') as f:
             for raw in f:
                 raw = raw.strip()
@@ -84,7 +124,7 @@ def outcomes(paths):
                 test = ev.get('Test')
                 if not test:
                     if ev.get('Action') == 'fail':
-                        pkg_fail += 1  # the binary failed outside any test (or after one)
+                        pkg_fail.append(last)  # the binary failed outside any test (or after one)
                     continue  # other package events; a subtest's name never matches a top-level one
                 action = ev.get('Action')
                 if action == 'output':
@@ -92,6 +132,8 @@ def outcomes(paths):
                     continue
                 if action == 'run':
                     started.add(test)
+                    if '/' not in test:
+                        last = test
                 elif action in ('pass', 'fail', 'skip'):
                     ends.setdefault(test, []).append((action, ev.get('Elapsed')))
     return ends, started, pkg_fail, output
@@ -109,24 +151,36 @@ def main(argv):
         print(__doc__.strip().splitlines()[2], file=sys.stderr)
         return 2
     try:
-        names = names_of(args[0])
+        names, nongating = names_of(args[0])
         ends, started, pkg_fail, output = outcomes(args[1:])
         statuses = statuses_of(status_file) if status_file else None
     except (OSError, ValueError) as e:
         print('required-tests: %s' % e, file=sys.stderr)
         return 2
-    bad, total, failed = 0, 0.0, []
+    # A package-level failure right after a non-gating test is that test's
+    # (each named test runs in its own process); any other fails the run.
+    pkg_own = {}
+    for after in pkg_fail:
+        if after in nongating:
+            pkg_own[after] = pkg_own.get(after, 0) + 1
+    pkg_fail = [a for a in pkg_fail if a not in nongating]
+    bad, total, failed, ng_failed = 0, 0.0, [], 0
     for name in names:
         got = ends.get(name, [])
         actions = {a for a, _ in got}
         secs = sum(e for _, e in got if isinstance(e, (int, float)))
         total += secs
         rcs = statuses.get(name, []) if statuses is not None else [0]
-        if actions == {'pass'} and len(got) == 1 and rcs == [0]:
+        if actions == {'pass'} and len(got) == 1 and rcs == [0] and not pkg_own.get(name):
             print('PASS     %-70s %7.1fs' % (name, secs))
             continue
-        bad += 1
         failed.append(name)
+        issue = nongating.get(name)
+        ran_at_all = bool(got) or name in started
+        if issue and ran_at_all:
+            ng_failed += 1
+        else:
+            bad += 1
         if actions == {'pass'} and len(got) == 1:
             why = ('NO EXIT STATUS' if not rcs else
                    'PASSED, THEN EXIT %s' % ','.join(str(r) for r in rcs))
@@ -136,16 +190,23 @@ def main(argv):
             why = 'RAN %d TIMES (%s)' % (len(got), ', '.join(a for a, _ in got))
         else:
             why = got[0][0].upper()
-        print('%-8s %-70s %7.1fs' % ('FAIL', name, secs) + '  ' + why)
+        if pkg_own.get(name):
+            why += ', THEN THE PROCESS FAILED'
+        if issue and ran_at_all:
+            print('%-8s %-70s %7.1fs' % ('FAIL', name, secs) + '  ' + why + '  NON-GATING (%s): reported, does not fail the run' % issue)
+        else:
+            print('%-8s %-70s %7.1fs' % ('FAIL', name, secs) + '  ' + why)
     for name in failed:
         text = ''.join(output.get(name, [])).splitlines()
-        own = [l for l in text if OWN_LINE.match(l) and not NOISE.search(l)][-OWN:]
+        own = own_messages(text)[-OWN:]
         print('---- %s: its own messages (%d), then its last %d lines' % (name, len(own), min(TAIL, len(text))))
-        for line in own + ['    ...'] + text[-TAIL:]:
+        for line in [l for m in own for l in m] + ['    ...'] + text[-TAIL:]:
             print('    ' + line[:300])
     if pkg_fail:
-        print('FAIL     the test binary reported %d package-level failure(s)' % pkg_fail)
+        print('FAIL     the test binary reported %d package-level failure(s)' % len(pkg_fail))
     print('required-tests: %d named, %d not passed, %.1fs in named tests' % (len(names), bad, total))
+    if nongating:
+        print('required-tests: %d non-gating (%s), %d of them failed' % (len(nongating), ', '.join('%s %s' % (n, nongating[n]) for n in names if n in nongating), ng_failed))
     return 1 if bad or pkg_fail else 0
 
 

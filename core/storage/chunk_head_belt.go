@@ -57,21 +57,55 @@ func WithChunkCASAccounting(ctx context.Context) (context.Context, func() uint64
 // that prepares. Either way no write of this CAS lands later than the bound
 // after it was issued, which the HEAD cooling window relies on.
 func casChunkHead(ctx context.Context, remote chunkRemote, expected chunkHeadVersion, next chunkHead) (uint64, error) {
+	return casChunkHeadBy(ctx, remote, expected, next, nil)
+}
+
+// casChunkHeadBy is casChunkHead by change when changes is not nil: the
+// remote's CASHeadDelta with next's identity and the chunks that changed
+// (the same changes map its commit check was given), under the same bound.
+func casChunkHeadBy(ctx context.Context, remote chunkRemote, expected chunkHeadVersion, next chunkHead, changes map[uint64]*chunkRef) (uint64, error) {
 	if counter, _ := ctx.Value(chunkCASCountKey{}).(*atomic.Uint64); counter != nil {
 		counter.Add(1)
 	}
+	cas := func(ctx context.Context) (uint64, error) {
+		if changes != nil {
+			return remote.CASHeadDelta(ctx, expected, next, changes)
+		}
+		return remote.CASHead(ctx, expected, next)
+	}
 	if b, ok := remote.(chunkHeadStepBounder); ok && b.BoundsHeadStep() {
-		return remote.CASHead(WithChunkHeadStepBudget(ctx, chunkHeadOperationTimeout), expected, next)
+		return cas(WithChunkHeadStepBudget(ctx, chunkHeadOperationTimeout))
 	}
 	ctx, cancel := context.WithTimeout(ctx, chunkHeadOperationTimeout)
 	defer cancel()
-	return remote.CASHead(ctx, expected, next)
+	return cas(ctx)
 }
 
+// readChunkHead reads HEAD with its whole manifest. A remote that bounds
+// its own HEAD step reads it fetch by fetch (the root, then each segment),
+// each fetch bounded by chunkHeadOperationTimeout and the read as a whole by
+// ctx only: the segment count grows with the volume. Any other remote's read
+// is bounded as one call.
 func readChunkHead(ctx context.Context, remote chunkRemote) (chunkHead, error) {
+	if b, ok := remote.(chunkHeadStepBounder); ok && b.BoundsHeadStep() {
+		return remote.GetHead(WithAttachFetch(ctx, AttachFetch{Bound: chunkHeadOperationTimeout}))
+	}
 	ctx, cancel := context.WithTimeout(ctx, chunkHeadOperationTimeout)
 	defer cancel()
 	return remote.GetHead(ctx)
+}
+
+// readChunkHeadRoot reads HEAD's identity without its manifest when the
+// remote can (ChunkHeadRootReader); ok is false otherwise.
+func readChunkHeadRoot(ctx context.Context, remote chunkRemote) (head chunkHead, ok bool, err error) {
+	reader, ok := remote.(ChunkHeadRootReader)
+	if !ok {
+		return chunkHead{}, false, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, chunkHeadOperationTimeout)
+	defer cancel()
+	head, err = reader.GetHeadRoot(ctx)
+	return head, true, err
 }
 
 // ChunkHeadRootReader confirms publication identity without resolving every
@@ -107,8 +141,14 @@ func casAndConfirmChunkHead(ctx context.Context, remote chunkRemote, expected ch
 }
 
 func casAndConfirmChunkHeadMeasured(ctx context.Context, remote chunkRemote, expected chunkHeadVersion, next chunkHead, st *chunkCutStats) (uint64, error) {
+	return casAndConfirmChunkHeadBy(ctx, remote, expected, next, nil, st)
+}
+
+// casAndConfirmChunkHeadBy is casAndConfirmChunkHeadMeasured by change when
+// changes is not nil (casChunkHeadBy); the confirmation is the same.
+func casAndConfirmChunkHeadBy(ctx context.Context, remote chunkRemote, expected chunkHeadVersion, next chunkHead, changes map[uint64]*chunkRef, st *chunkCutStats) (uint64, error) {
 	start := time.Now()
-	gen, err := casChunkHead(ctx, remote, expected, next)
+	gen, err := casChunkHeadBy(ctx, remote, expected, next, changes)
 	if st != nil {
 		st.CASWriteNs += time.Since(start).Nanoseconds()
 	}
@@ -156,7 +196,7 @@ func (l *chunkLayerImpl) fencePublication(cur chunkHead) {
 	if cur.Gen != 0 {
 		// Preserve the existing hydration identity invalidation. This is not
 		// settlement of our cut: remoteLSN and captured-map dirt stay unchanged.
-		l.head = copyHead(cur)
+		l.setHeadLocked(copyHead(cur))
 	}
 	l.stMu.Unlock()
 	log.Printf("ALARM: chunk publisher fenced: local epoch=%d holder=%q, observed gen=%d epoch=%d holder=%q; keeping local data and intents", l.cfg.Epoch, l.cfg.Holder, cur.Gen, cur.Epoch, cur.Holder)

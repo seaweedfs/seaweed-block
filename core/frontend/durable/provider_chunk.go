@@ -7,9 +7,10 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"math/rand/v2"
+	"math"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend"
@@ -55,17 +56,21 @@ var (
 var ErrChunkStaleLocalRoot = errors.New("durable: local volume predates a HEAD published by another holder")
 
 var (
-	errProviderClosed    = errors.New("durable: provider closed")
-	errChunkForeignClaim = errors.New("durable: HEAD claim refused by another holder")
-	errChunkNoAuthority  = errors.New("durable: projection carries no master authority for the chunk layer")
+	errProviderClosed          = errors.New("durable: provider closed")
+	errChunkForeignClaim       = errors.New("durable: HEAD claim refused by another holder")
+	errChunkNoAuthority        = errors.New("durable: projection carries no master authority for the chunk layer")
+	errChunkRemoteCapabilities = errors.New("durable: layout remote requires CheckCommit, BoundsHeadStep and GetHeadRoot")
 )
 
 const (
 	// chunkAuthorityPoll is how often a volume awaiting authority checks
 	// the projection.
 	chunkAuthorityPoll = 20 * time.Millisecond
-	// chunkAttachTimeout bounds one deferred attach attempt; a failed
-	// attempt is retried after chunkAttachRetry.
+	// chunkAttachTimeout bounds each remote call of a deferred attach
+	// attempt (the attach check, the layout Start, and the layer's remote
+	// reads), never the attempt's volume-sized local work, which reports
+	// RecoveryAttach progress instead. A failed attempt is retried after
+	// chunkAttachRetry.
 	chunkAttachTimeout = 30 * time.Second
 	chunkAttachRetry   = time.Second
 )
@@ -179,29 +184,41 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 	}
 	log.Printf("durable: chunk layer for volume=%s waits for master authority (%s): projection lacks %s",
 		volumeID, bound, chunkAuthorityGap(p.view.Projection(), volumeID))
+	// The wait's bound is the master's: the startup stall window pauses
+	// while authority is missing and restarts at each grant, before any local
+	// attach work, so a stuck attach is still a stall; authority lost again
+	// before an attach pauses it again.
+	setPaused := func(bool) {}
+	if aw := p.cfg.AuthorityWait; aw != nil {
+		paused := false
+		setPaused = func(want bool) {
+			if want != paused {
+				paused = want
+				aw(want)
+			}
+		}
+		setPaused(true)
+		defer setPaused(false)
+	}
 	ended := "superseded by a later recovery"
 	defer func() {
 		log.Printf("durable: chunk authority wait for volume=%s ended after %s: %s", volumeID, time.Since(start), ended)
 	}()
 	retained := false // this generation already chose sealed replay or diagnostics
-	// expired: the wait gave up (deadline, or a permanent refusal). Without
-	// ChunkMasterWait the deadline is the fixed limit from now; with it the
-	// host's bound, which does not run while the master gives no reply.
+	// expired: the wait gave up (deadline, or a permanent refusal). The
+	// bound is checked between attempts, never around growing attach work.
 	expired := false
-	var waitCtx context.Context
-	var endWait context.CancelFunc
-	if p.cfg.ChunkMasterWait == nil {
-		waitCtx, endWait = context.WithTimeout(p.closeCtx, limit)
-	} else {
-		waitCtx, endWait = context.WithCancel(p.closeCtx)
-	}
+	// The assignment allowance is polled between attempts, just like the
+	// master's wait. It must not cancel an in-progress manifest read.
+	waitCtx, endWait := context.WithCancel(p.closeCtx)
 	defer endWait()
 	// gaveUp: a permanent refusal, or the host's one bound for this wait has
 	// passed (the window opens at the first reply after this wait started;
-	// none while the master gives no reply or refuses the node).
+	// none while the master gives no reply or refuses the node). Without a
+	// master wait, use the fixed assignment allowance from this wait's start.
 	gaveUp := func() bool {
 		if p.cfg.ChunkMasterWait == nil {
-			return false
+			return !time.Now().Before(start.Add(limit))
 		}
 		deadline, final := p.cfg.ChunkMasterWait(start)
 		return final || (!deadline.IsZero() && !time.Now().Before(deadline))
@@ -216,8 +233,8 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 		if p.current(h, gen) && h.chunk == nil {
 			ended = fmt.Sprintf("assignment unavailable, not serving (projection lacks %s)", chunkAuthorityGap(p.view.Projection(), volumeID))
 			why := "master wait ended"
-			if !expired {
-				why = waitCtx.Err().Error() // the fixed limit: context deadline exceeded
+			if p.cfg.ChunkMasterWait == nil {
+				why = context.DeadlineExceeded.Error()
 			}
 			h.backend.SetOperational(false, "chunk assignment unavailable: "+why)
 			p.endChunkStartup(h, gen, nil)
@@ -248,6 +265,7 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 		}
 		proj := p.view.Projection()
 		if !chunkAuthority(proj, volumeID) {
+			setPaused(true) // missing (again): the master's wait
 			// Authority first: a grant that arrives on the same tick as the
 			// bound attaches instead of giving up.
 			if gaveUp() {
@@ -256,6 +274,13 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 			}
 			continue
 		}
+		// A first grant wins on the bound's tick. Later attempts must not
+		// start after expiry during the retry backoff or the next poll.
+		if attempts > 0 && gaveUp() {
+			expired, ended = true, "assignment allowance ended before attach retry"
+			return
+		}
+		setPaused(false) // granted: the attach below is local work again
 		if attempts++; attempts == 1 {
 			log.Printf("durable: chunk layer for volume=%s: master authority after %s (replica=%q epoch=%d endpoint=%d); first attach attempt",
 				volumeID, time.Since(start), proj.ReplicaID, proj.Epoch, proj.EndpointVersion)
@@ -265,9 +290,9 @@ func (p *DurableProvider) chunkAuthorityWait(volumeID string, h *volHandle, gen 
 			h.attachMu.Unlock()
 			return
 		}
-		ctx, cancel := context.WithTimeout(waitCtx, chunkAttachTimeout)
-		err := p.attachChunk(ctx, volumeID, h)
-		cancel()
+		// No bound on the attempt as a whole: each remote call carries
+		// chunkAttachTimeout, local work reports progress.
+		err := p.attachChunk(waitCtx, volumeID, h)
 		if err == nil {
 			err = chunkFenced(volumeID, h)
 		}
@@ -468,7 +493,7 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 	}
 	if check := p.cfg.ChunkAttachCheck; check != nil {
 		g := ChunkGeometry{NumBlocks: uint64(ws.NumBlocks()), BlockSize: uint32(ws.BlockSize()), ChunkBlocks: p.cfg.ChunkBlocks}
-		cctx, cancel := context.WithCancel(ctx)
+		cctx, cancel := context.WithTimeout(ctx, chunkAttachTimeout)
 		stop := context.AfterFunc(p.closeCtx, cancel)
 		err := check(cctx, volumeID, g)
 		stop()
@@ -481,12 +506,15 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 	holder := p.chunkHolder(proj)
 	var inner storage.ChunkRemote
 	var layoutHead layout.Head
+	var cleanStop *storage.ChunkCleanStop
 	var err error
 	st, e := p.cfg.ChunkLayoutHeadFor(volumeID)
 	if e != nil {
 		return nil, e
 	}
-	layoutHead, err = startLayoutRoot(ctx, ws, st, layout.HolderID{Epoch: proj.Epoch, Holder: holder})
+	sctx, scancel := context.WithTimeout(ctx, chunkAttachTimeout)
+	layoutHead, cleanStop, err = startLayoutRoot(sctx, ws, st, layout.HolderID{Epoch: proj.Epoch, Holder: holder})
+	scancel()
 	if err != nil {
 		return nil, err
 	}
@@ -500,6 +528,10 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		inner, err = p.cfg.ChunkLayoutRemoteFor(volumeID, me)
 	}
 	if err == nil {
+		capabilities, ok := inner.(layoutRemoteCapabilities)
+		if !ok || !capabilities.BoundsHeadStep() {
+			return nil, errChunkRemoteCapabilities
+		}
 		p.mu.Lock()
 		h.layoutHolder, h.layoutHead, h.layoutRemote = me, st, inner
 		p.mu.Unlock()
@@ -513,8 +545,9 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 	}); ok {
 		bound.waitUpload = pace.WaitUpload
 	}
-	bound.setAttach(ctx) // the attach's calls also end with the caller's ctx
-	defer bound.setAttach(nil)
+	report := p.attachProgress() // one attempt's: the layer's local work and the manifest read's segments
+	bound.setAttach(ctx, report) // the attach's calls also end with the caller's ctx
+	defer bound.setAttach(nil, nil)
 	keyer, ok := inner.(storage.ChunkKeyer)
 	if !ok {
 		return nil, errors.New("durable: layout remote lacks content keys")
@@ -529,9 +562,12 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		Epoch:               lin.epoch,
 		Holder:              holder,
 		FreshFromHead:       h.fresh,
+		FormatLevel:         attachFormatLevel(proj.FormatLevel),
+		CleanStop:           cleanStop,
 		CreatedThisStart:    h.fresh && h.createdThisStart,
 		ReadMissTimeout:     p.cfg.ChunkReadMissTimeout,
 		HydrationWorkers:    p.cfg.ChunkHydrationWorkers,
+		AttachProgress:      report,
 		HydrationQueueDepth: p.cfg.ChunkHydrationQueueDepth,
 		UploadConcurrency:   p.cfg.ChunkUploadConcurrency,
 		PayloadMemoryBudget: p.cfg.ChunkPayloadMemoryBudget,
@@ -569,26 +605,107 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 	layer, err := storage.AttachChunkLayer(ws, remote, cfg)
 	if err == nil {
 		h.chunkLineage = lin
+		// Start already read and validated HEAD. Seed only a new schedule;
+		// a re-armed worker keeps its retry state and successful attempts.
+		p.mu.Lock()
+		if h.snapshots == nil && p.cfg.ChunkSnapshotPeriod > 0 && p.cfg.ChunkScheduledSnapshot != nil {
+			h.snapshots = &snapshotSlot{s: snapshotScheduleFromHead(volumeID, p.cfg.ChunkSnapshotPeriod, time.Now(), layoutHead), dueNow: make(chan struct{}, 1)}
+		}
+		p.mu.Unlock()
 	}
 	return layer, err
+}
+
+// attachProgress reports one attach attempt's completed local work to the
+// host's recovery progress callback as RecoveryAttach. Each attempt counts
+// from zero: a retry that redoes the same work reports nothing new to the
+// host's high-water mark, so an attach that keeps failing never renews the
+// inactivity window. nil without a callback.
+func (p *DurableProvider) attachProgress() func(uint64) {
+	report := p.cfg.RecoveryProgress
+	if report == nil {
+		return nil
+	}
+	var done atomic.Uint64 // one attempt's
+	return func(n uint64) { report(storage.RecoveryAttach, done.Add(n)) }
+}
+
+// Layout adapters must keep the object's check outside the HEAD step and
+// provide an identity-only read. Wrapping must not manufacture these features.
+type layoutRemoteCapabilities interface {
+	storage.ChunkCommitChecker
+	storage.ChunkHeadStepBounder
+	storage.ChunkHeadRootReader
 }
 
 // closeBoundRemote ends every remote call when the provider closes, so a
 // shutdown never waits on the remote for an attach or a cut. While an
 // attach runs, its calls also end with the attach caller's context.
+// attachFormatLevel is the chunk layer's format level from the assignment's:
+// 0 (also when absent) keeps a v1.0 store on v1.0; 1 lets the attach
+// upgrade it. A higher level than this binary knows is read as 1, the
+// highest format it writes.
+func attachFormatLevel(assigned uint32) uint8 {
+	if assigned >= 1 {
+		return 1
+	}
+	return 0
+}
+
+// SetHeadFormat forwards the attaching layer's HEAD format to the remote it
+// wraps (storage.ChunkHeadFormatter) and reports whether that remote took
+// it: over a remote without the HEAD format it answers false, so a v1.1
+// attach refuses instead of upgrading behind a remote that writes v1.0.
+func (r *closeBoundRemote) SetHeadFormat(v11 bool, level uint8) bool {
+	f, ok := r.ChunkRemote.(storage.ChunkHeadFormatter)
+	return ok && f.SetHeadFormat(v11, level)
+}
+
+// HeadV11 forwards the wrapped remote's answer; a remote that cannot tell
+// reports a v1.0 HEAD (the attach then refuses rather than guess).
+func (r *closeBoundRemote) HeadV11() bool {
+	f, ok := r.ChunkRemote.(storage.ChunkHeadFormatter)
+	return ok && f.HeadV11()
+}
+
 type closeBoundRemote struct {
 	storage.ChunkRemote
 	done       context.Context
 	waitUpload func(context.Context, int) error
 
-	mu     sync.Mutex
-	attach context.Context
+	mu         sync.Mutex
+	attach     context.Context
+	attachDone func(uint64) // the attempt's progress, for the manifest read's segments
 }
 
-func (r *closeBoundRemote) setAttach(ctx context.Context) {
+func (r *closeBoundRemote) setAttach(ctx context.Context, done func(uint64)) {
 	r.mu.Lock()
-	r.attach = ctx
+	r.attach, r.attachDone = ctx, done
 	r.mu.Unlock()
+}
+
+// bindManifest binds a whole-manifest read (GetHead): during an attach it
+// carries the per-fetch rule (each root or segment fetch bounded by
+// chunkAttachTimeout on its own, each completed segment reported) instead
+// of one bound around the read, whose fetch count grows with the volume.
+func (r *closeBoundRemote) bindManifest(ctx context.Context) (context.Context, func()) {
+	r.mu.Lock()
+	attach, done := r.attach, r.attachDone
+	r.mu.Unlock()
+	if attach == nil {
+		return r.bind(ctx)
+	}
+	c, cancel := context.WithCancel(storage.WithAttachFetch(ctx, storage.AttachFetch{Bound: chunkAttachTimeout, Done: done}))
+	stops := []func() bool{context.AfterFunc(r.done, cancel), context.AfterFunc(attach, cancel)}
+	if r.done.Err() != nil || attach.Err() != nil {
+		cancel()
+	}
+	return c, func() {
+		for _, stop := range stops {
+			stop()
+		}
+		cancel()
+	}
 }
 
 func (r *closeBoundRemote) bind(ctx context.Context) (context.Context, func()) {
@@ -596,6 +713,10 @@ func (r *closeBoundRemote) bind(ctx context.Context) (context.Context, func()) {
 	attach := r.attach
 	r.mu.Unlock()
 	c, cancel := context.WithCancel(ctx)
+	if attach != nil {
+		// An attach's remote call is bounded on its own, not by the attempt.
+		c, cancel = context.WithTimeout(ctx, chunkAttachTimeout)
+	}
 	stops := []func() bool{context.AfterFunc(r.done, cancel)}
 	if attach != nil {
 		stops = append(stops, context.AfterFunc(attach, cancel))
@@ -648,18 +769,40 @@ func (r *closeBoundRemote) Get(ctx context.Context, key string) ([]byte, error) 
 }
 
 func (r *closeBoundRemote) GetHead(ctx context.Context) (storage.ChunkHead, error) {
-	c, end := r.bind(ctx)
+	c, end := r.bindManifest(ctx)
 	defer end()
 	return r.ChunkRemote.GetHead(c)
 }
 
+// EachSegment forwards HEAD's read one segment at a time
+// (storage.ChunkSegmentReader) with GetHead's binding. A remote without it
+// is read whole and handed over as one segment.
+func (r *closeBoundRemote) EachSegment(ctx context.Context, fn func(first, end uint64, refs map[uint64]storage.ChunkRef) error) (storage.ChunkHead, error) {
+	c, end := r.bindManifest(ctx)
+	defer end()
+	if sr, ok := r.ChunkRemote.(storage.ChunkSegmentReader); ok {
+		return sr.EachSegment(c, fn)
+	}
+	h, err := r.ChunkRemote.GetHead(c)
+	if err != nil {
+		return storage.ChunkHead{}, err
+	}
+	if len(h.Chunks) > 0 {
+		if err := fn(0, math.MaxUint64, h.Chunks); err != nil {
+			return storage.ChunkHead{}, err
+		}
+	}
+	h.Chunks = nil
+	return h, nil
+}
+
 func (r *closeBoundRemote) GetHeadRoot(ctx context.Context) (storage.ChunkHead, error) {
-	c, end := r.bind(ctx)
+	c, end := r.bindManifest(ctx)
 	defer end()
 	if reader, ok := r.ChunkRemote.(storage.ChunkHeadRootReader); ok {
 		return reader.GetHeadRoot(c)
 	}
-	return r.ChunkRemote.GetHead(c)
+	return storage.ChunkHead{}, fmt.Errorf("%w: GetHeadRoot unavailable", errChunkRemoteCapabilities)
 }
 
 func (r *closeBoundRemote) CASHead(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) (uint64, error) {
@@ -669,15 +812,34 @@ func (r *closeBoundRemote) CASHead(ctx context.Context, expected storage.ChunkHe
 }
 
 // CheckCommit forwards the commit's object check (storage.ChunkCommitChecker)
-// with the same binding as CASHead. A remote without it passes: its CAS then
-// runs the check itself.
+// with the same binding as CASHead. A remote without it refuses; the
+// wrapper must never manufacture a successful object check.
 func (r *closeBoundRemote) CheckCommit(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead) error {
 	c, end := r.bind(ctx)
 	defer end()
 	if checker, ok := r.ChunkRemote.(storage.ChunkCommitChecker); ok {
 		return checker.CheckCommit(c, expected, next)
 	}
-	return nil
+	return fmt.Errorf("%w: CheckCommit unavailable", errChunkRemoteCapabilities)
+}
+
+// CASHeadDelta forwards the commit by change with the same binding as
+// CASHead.
+func (r *closeBoundRemote) CASHeadDelta(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, changes map[uint64]*storage.ChunkRef) (uint64, error) {
+	c, end := r.bind(ctx)
+	defer end()
+	return r.ChunkRemote.CASHeadDelta(c, expected, next, changes)
+}
+
+// CheckCommitDelta forwards the object check of a commit by change with the
+// same binding as CheckCommit; a remote without it refuses.
+func (r *closeBoundRemote) CheckCommitDelta(ctx context.Context, expected storage.ChunkHeadVersion, next storage.ChunkHead, changes map[uint64]*storage.ChunkRef) error {
+	c, end := r.bind(ctx)
+	defer end()
+	if checker, ok := r.ChunkRemote.(storage.ChunkCommitChecker); ok {
+		return checker.CheckCommitDelta(c, expected, next, changes)
+	}
+	return fmt.Errorf("%w: CheckCommitDelta unavailable", errChunkRemoteCapabilities)
 }
 
 // BoundsHeadStep forwards whether the wrapped remote bounds its own HEAD
@@ -709,7 +871,6 @@ const (
 	chunkCutMinSpacing     = time.Second
 	chunkCutBackoffMin     = time.Second
 	chunkCutBackoffMax     = 30 * time.Second
-	chunkSlotDelayMax      = 200 * time.Millisecond
 	chunkZeroProgressLimit = 3 // yield an unfinished session to cleaning after this many stalled attempts
 )
 
@@ -728,29 +889,11 @@ const (
 //     no-op cut and an explicit cut included) clears the backoff and
 //     restarts the timer;
 //   - an automatic cut refused because every host slot is held ran
-//     nothing: it is retried after a random delay drawn from a range that
-//     shrinks as the volume falls behind its interval (a late volume is
-//     likely, not certain, to retry first), with no backoff and no
-//     minimum spacing, and the wait lasts until a cut succeeds.
+//     nothing: it is retried at the next poll, with no backoff and no
+//     minimum spacing, holding its host ticket so that waiting cuts are
+//     admitted in due order; the wait lasts until a cut succeeds.
 type cutPolicy struct {
 	interval, minSpacing, backoffMin, backoffMax time.Duration
-	// slotDelay is the delay before retrying a cut refused for held host
-	// slots, given how late the volume is past its interval; nil retries
-	// at the next poll.
-	slotDelay func(late time.Duration) time.Duration
-}
-
-// newSlotDelay draws a retry delay below chunkSlotDelayMax scaled by
-// interval/(interval+late): a volume one interval late draws below half of
-// it, nine intervals late below a tenth.
-func newSlotDelay(interval time.Duration, r *rand.Rand) func(time.Duration) time.Duration {
-	return func(late time.Duration) time.Duration {
-		limit := float64(chunkSlotDelayMax)
-		if interval > 0 && late > 0 {
-			limit *= float64(interval) / float64(interval+late)
-		}
-		return time.Duration(r.Float64() * limit)
-	}
 }
 
 // cutSchedule runs on in-process monotonic time: every time in it is a
@@ -769,6 +912,7 @@ type cutSchedule struct {
 	failedSeenSeq uint64    // the layer's CutSeq when the last automatic cut failed
 	slotWaitSince time.Time // first refusal for held host slots since the last success; zero when not waiting
 	slotWaits     uint64    // automatic cuts refused for held host slots
+	yields        uint64    // automatic cut attempts that yielded their slot to a waiting cut
 }
 
 // observe takes in, at now, the latest cut the layer reports (any
@@ -816,16 +960,19 @@ func (pol cutPolicy) due(s cutSchedule, now time.Time, reconciling bool) (string
 // after records the outcome of an automatic cut started at start, with
 // the layer's CutSeq read after it.
 func (pol cutPolicy) after(s cutSchedule, start, end time.Time, err error, seq uint64) cutSchedule {
+	if errors.Is(err, storage.ErrCutYielded) {
+		// Not a failure: the slot went to a waiting cut; try again at the
+		// next poll (on a ticket at the back of the queue).
+		s.yields++
+		s.retryAt = end
+		return s
+	}
 	if errors.Is(err, hostlimit.ErrSlotsHeld) {
 		s.slotWaits++
 		if s.slotWaitSince.IsZero() {
 			s.slotWaitSince = start
 		}
-		var delay time.Duration
-		if pol.slotDelay != nil {
-			delay = pol.slotDelay(max(0, end.Sub(s.lastSuccess.Add(pol.interval))))
-		}
-		s.retryAt = end.Add(delay)
+		s.retryAt = end
 		return s
 	}
 	s.lastAuto = start
@@ -886,12 +1033,32 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 		minSpacing: chunkCutMinSpacing,
 		backoffMin: chunkCutBackoffMin,
 		backoffMax: chunkCutBackoffMax,
-		slotDelay:  newSlotDelay(p.cfg.ChunkCaptureInterval, rand.New(rand.NewPCG(uint64(time.Now().UnixNano()), uint64(hostlimit.Phase(volumeID, time.Hour))))),
 	}
 	s := initialCutSchedule(volumeID, pol.interval, time.Now(), p.cfg.ChunkStagger, layer.Stats().CutSeq)
 	if wait != nil {
 		s.slotWaits = wait.status(0).HostSlotWaits
 	}
+	// A due cut waits for a host slot in due order: it holds a ticket from
+	// its first attempt until it is admitted, a cut succeeds, the refusal
+	// is not a wait, or the loop ends.
+	taker, _ := p.cfg.ChunkBudget.(interface {
+		TakeTicket(dueHostNs int64) (*hostlimit.Ticket, error)
+	})
+	var ticket *hostlimit.Ticket
+	// requeue: an attempt of this turn was admitted on its ticket and then
+	// failed, so every later ticket of the turn goes to the back of the queue
+	// (the host's now), never back to the schedule's due time ahead of the
+	// cuts that waited. Only a success ends the turn; a wait, a refusal or a
+	// dropped ticket leaves it set.
+	requeue := false
+	dropTicket := func(reason string) {
+		if ticket != nil {
+			ticket.Close()
+			ticket = nil
+			wait.dropped(reason)
+		}
+	}
+	defer dropTicket("")
 	t := time.NewTicker(chunkSchedulePoll)
 	defer t.Stop()
 	for {
@@ -905,13 +1072,43 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 		}
 		ls := layer.Stats()
 		start := time.Now()
+		seen := s.seenSeq
 		s = s.observe(ls.CutSeq, start)
-		wait.record(s)
+		if s.seenSeq != seen {
+			dropTicket("") // a cut succeeded: the wait is over
+		}
+		wait.record(s, ticket)
 		reason, ok := pol.due(s, start, ls.Reconciling)
 		if !ok {
+			// Not attempting (backoff, spacing, reconciling): a ticket held
+			// now would make other volumes wait for a cut that does not come.
+			dropTicket("")
 			continue
 		}
 		cutCtx, cancel := p.chunkCutContext(ctx)
+		if taker != nil && ticket == nil {
+			dueAt := s.lastSuccess.Add(pol.interval)
+			if !s.firstDue.IsZero() {
+				dueAt = s.firstDue
+			}
+			due := hostlimit.HostTime(dueAt)
+			if requeue {
+				due = hostlimit.HostNow()
+			}
+			tk, terr := taker.TakeTicket(due)
+			if terr != nil {
+				// No place in the queue: no cut, which would pass every
+				// earlier ticket; status says why, and the next poll tries
+				// again.
+				wait.dropped("no ticket: " + terr.Error())
+				cancel()
+				continue
+			}
+			ticket = tk
+		}
+		if ticket != nil {
+			cutCtx = hostlimit.WithTicket(cutCtx, ticket)
+		}
 		trace := p.testChunkLoopTrace
 		if trace != nil {
 			trace("due", ls.LastCutNs, false)
@@ -930,6 +1127,7 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 					attempted(ls, layer.Stats(), nil)
 				}
 				cancel()
+				dropTicket("")
 				continue
 			}
 		} else {
@@ -939,13 +1137,31 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 			}
 		}
 		cancel()
+		consumed := ticket != nil && ticket.Consumed()
+		if consumed {
+			ticket = nil // admitted: the limiter consumed it, whatever the cut did after
+		}
+		switch {
+		case err == nil:
+			requeue = false
+		case consumed:
+			requeue = true
+		}
+		switch {
+		case err == nil:
+			dropTicket("") // admitted: the limiter consumed it
+		case errors.Is(err, hostlimit.ErrSlotsHeld):
+			// a wait: keep the place
+		default:
+			dropTicket(err.Error())
+		}
 		after := layer.Stats()
 		if attempted != nil {
 			attempted(ls, after, err)
 		}
 		s = pol.afterStaging(s, start, time.Now(), err, after.CutSeq, after.StagedChunks-ls.StagedChunks)
-		wait.record(s)
-		if err != nil && !errors.Is(err, storage.ErrChunkCaptureRefused) && ctx.Err() == nil {
+		wait.record(s, ticket)
+		if err != nil && !errors.Is(err, storage.ErrChunkCaptureRefused) && !errors.Is(err, storage.ErrCutYielded) && ctx.Err() == nil {
 			if note, stuck := capturePendingNote(err); stuck {
 				log.Printf("durable: %s chunk cut for volume=%s REFUSED: %s (retry in %s)", reason, volumeID, note, s.backoff)
 			} else {
@@ -1815,6 +2031,13 @@ const (
 // periodic cuts restart, the stop is lifted, and the volume serves again.
 // Only then is resumed (if set) called. The caller holds h.attachMu.
 func (p *DurableProvider) resumeAfterDetach(volumeID string, h *volHandle, layer storage.ChunkLayer, cause error, resumed func()) error {
+	if h.layoutHead != nil {
+		// The layout stop settlement aborted the detach's session and found
+		// HEAD live at this holder's claim: the detach is reported aborted,
+		// so the layer must not propose it again later (its next proposal
+		// adopts what the detach uploaded, and a stale detach would land).
+		layer.ForgetAbortedDetach()
+	}
 	p.mu.Lock()
 	closed := p.closed || h.chunk != layer
 	if !closed {
@@ -1852,17 +2075,35 @@ type cutWaitSlot struct {
 	waitSeq uint64
 }
 
-func (w *cutWaitSlot) record(s cutSchedule) {
+func (w *cutWaitSlot) record(s cutSchedule, ticket *hostlimit.Ticket) {
 	if w == nil {
 		return
 	}
-	st := CutScheduleStatus{HostSlotWaits: s.slotWaits}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	st := CutScheduleStatus{HostSlotWaits: s.slotWaits, CutYields: s.yields, TicketDropReason: w.st.TicketDropReason}
 	if !s.slotWaitSince.IsZero() {
 		st.HostSlotWaitSinceNs = s.slotWaitSince.UnixNano()
 	}
-	w.mu.Lock()
+	if ticket != nil {
+		st.TicketDueHostNs = ticket.Due()
+		st.TicketsSkipped = ticket.Skipped()
+	}
 	w.st, w.waitSeq = st, s.seenSeq
-	w.mu.Unlock()
+}
+
+// dropped records why the timer's ticket was given up ("" for the normal
+// end of a wait: admitted, or a cut succeeded).
+func (w *cutWaitSlot) dropped(reason string) {
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.st.TicketDueHostNs, w.st.TicketsSkipped = 0, 0
+	if reason != "" {
+		w.st.TicketDropReason = reason
+	}
 }
 
 // status is the recorded state as of the layer's current CutSeq.
