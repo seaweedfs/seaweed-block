@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 	"net/http"
 	"net/http/httptest"
@@ -317,6 +319,129 @@ func TestManualCutServerCloseCancelsCaptureBeforeJoiningSnapshot(t *testing.T) {
 		case <-snapshotDone:
 		default:
 			t.Fatal("Close left snapshot worker running")
+		}
+	})
+}
+
+type heldRealManualAdmission struct {
+	*durable.DurableProvider
+	entered      chan struct{}
+	release      chan struct{}
+	reserveFirst bool
+}
+
+func (p *heldRealManualAdmission) AdmitManualCut(ctx context.Context, volume string, minLSN uint64, id string) (func(context.Context) (storage.ChunkCutResult, error), error) {
+	if !p.reserveFirst {
+		close(p.entered)
+		<-p.release
+	}
+	work, err := p.DurableProvider.AdmitManualCut(ctx, volume, minLSN, id)
+	if p.reserveFirst {
+		close(p.entered)
+		<-p.release
+	}
+	return work, err
+}
+func TestManualCutRealAdmissionCloseRaceJoinsBothSidesOfReservation(t *testing.T) {
+	for _, reserveFirst := range []bool{false, true} {
+		t.Run(fmt.Sprint(reserveFirst), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				p, fixture, _, _ := limitVolume(t)
+				held := &heldRealManualAdmission{DurableProvider: p, entered: make(chan struct{}), release: make(chan struct{}), reserveFirst: reserveFirst}
+				c := NewChunkControl(held, fixture.Catalog, fixture.Ref).(*chunkControl)
+				server := chunkServer(t, c, true)
+				admissionDone := make(chan error, 1)
+				admissionCtx, stopAdmission := context.WithTimeout(context.Background(), 2*time.Second)
+				defer stopAdmission()
+				var releaseOnce sync.Once
+				release := func() { releaseOnce.Do(func() { close(held.release) }) }
+				defer release()
+				go func() {
+					_, err := c.startManualCut(admissionCtx, "v1", 0, time.Hour, time.Time{})
+					admissionDone <- err
+				}()
+				select {
+				case <-held.entered:
+				case <-time.After(time.Second):
+					t.Fatal("admission gate not reached")
+				}
+				closed := make(chan error, 1)
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				go func() { closed <- server.Close(ctx) }()
+				synctest.Wait()
+				select {
+				case err := <-closed:
+					release()
+					t.Fatalf("Close escaped registered admission: %v", err)
+				default:
+				}
+				release()
+				select {
+				case err := <-closed:
+					if err != nil {
+						t.Fatal(err)
+					}
+				case <-time.After(time.Second):
+					t.Fatal("Close failed to join admission")
+				}
+				select {
+				case <-admissionDone:
+				case <-time.After(time.Second):
+					t.Fatal("admission not joined")
+				}
+				// The real layer must have released any capture reserved before cancellation.
+				work, err := p.AdmitManualCut(context.Background(), "v1", 0, "after-close-probe")
+				if err != nil {
+					t.Fatalf("capture leaked after join: %v", err)
+				}
+				canceled, stop := context.WithCancel(context.Background())
+				stop()
+				_, _ = work(canceled)
+			})
+		})
+	}
+}
+func TestManualCutRealPostGetReportsPromptOwnProgress(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, fixture, st, _ := limitVolume(t)
+		fixture.Blobs.PutHook = func(ctx context.Context) error {
+			select {
+			case <-time.After(200 * time.Millisecond):
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		for _, lba := range []uint32{0, 16} {
+			if _, err := st.Write(lba, bytes.Repeat([]byte{7}, 4096)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		c := NewChunkControl(p, fixture.Catalog, fixture.Ref).(*chunkControl)
+		server := chunkServer(t, c, true)
+		began := time.Now()
+		post := serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":1000}`, "")
+		var first struct {
+			Code     string `json:"code"`
+			ID       string `json:"cutID"`
+			Sequence uint64 `json:"sequence"`
+		}
+		if err := json.Unmarshal(post.Body.Bytes(), &first); err != nil || post.Code != 202 || first.ID == "" || first.Sequence == 0 || time.Since(began) >= time.Second {
+			t.Fatalf("prompt POST HTTP=%d elapsed=%s body=%s err=%v", post.Code, time.Since(began), post.Body.String(), err)
+		}
+		poll := serve(t, server, http.MethodGet, "/chunk/cut?volumeID=v1&cutID="+first.ID, "", "")
+		var second struct {
+			ID       string `json:"cutID"`
+			Sequence uint64 `json:"sequence"`
+		}
+		if err := json.Unmarshal(poll.Body.Bytes(), &second); err != nil || poll.Code != 202 || second.ID != first.ID || second.Sequence < first.Sequence {
+			t.Fatalf("GET changed progress: %d %s err=%v", poll.Code, poll.Body.String(), err)
+		}
+		terminal := awaitManualCutAnswer(t, server, poll)
+		var result ChunkCutResponse
+		if err := json.Unmarshal(terminal.Body.Bytes(), &result); err != nil || terminal.Code != 200 || result.CutID != first.ID || result.CutLSN != 2 {
+			t.Fatalf("terminal HTTP=%d body=%s err=%v", terminal.Code, terminal.Body.String(), err)
 		}
 	})
 }
