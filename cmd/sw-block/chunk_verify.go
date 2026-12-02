@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"sync/atomic"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
@@ -29,7 +30,7 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 		allSnapshots, orphans                          bool
 		concurrency                                    int
 		bytesPerSec                                    int64
-		timeout                                        time.Duration
+		timeout, deadline                              time.Duration
 	)
 	fs.StringVar(&volumeID, "volume", "", "volume name with --master, or an explicit <name>-<id8> store directory")
 	fs.StringVar(&master, "master", "", "blockmaster gRPC address (resolves --volume name to its full layout identity)")
@@ -41,7 +42,8 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&orphans, "orphans", false, "also report the volume's own names no reachable root names (report only)")
 	fs.IntVar(&concurrency, "concurrency", 1, "unsupported: chunks are read one at a time")
 	fs.Int64Var(&bytesPerSec, "bytes-per-sec", 0, "unsupported: chunk reads are not paced")
-	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "bound for the whole pass; required with --depth data")
+	fs.DurationVar(&timeout, "timeout", 10*time.Minute, "no-progress window: the pass fails only after this long without completing an object read; required with --depth data")
+	fs.DurationVar(&deadline, "deadline", 0, "optional bound for the whole pass (0: none)")
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
@@ -77,18 +79,36 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 		return usage("--depth data reads every chunk: give an explicit --timeout for the pass")
 	case timeout <= 0:
 		return usage("--timeout must be positive")
+	case deadline < 0:
+		return usage("--deadline must not be negative")
 	}
-	// One bound for the whole pass, the single-filer start check included.
-	// Verify writes nothing, but against a split filer view it would report
-	// false findings, so it runs the check.
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
+	// The pass is bounded by progress, not by its length: it ends only when
+	// no object read has completed for --timeout (each one renews the
+	// window), or at the optional --deadline. Verify writes nothing, but
+	// against a split filer view it would report false findings, so it runs
+	// the single-filer start check, bounded by --timeout.
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	if deadline > 0 {
+		var stopDeadline context.CancelFunc
+		ctx, stopDeadline = context.WithTimeoutCause(ctx, deadline, fmt.Errorf("verify: --deadline %s reached", deadline))
+		defer stopDeadline()
+	}
+	progress := watchVerifyProgress(ctx, timeout, cancel)
 	dir := volumeID
-	opts := layout.VerifyOptions{Depth: d, Orphans: orphans}
+	opts := layout.VerifyOptions{Depth: d, Orphans: orphans, Progress: progress}
+	withCause := func(err error) error {
+		if ctx.Err() != nil {
+			if c := context.Cause(ctx); c != nil && !errors.Is(err, c) {
+				return fmt.Errorf("%w (%v)", err, c)
+			}
+		}
+		return err
+	}
 	if master != "" {
 		id, err := resolveVolumeID(ctx, master, volumeID)
 		if err != nil {
-			return verifyIncomplete(layout.VerifyResult{}, err, stdout, stderr)
+			return verifyIncomplete(layout.VerifyResult{}, withCause(err), stdout, stderr)
 		}
 		dir, opts.ExpectedID = layout.VolumeDir(volumeID, id), id
 	}
@@ -102,7 +122,7 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	}
 	res, err := chunkstore.VerifyLayout(ctx, f, base, dir, opts)
 	if err != nil {
-		return verifyIncomplete(res, err, stdout, stderr)
+		return verifyIncomplete(res, withCause(err), stdout, stderr)
 	}
 	if master == "" && res.Incomplete == "no VOLUME" {
 		return usage("no VOLUME in the supplied directory: give --master to resolve a name, or the <name>-<id8> store directory")
@@ -125,6 +145,31 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 		return chunkExitFindings
 	}
 	return ops.VolumeStatusExitOK
+}
+
+// watchVerifyProgress returns the progress callback of a verify pass and
+// cancels ctx (cause: no progress) once window passes without a call; the
+// pass start counts as progress. It stops when ctx ends.
+func watchVerifyProgress(ctx context.Context, window time.Duration, cancel context.CancelCauseFunc) func() {
+	var last atomic.Int64
+	last.Store(time.Now().UnixNano())
+	every := min(max(window/4, time.Millisecond), time.Second)
+	go func() {
+		tick := time.NewTicker(every)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tick.C:
+			}
+			if idle := time.Since(time.Unix(0, last.Load())); idle >= window {
+				cancel(fmt.Errorf("verify: no object read completed for %s (--timeout, the no-progress window)", window))
+				return
+			}
+		}
+	}()
+	return func() { last.Store(time.Now().UnixNano()) }
 }
 
 // verifyJSON is the result as one JSON object whose findings array holds
