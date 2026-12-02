@@ -1436,26 +1436,24 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 		if timeout <= 0 {
 			timeout = time.Minute
 		}
-		err := boundedPass(ctx, layer, current, timeout, func(passCtx context.Context) error {
-			p.mu.Lock()
-			h := p.volumes[volumeID]
-			var slot *maintenanceSlot
-			if h != nil && h.chunk == layer {
-				slot = h.maintenance
-			}
-			p.mu.Unlock()
-			if slot == nil {
-				return p.cfg.ChunkMaintenance(passCtx, volumeID)
-			}
+		p.mu.Lock()
+		h := p.volumes[volumeID]
+		var slot *maintenanceSlot
+		if h != nil && h.chunk == layer {
+			slot = h.maintenance
+		}
+		p.mu.Unlock()
+		passCtx := ctx
+		if slot != nil {
 			slot.begin()
-			err := p.cfg.ChunkMaintenance(context.WithValue(passCtx, maintenanceContextKey{}, slot), volumeID)
-			observedErr := err
-			if observedErr == nil {
-				observedErr = passCtx.Err()
-			}
-			slot.end(observedErr)
-			return err
+			passCtx = context.WithValue(ctx, maintenanceContextKey{}, slot)
+		}
+		err := maintenancePass(passCtx, layer, current, timeout, func(passCtx context.Context) error {
+			return p.cfg.ChunkMaintenance(passCtx, volumeID)
 		})
+		if slot != nil {
+			slot.end(err)
+		}
 		if err == nil && observed != nil {
 			seen = observed
 		}
@@ -1485,11 +1483,18 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 }
 
 // boundedPass runs fn with a context that ends after timeout, or as soon
-// as the layer is fenced or the attachment is no longer current. The
+// as the layer is fenced or the attachment is no longer current. A zero timeout
+// leaves time control to the caller (maintenance owns its inactivity window). The
 // projection has no change channel: one bounded watcher belongs to the
 // pass, never to an individual tick, and is joined before return.
 func boundedPass(ctx context.Context, layer storage.ChunkLayer, current func() bool, timeout time.Duration, fn func(context.Context) error) error {
-	passCtx, cancel := context.WithTimeout(ctx, timeout)
+	var passCtx context.Context
+	var cancel context.CancelFunc
+	if timeout > 0 {
+		passCtx, cancel = context.WithTimeout(ctx, timeout)
+	} else {
+		passCtx, cancel = context.WithCancel(ctx)
+	}
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)

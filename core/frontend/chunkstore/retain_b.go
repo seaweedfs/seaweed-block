@@ -148,6 +148,7 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 			return res, err
 		}
 		res.Deleted = append(res.Deleted, d.Name)
+		layout.ReportMaintenanceObject(ctx, fmt.Sprintf("%s/snapshot/%s/%d", v.ID, d.Name, h.Snapshots[d.Name].Gen))
 	}
 	return res, nil
 }

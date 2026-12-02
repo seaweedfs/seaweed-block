@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"sort"
 	"sync"
 )
@@ -223,6 +224,13 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		}
 		live = c.metadata
 	}
+	report := func(rel string) {
+		identity := h.VolumeID.String() + "/" + rel
+		if c.r != nil && kind != ListDir {
+			identity = path.Join(c.r.base, c.r.vol, rel)
+		}
+		ReportMaintenanceObject(ctx, identity)
+	}
 	for i, rel := range rels {
 		if err := ctx.Err(); err != nil {
 			return out, err
@@ -230,6 +238,7 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		tag := tags[i]
 		if !tag.found || live[rel] {
 			out.After = rel
+			report(rel)
 			continue
 		}
 		if err := c.os.Mark(ctx, rel, tag.meta, c.session); err != nil {
@@ -238,6 +247,7 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 					return out, err
 				}
 				out.After = rel
+				report(rel)
 				continue
 			}
 			return out, fmt.Errorf("layout: mark %s: %w", rel, err)
@@ -248,12 +258,14 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 					return out, err
 				}
 				out.After = rel
+				report(rel)
 				continue
 			}
 			return out, fmt.Errorf("layout: delete %s: %w", rel, err)
 		}
 		out.Names = append(out.Names, rel)
 		out.After = rel
+		report(rel)
 	}
 	return out, nil
 }

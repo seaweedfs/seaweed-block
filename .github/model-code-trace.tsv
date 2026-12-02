@@ -210,3 +210,10 @@ core/frontend/chunkstore/layout/delete_intent.go	VolDelSweep.Stage
 core/frontend/chunkstore/layout/delete_intent.go	VolDelSweep.Land
 core/frontend/chunkstore/layout/list_chain.go	VolDelSweep.Stage
 core/frontend/chunkstore/layout/list_chain.go	VolDelSweep.Land
+core/frontend/durable/maintenance_progress.go	CutTime.Complete
+core/frontend/durable/maintenance_progress.go	CutTime.Fail
+core/frontend/durable/maintenance_progress.go	CutTime.Tick
+core/frontend/chunkstore/maintenance_request.go	CutTime.CallTimeout
+core/frontend/chunkstore/layout/maintenance_progress.go	CutTime.Complete
+core/frontend/chunkstore/layout/remove.go	CutTime.Complete
+core/frontend/chunkstore/retain_b.go	CutTime.Complete
