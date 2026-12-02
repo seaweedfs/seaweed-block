@@ -357,6 +357,8 @@ func chunkErrorCode(err error) (int, string, bool) {
 	var ce *chunkstore.CatalogError
 	var pass *storage.ErrUpgradePassInProgress
 	switch {
+	case errors.Is(err, storage.ErrCutStalled):
+		return http.StatusServiceUnavailable, "cut_stalled", true
 	case errors.As(err, &pass):
 		return http.StatusConflict, codeInProgress, true
 	case errors.Is(err, durable.ErrPlainDetachBusy):
@@ -540,7 +542,15 @@ func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
 	if ctl == nil {
 		return
 	}
-	ctx, cancel := chunkContext(r, req.TimeoutMs)
+	window := chunkstore.DefaultOpDeadline
+	if req.TimeoutMs > 0 {
+		if req.TimeoutMs > int64((1<<63-1)/int64(time.Millisecond)) {
+			writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "cut window is too large")
+			return
+		}
+		window = time.Duration(req.TimeoutMs) * time.Millisecond
+	}
+	ctx, cancel := storage.WithCutProgressWindow(r.Context(), window)
 	defer cancel()
 	res, err := ctl.Cut(ctx, req.VolumeID, req.MinLSN)
 	if err != nil {

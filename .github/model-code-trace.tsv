@@ -251,3 +251,12 @@ core/frontend/chunkstore/layout_store.go	CleanBatch.Request
 core/frontend/chunkstore/layout_store.go	CleanBatch.Publish
 core/frontend/chunkstore/layout/head.go	CleanBatch.Request
 core/frontend/chunkstore/layout/head.go	CleanBatch.Publish
+core/storage/cut_progress_window.go	CutWindow.Complete
+core/storage/cut_progress_window.go	CutWindow.Tick
+core/storage/cut_progress_window.go	CutWindow.Fail
+core/storage/chunk_upload.go	CutWindow.Start
+core/storage/chunk_upload.go	CutWindow.CallTimeout
+core/storage/chunk_layer.go	CutWindow.Retry
+core/storage/chunk_layer.go	CutWindow.Publish
+core/frontend/durable/provider_chunk.go	CutWindow.Fail
+core/host/volume/chunk_control.go	CutWindow.Fail

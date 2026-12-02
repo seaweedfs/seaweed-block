@@ -398,3 +398,27 @@ stateDiagram-v2
     Released --> [*]
     Removed --> [*]
 ```
+
+
+### Cut progress window
+
+The cut's transfer work follows CutWindow r1. The provider and HTTP control
+use an inactivity window, not a total duration limit. Only a completed payload
+upload renews it. A per-call deadline cancels an unanswered upload or verification
+read; retrying the same immutable payload does not renew progress. A silent
+cut returns `cut_stalled` and retains completed immutable work for retry.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Uploading
+    Uploading --> Uploading: completed upload / keep payload, renew W
+    Uploading --> Uploading: per-call timeout / cancel call, retry without renewal
+    Uploading --> Stalled: W without completed upload
+    Stalled --> Uploading: retry / keep completed payloads
+    Uploading --> Published: all uploads proved, HEAD publication confirmed
+```
+
+Caller cancellation and explicitly selected absolute deadlines still end work;
+no timer grants publication, readiness or resource admission. The returned
+payload count and bytes cover retained attempts up to confirmed publication;
+per-attempt phase logs and rate samples retain their existing scope.

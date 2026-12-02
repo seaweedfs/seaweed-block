@@ -152,13 +152,13 @@ func TestStatusServer_ChunkSuccessBodiesUseSpecFields(t *testing.T) {
 	s := chunkServer(t, ctl, true)
 
 	w := serve(t, s, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","minLSN":7,"timeoutMs":1000}`, "")
-	if w.Code != 200 || ctl.lastMin != 7 || ctl.deadline <= 0 || ctl.deadline > time.Second {
+	if w.Code != 200 || ctl.lastMin != 7 || ctl.deadline != 0 {
 		t.Fatalf("cut: %d %s (minLSN %d, deadline %v)", w.Code, w.Body, ctl.lastMin, ctl.deadline)
 	}
-	// A timeoutMs too large for a Duration is clamped to OpDeadline, not overflowed.
-	if w := serve(t, s, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":9223372036855}`, ""); w.Code != 200 ||
-		ctl.deadline < chunkstore.DefaultOpDeadline-time.Minute || ctl.deadline > chunkstore.DefaultOpDeadline {
-		t.Fatalf("cut with a huge timeoutMs: %d (deadline %v), want OpDeadline", w.Code, ctl.deadline)
+	// A cut window is not a total context deadline. Overflow is refused
+	// before conversion, rather than silently wrapping or imposing a cap.
+	if w := serve(t, s, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":9223372036855}`, ""); w.Code != http.StatusBadRequest {
+		t.Fatalf("overflowed cut window: %d %s", w.Code, w.Body)
 	}
 	// The chunk layer fills the cut statistics (§3.1), so the body carries them.
 	wantKeys(t, "cut", jsonKeys(t, w.Body.Bytes()), "volumeID", "cutLSN", "headGen", "headEpoch", "holder", "noop", "fullHash", "stats")

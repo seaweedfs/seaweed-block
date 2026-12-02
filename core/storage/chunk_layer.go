@@ -141,11 +141,13 @@ type chunkLayerImpl struct {
 	hydrationStarted bool
 	closeDone        chan struct{} // closed when Close has finished
 
-	cutAttempt uint64            // stMu; process-local observational attempt identity
-	currentCut *CurrentCutStatus // stMu; nil outside captureLocked
-	stMu       sync.Mutex
-	closed     bool
-	head       chunkHead
+	cutAttempt     uint64       // stMu; process-local observational attempt identity
+	cutUploadTotal atomic.Int64 // completed payloads since the last confirmed publication
+	cutUploadBytes atomic.Int64
+	currentCut     *CurrentCutStatus // stMu; nil outside captureLocked
+	stMu           sync.Mutex
+	closed         bool
+	head           chunkHead
 	// refs is the ref table of head on the v1.1 format (nil on v1.0): headRef
 	// reads it; setHeadLocked and setHeadChangedLocked keep it head's.
 	refs     *refTable
@@ -1378,9 +1380,14 @@ func (l *chunkLayerImpl) admit() (err error) {
 }
 
 func (l *chunkLayerImpl) Cut(ctx context.Context) (chunkCutResult, error) {
-	l.capMu.Lock()
+	ctx, stop := WithCutProgressWindow(ctx, DefaultCutProgressWindow)
+	defer stop()
+	if err := l.lockPrecopy(ctx); err != nil {
+		return chunkCutResult{}, CutWindowError(ctx, err)
+	}
 	defer l.unlockCap()
-	return l.captureLocked(ctx, false)
+	res, err := l.captureLocked(ctx, false)
+	return res, CutWindowError(ctx, err)
 }
 
 func (l *chunkLayerImpl) Capture(ctx context.Context) (uint64, error) {
@@ -1392,7 +1399,11 @@ func (l *chunkLayerImpl) Capture(ctx context.Context) (uint64, error) {
 }
 
 func (l *chunkLayerImpl) MakeRemoteDurable(ctx context.Context, t uint64) error {
-	l.capMu.Lock()
+	ctx, stop := WithCutProgressWindow(ctx, DefaultCutProgressWindow)
+	defer stop()
+	if err := l.lockPrecopy(ctx); err != nil {
+		return CutWindowError(ctx, err)
+	}
 	defer l.unlockCap()
 	l.stMu.Lock()
 	fenced, detached := l.fenced, l.detached != nil
@@ -1408,7 +1419,7 @@ func (l *chunkLayerImpl) MakeRemoteDurable(ctx context.Context, t uint64) error 
 	}
 	r, err := l.captureLocked(ctx, false)
 	if err != nil {
-		return err
+		return CutWindowError(ctx, err)
 	}
 	if r.H < t {
 		return fmt.Errorf("storage: MakeRemoteDurable(%d): cut reached only %d", t, r.H)
@@ -1542,6 +1553,8 @@ var barrierHoldTry = 5 * time.Millisecond
 const preSyncMaxRounds = 6
 
 func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res chunkCutResult, err error) {
+	ctx, stopWindow := WithCutProgressWindow(ctx, DefaultCutProgressWindow)
+	defer stopWindow()
 	defer func() { err = l.latchIdentityMoved(err) }()
 	done, err := l.register()
 	if err != nil {
@@ -1597,6 +1610,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	var pauseStart time.Time
 	var payloadBeforeBarrier int64
 	defer func() {
+		err = CutWindowError(ctx, err)
 		var tailBytes uint64
 		if err == nil {
 			scanStart := time.Now()
@@ -1609,6 +1623,10 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		st.ManifestBytesWritten = work.counts[CountManifestBytesWritten].Load()
 		if err == nil {
 			res.Stats = st
+			// Counts cover this cut's retained attempts; latency/rate spans
+			// remain those of this attempt and must not be recomputed from totals.
+			res.Stats.UploadedChunks = int(l.cutUploadTotal.Swap(0))
+			res.Stats.UploadedBytes = l.cutUploadBytes.Swap(0)
 			if !pauseStart.IsZero() {
 				fixed := time.Since(pauseStart).Nanoseconds() - st.PayloadNs + payloadBeforeBarrier
 				l.samplePrecopy(st, fixed, payloadFloor)
@@ -1858,7 +1876,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	own := l.own // stable for the cut (set and cleared under capMu)
 	covers := func(idx uint64) bool { return all || filledTaken || taken.has(idx) || dirtyTaken[idx] || own[idx] }
 	windowStart := time.Now()
-	w, installErr := l.installCOWWindow(covers, spill)
+	w, installErr := l.installCOWWindow(ctx, covers, spill)
 	if installErr == nil {
 		w.budget = budget
 	}
@@ -2909,7 +2927,7 @@ func (l *chunkLayerImpl) recordCut(r chunkCutResult, st chunkCutStats, err error
 		l.stats.CutsRefused[reason]++
 	}
 	if err == nil {
-		l.stats.LastCut, l.stats.LastCutH, l.stats.LastCutNs = st, r.H, time.Now().UnixNano()
+		l.stats.LastCut, l.stats.LastCutH, l.stats.LastCutNs = r.Stats, r.H, time.Now().UnixNano()
 		l.stats.CutSeq++
 		if l.stats.LastCutFailure != nil {
 			log.Printf("level=INFO storage: cuts succeed again after %d failure(s) with code %s", l.stats.LastCutFailure.Repeats, l.stats.LastCutFailure.Code)
@@ -2947,6 +2965,8 @@ func (l *chunkLayerImpl) noteCutFailureLocked(err error, abortReason string) {
 // first, then an unreachable one, then a local abort's reason.
 func cutFailureCode(err error, abortReason string) string {
 	switch {
+	case errors.Is(err, ErrCutStalled):
+		return "cut_stalled"
 	case errors.Is(err, errChunkRemoteFull):
 		return "remote_full"
 	case abortReason != "" && abortReason != "upload":

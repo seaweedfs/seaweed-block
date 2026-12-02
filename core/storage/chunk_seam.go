@@ -474,6 +474,8 @@ type chunkCutStats struct {
 	SyncNs          int64
 	CopyNs          int64
 	CandidateChunks int
+	// UploadedChunks and UploadedBytes include payloads retained from failed
+	// attempts since the preceding confirmed publication in this process.
 	UploadedChunks  int
 	UploadedBytes   int64
 	ZeroedChunks    int
