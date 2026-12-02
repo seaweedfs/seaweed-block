@@ -30,3 +30,5 @@ restart, cancellation and admission. Native/race and real CLI qualification
 remain owed; the PR remains Draft.
 
 The polling projection is opt-in: POST `observe:true`. Requests without it retain the legacy terminal-only answer and request deadline, allocate no handle, and never receive 202. The new CLI always opts in. Upload and successful own-object verification completions share the same sequence/window update; `timeoutMs` supplies the observed cut's own window.
+
+Server boundary witnesses: `TestManualCutBusyNamesTheRunningCaptureWithoutQueueing` uses the real provider; `TestManualCutHTTPRetentionUsesUncappedClientWindow` keeps an HTTP handle through a ten-minute window plus slack (a five-minute-retention mutant fails); `TestManualCutServerCloseCancelsCaptureBeforeJoiningSnapshot` closes the actual server while a real snapshot waits behind the observed cut. Both workers join after the shared operation root is canceled.

@@ -113,7 +113,7 @@ func TestManualCutHTTPReturnsHandleAndCloseJoinsWorker(t *testing.T) {
 		if poll.Code != 202 || storage.CutProgressSequence(h.ctx) != 1 {
 			t.Fatalf("poll=%d sequence=%d", poll.Code, storage.CutProgressSequence(h.ctx))
 		}
-		if err := c.closeSnapshotOperations(context.Background()); err != nil {
+		if err := server.Close(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		select {
@@ -242,6 +242,81 @@ func TestManualCutLegacyPostRetainsItsRequestDeadline(t *testing.T) {
 		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
 		if time.Since(began) != time.Second || w.Code == http.StatusAccepted || p.calls != 0 || p.cuts != 1 || len(c.cuts) != 0 {
 			t.Fatalf("legacy bound elapsed=%s HTTP=%d body=%s admissions=%d cuts=%d", time.Since(began), w.Code, w.Body.String(), p.calls, p.cuts)
+		}
+	})
+}
+
+func TestManualCutHTTPRetentionUsesUncappedClientWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &handleCutProvider{work: func(context.Context) (storage.ChunkCutResult, error) { return storage.ChunkCutResult{H: 7}, nil }}
+		c := cutControlForHandles(p)
+		defer c.closeSnapshotOperations(context.Background())
+		server := chunkServer(t, c, true)
+		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":600000}`, "")
+		var answer ChunkCutResponse
+		if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil || w.Code != 200 || answer.CutID == "" {
+			t.Fatalf("admission HTTP=%d body=%s err=%v", w.Code, w.Body.String(), err)
+		}
+		time.Sleep(10*time.Minute + manualCutObservationSlack - time.Nanosecond)
+		poll := serve(t, server, http.MethodGet, "/chunk/cut?volumeID=v1&cutID="+answer.CutID, "", "")
+		if poll.Code != 200 {
+			t.Fatalf("long-window handle retired early: %d %s", poll.Code, poll.Body.String())
+		}
+		time.Sleep(time.Nanosecond)
+		poll = serve(t, server, http.MethodGet, "/chunk/cut?volumeID=v1&cutID="+answer.CutID, "", "")
+		if poll.Code != 404 {
+			t.Fatalf("handle retained beyond own window: %d %s", poll.Code, poll.Body.String())
+		}
+	})
+}
+
+func TestManualCutServerCloseCancelsCaptureBeforeJoiningSnapshot(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, fixture, st, _ := limitVolume(t)
+		entered := make(chan struct{})
+		var once sync.Once
+		fixture.Blobs.PutHook = func(ctx context.Context) error { once.Do(func() { close(entered) }); <-ctx.Done(); return ctx.Err() }
+		if _, err := st.Write(0, bytes.Repeat([]byte{7}, 4096)); err != nil {
+			t.Fatal(err)
+		}
+		c := NewChunkControl(p, fixture.Catalog, fixture.Ref).(*chunkControl)
+		server := chunkServer(t, c, true)
+		h, err := c.startManualCut(context.Background(), "v1", 0, time.Hour, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-entered
+		snapshotDone := make(chan error, 1)
+		go func() {
+			_, err := c.Snapshot(context.Background(), "v1", ChunkSnapshotRequest{Name: "queued"})
+			snapshotDone <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-snapshotDone:
+			t.Fatalf("snapshot did not wait behind capture: %v", err)
+		default:
+		}
+		c.opMu.Lock()
+		admissions := c.opAdmissions
+		c.opMu.Unlock()
+		if admissions != 2 {
+			t.Fatalf("wanted cut and snapshot registered: %d", admissions)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if err := server.Close(ctx); err != nil {
+			t.Fatalf("Close joined before canceling capture: %v", err)
+		}
+		select {
+		case <-h.done:
+		default:
+			t.Fatal("Close left observed cut running")
+		}
+		select {
+		case <-snapshotDone:
+		default:
+			t.Fatal("Close left snapshot worker running")
 		}
 	})
 }
