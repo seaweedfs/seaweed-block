@@ -86,7 +86,7 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 		var raw []byte
 		if err != nil && id == "" {
 			cancel()
-			return unknown(name + " admission answer was not received; no second one was started")
+			return unknown(name + " admission answer was not received (" + err.Error() + "); no second one was started")
 		}
 		if err == nil {
 			raw, err = io.ReadAll(io.LimitReader(resp.Body, chunkResponseLimit+1))
