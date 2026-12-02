@@ -31,13 +31,13 @@ func TestMachineReadableHeadCensusNamesExactlyTheTypedCauses(t *testing.T) {
 	if census.SchemaVersion != 1 {
 		t.Fatalf("schema=%d", census.SchemaVersion)
 	}
-	observable := map[string]bool{"list": true, "lists": true, "volume_id": true, "epoch": true, "holder": true, "claim_id": true, "activity": true, "current": true, "position": true, "state": true, "snapshots": true, "snapshots[].Dependents": true, "version": true, "current_bytes": true, "ext": true}
+	observable := map[string]bool{"volume_delete": true, "list": true, "lists": true, "volume_id": true, "epoch": true, "holder": true, "claim_id": true, "activity": true, "current": true, "position": true, "state": true, "snapshots": true, "snapshots[].Dependents": true, "version": true, "current_bytes": true, "ext": true}
 	for field := range census.FieldGroups {
 		if !observable[field] {
 			t.Fatalf("unobservable census field %s", field)
 		}
 	}
-	headFields := map[string]bool{"List": true, "Lists": true, "Gen": true, "VolumeID": true, "Epoch": true, "Holder": true, "ClaimID": true, "Activity": true, "Current": true, "Position": true, "Snapshots": true, "State": true, "Version": true, "CurrentBytes": true, "Ext": true}
+	headFields := map[string]bool{"VolumeDelete": true, "List": true, "Lists": true, "Gen": true, "VolumeID": true, "Epoch": true, "Holder": true, "ClaimID": true, "Activity": true, "Current": true, "Position": true, "Snapshots": true, "State": true, "Version": true, "CurrentBytes": true, "Ext": true}
 	typ := reflect.TypeOf(Head{})
 	for n := 0; n < typ.NumField(); n++ {
 		if !headFields[typ.Field(n).Name] {
@@ -83,8 +83,8 @@ func TestMachineReadableHeadCensusNamesExactlyTheTypedCauses(t *testing.T) {
 func changedCensusGroups(before, after Head) []string {
 	var out []string
 	a, b := reflect.ValueOf(before), reflect.ValueOf(after)
-	jsonKeys := map[string]string{"List": "list", "Lists": "lists", "VolumeID": "volume_id", "Epoch": "epoch", "Holder": "holder", "ClaimID": "claim_id", "Activity": "activity", "Current": "current", "Position": "position", "State": "state", "Version": "version", "CurrentBytes": "current_bytes", "Ext": "ext"}
-	for _, name := range []string{"List", "Lists", "VolumeID", "Epoch", "Holder", "ClaimID", "Activity", "Current", "Position", "State", "Version", "CurrentBytes", "Ext"} {
+	jsonKeys := map[string]string{"VolumeDelete": "volume_delete", "List": "list", "Lists": "lists", "VolumeID": "volume_id", "Epoch": "epoch", "Holder": "holder", "ClaimID": "claim_id", "Activity": "activity", "Current": "current", "Position": "position", "State": "state", "Version": "version", "CurrentBytes": "current_bytes", "Ext": "ext"}
+	for _, name := range []string{"VolumeDelete", "List", "Lists", "VolumeID", "Epoch", "Holder", "ClaimID", "Activity", "Current", "Position", "State", "Version", "CurrentBytes", "Ext"} {
 		if !reflect.DeepEqual(a.FieldByName(name).Interface(), b.FieldByName(name).Interface()) {
 			out = append(out, jsonKeys[name])
 		}
@@ -182,6 +182,19 @@ func checkRealTransitionFieldSets(t *testing.T, reserved bool) {
 		{CauseSnapshotDelete, base, func(h Head) (Head, bool, error) { return h.DeleteSnapshot("daily") }},
 		{CauseDependentAdd, base, func(h Head) (Head, bool, error) {
 			return h.AddDependent("daily", Dependent{Target: "target", TargetID: idFor("target"), Root: root}, root)
+		}},
+		{CauseDeleteProgress, func() Head {
+			h := base()
+			h.Version, h.State = HeadVersion1, StateDeleting
+			snapshot := h.Snapshots["daily"]
+			snapshot.Gen = h.Gen
+			h.Snapshots["daily"] = snapshot
+			h.VolumeDelete = &VolumeDeletePosition{Generation: h.Gen, Phase: RootDir, RequestBoundNs: 10, IntervalNs: 5, PassStartNs: 100, ResweepStartNs: 100, ResweepUntilNs: 120}
+			return h
+		}, func(h Head) (Head, bool, error) {
+			next := h.clone()
+			next.VolumeDelete.Phase = SegDir
+			return next, true, nil
 		}},
 		{CauseDeleteMarking, base, func(h Head) (Head, bool, error) { return h.MarkDeleting() }},
 		{CauseDeleteDone, func() Head { h := base(); h.State = StateDeleting; return h }, func(h Head) (Head, bool, error) { return h.MarkDeleted() }},

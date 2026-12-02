@@ -201,7 +201,7 @@ var causeByName = map[string]HeadWriteCause{
 	"CauseSnapshotUnchanged": CauseSnapshotUnchanged, "CauseStopAbort": CauseStopAbort,
 	"CauseCleanBegin": CauseCleanBegin, "CauseCleanEnd": CauseCleanEnd, "CauseSnapshotRetire": CauseSnapshotRetire,
 	"CauseSnapshotDelete": CauseSnapshotDelete, "CauseDependentAdd": CauseDependentAdd,
-	"CauseDeleteMarking": CauseDeleteMarking, "CauseDeleteDone": CauseDeleteDone,
+	"CauseDeleteProgress": CauseDeleteProgress, "CauseDeleteMarking": CauseDeleteMarking, "CauseDeleteDone": CauseDeleteDone,
 	"CauseDependentRelease": CauseDependentRelease, "CauseTombstone": CauseTombstone,
 }
 

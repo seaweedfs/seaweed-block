@@ -44,8 +44,9 @@ const (
 	CauseDependentAdd HeadWriteCause = "dependent-add"
 	// CauseDeleteMarking and CauseDeleteDone: a volume delete's two HEAD
 	// states.
-	CauseDeleteMarking HeadWriteCause = "delete-marking"
-	CauseDeleteDone    HeadWriteCause = "delete-done"
+	CauseDeleteMarking  HeadWriteCause = "delete-marking"
+	CauseDeleteDone     HeadWriteCause = "delete-done"
+	CauseDeleteProgress HeadWriteCause = "delete-progress"
 	// CauseDependentRelease: a target's delete, or the operator's release,
 	// removes the target from the source's dependents.
 	CauseDependentRelease HeadWriteCause = "dependent-release"
@@ -60,7 +61,7 @@ var HeadWriteCauses = []HeadWriteCause{
 	CauseCreate, CauseClaim, CauseStartRollbackSnap, CauseStartRollbackClean,
 	CauseSessionBegin, CauseSessionRollback, CauseCommit, CauseSnapshotUnchanged,
 	CauseStopAbort, CauseCleanBegin, CauseCleanEnd, CauseSnapshotRetire,
-	CauseSnapshotDelete, CauseDependentAdd, CauseDeleteMarking, CauseDeleteDone,
+	CauseSnapshotDelete, CauseDependentAdd, CauseDeleteMarking, CauseDeleteDone, CauseDeleteProgress,
 	CauseDependentRelease, CauseTombstone,
 }
 

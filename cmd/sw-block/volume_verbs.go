@@ -36,6 +36,8 @@ const volumeUsage = `usage: sudo sw-block volume start <volume> [flags]
        sudo sw-block volume backup <volume> --name S
        sudo sw-block volume restore <volume> --snapshot S --as <new> [start flags for <new>]
        sudo sw-block volume restore <volume> --snapshot S --as <new> --abort
+       sw-block volume delete <volume> --master M --chunk-filer F [--no-wait-sweep] [--json]
+       sw-block volume sweep <volume>|--all --master M --chunk-filer F [--no-wait-sweep] [--json]
 
 start: an existing volume (in the cluster spec) as the systemd unit
 sw-blockvolume@<volume>: writes /etc/sw-block/volumes/<volume>.env, resolves
@@ -99,6 +101,9 @@ func unitState(ctx context.Context, env verbEnv, unit string) (string, error) {
 func unitStopped(state string) bool { return state == "inactive" || state == "failed" }
 
 func runVolume(args []string, stdout, stderr io.Writer) int {
+	if len(args) > 0 && (args[0] == "delete" || args[0] == "sweep") {
+		return runVolumeCatalogDelete(args[1:], args[0] == "sweep", stdout, stderr)
+	}
 	if len(args) < 2 || !strings.Contains(" start stop backup restore ", " "+args[0]+" ") {
 		fmt.Fprintln(stderr, volumeHelp())
 		return ops.VolumeStatusExitInvalid

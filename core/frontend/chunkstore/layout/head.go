@@ -155,7 +155,8 @@ type Head struct {
 	List *ListCursor `json:",omitempty"`
 	// Lists reserves three further ProducerSeam slots. This binary preserves
 	// them but never publishes or consumes them. Empty is omitted on write.
-	Lists []ListCursor `json:",omitempty"`
+	Lists        []ListCursor          `json:",omitempty"`
+	VolumeDelete *VolumeDeletePosition `json:",omitempty"`
 
 	Gen       uint64
 	VolumeID  VolumeID
@@ -198,20 +199,21 @@ const (
 var ErrHeadNewerVersion = fmt.Errorf("%w: HEAD written by a newer version: use a newer binary", ErrMalformed)
 
 type headDoc struct {
-	Version      int                `json:"version,omitempty"`
-	VolumeID     string             `json:"volume_id"`
-	Epoch        uint64             `json:"epoch"`
-	Holder       string             `json:"holder"`
-	ClaimID      string             `json:"claim_id,omitempty"`
-	Activity     Activity           `json:"activity"`
-	Current      string             `json:"current,omitempty"`
-	Position     uint64             `json:"position"`
-	Snapshots    map[string]snapDoc `json:"snapshots,omitempty"`
-	State        string             `json:"state,omitempty"`
-	CurrentBytes *uint64            `json:"current_bytes,omitempty"`
-	List         *ListCursor        `json:"list,omitempty"`
-	Lists        []ListCursor       `json:"lists,omitempty"`
-	Ext          json.RawMessage    `json:"ext,omitempty"`
+	Version      int                   `json:"version,omitempty"`
+	VolumeID     string                `json:"volume_id"`
+	Epoch        uint64                `json:"epoch"`
+	Holder       string                `json:"holder"`
+	ClaimID      string                `json:"claim_id,omitempty"`
+	Activity     Activity              `json:"activity"`
+	Current      string                `json:"current,omitempty"`
+	Position     uint64                `json:"position"`
+	Snapshots    map[string]snapDoc    `json:"snapshots,omitempty"`
+	State        string                `json:"state,omitempty"`
+	CurrentBytes *uint64               `json:"current_bytes,omitempty"`
+	List         *ListCursor           `json:"list,omitempty"`
+	Lists        []ListCursor          `json:"lists,omitempty"`
+	VolumeDelete *VolumeDeletePosition `json:"volume_delete,omitempty"`
+	Ext          json.RawMessage       `json:"ext,omitempty"`
 }
 
 type snapDoc struct {
@@ -299,7 +301,14 @@ func (h Head) check() error {
 		}
 		refs[c.Ref] = true
 	}
-
+	if h.VolumeDelete != nil {
+		if h.Version != HeadVersion1 {
+			return fmt.Errorf("%w: legacy HEAD carries volume-delete progress", ErrMalformed)
+		}
+		if err := h.VolumeDelete.check(h.State); err != nil {
+			return err
+		}
+	}
 	if h.List != nil {
 		if h.Version != HeadVersion1 {
 			return fmt.Errorf("%w: legacy HEAD carries a list", ErrMalformed)
@@ -414,7 +423,7 @@ func (h Head) Encode() ([]byte, error) {
 	if err := h.check(); err != nil {
 		return nil, err
 	}
-	d := headDoc{Lists: h.Lists, List: h.List, Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
+	d := headDoc{VolumeDelete: h.VolumeDelete, List: h.List, Lists: h.Lists, Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
 	if h.Current != nil {
 		d.Current = h.Current.String()
 	}
@@ -473,14 +482,17 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if err := dec.Decode(&d); err != nil {
 		return Head{}, fmt.Errorf("%w: HEAD: %v", ErrMalformed, err)
 	}
-	if d.Version == 0 && (d.Lists != nil || d.List != nil || d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
+	if d.Version == 0 && (d.VolumeDelete != nil || d.List != nil || d.Lists != nil || d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
 		return Head{}, fmt.Errorf("%w: HEAD of the v1.0 format carries v1.1 fields", ErrMalformed)
 	}
 	vid, err := ParseVolumeID(d.VolumeID)
 	if err != nil {
 		return Head{}, err
 	}
-	h := Head{Lists: d.Lists, List: d.List, Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
+	h := Head{VolumeDelete: d.VolumeDelete, List: d.List, Lists: d.Lists, Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
+	if h.VolumeDelete != nil && h.VolumeDelete.Generation > gen {
+		return Head{}, fmt.Errorf("%w: future volume-delete identity", ErrMalformed)
+	}
 	if d.Current != "" {
 		rn, err := ParseRootName(d.Current)
 		if err != nil {
@@ -598,6 +610,10 @@ func (h Head) Begin(me HolderID, session string) (next Head, changed bool, err e
 
 func (h Head) clone() Head {
 	c := h
+	if h.VolumeDelete != nil {
+		p := *h.VolumeDelete
+		c.VolumeDelete = &p
+	}
 	if h.List != nil {
 		c.List = h.List.clone()
 	}

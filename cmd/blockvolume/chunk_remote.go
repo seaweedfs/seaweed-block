@@ -27,7 +27,7 @@ const (
 	// named snapshots are set by --chunk-snapshot-schedule.
 	defaultChunkCaptureInterval     = 0
 	defaultChunkMaintenanceInterval = time.Hour
-	defaultChunkCutTimeout          = 5 * time.Minute
+	defaultChunkCutTimeout          = durable.DefaultChunkCutTimeout
 	defaultChunkMaintenanceTimeout  = time.Minute
 	// The holder's cleaning (removal of chunks no root names) is on by
 	// default; --chunk-maintenance-gc=false turns it off.

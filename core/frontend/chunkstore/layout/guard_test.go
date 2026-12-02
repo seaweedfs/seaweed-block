@@ -146,9 +146,17 @@ func guardFindings(code map[string]map[string]bool, decl, tests map[string]bool)
 	if got := owners(code["CreateVolumeRecord"]); !reflect.DeepEqual(got, []string{"createVolume"}) {
 		bad = append(bad, "CreateVolumeRecord used by "+strings.Join(got, ", ")+"; want only createVolume")
 	}
+	for _, fn := range owners(code["persistDeleteProgress"]) {
+		if fn != "DeleteVolumePage" {
+			bad = append(bad, fn+" uses persistDeleteProgress outside the ordered page executor")
+		}
+	}
 	var runs []string
 	for _, fn := range owners(code["runTransition"]) {
 		x, ok := strings.CutPrefix(fn, "Run")
+		if fn == "persistDeleteProgress" {
+			x, ok = "DeletePageProgress", true
+		}
 		if !ok {
 			bad = append(bad, fn+" uses runTransition; transitions are exported Run functions")
 			continue
@@ -203,7 +211,7 @@ func guardFindings(code map[string]map[string]bool, decl, tests map[string]bool)
 		}
 	}
 	for _, fn := range owners(code["RunReleaseDependent"]) {
-		if fn != "DeleteVolume" && fn != "OperatorReleaseDependent" {
+		if fn != "DeleteVolume" && fn != "DeleteVolumePage" && fn != "OperatorReleaseDependent" {
 			bad = append(bad, fn+" uses RunReleaseDependent: only DeleteVolume (target deleting) and OperatorReleaseDependent (target checked) release")
 		}
 	}
@@ -216,7 +224,7 @@ func guardFindings(code map[string]map[string]bool, decl, tests map[string]bool)
 		}
 		if strings.HasPrefix(name, "Delete") || strings.HasPrefix(name, "Remove") {
 			for _, fn := range owners(by) {
-				if fn != "Cleaner.removePlanned" && fn != "DeleteVolume" {
+				if fn != "Cleaner.removePlanned" && fn != "DeleteVolume" && fn != "DeleteVolumePage" {
 					bad = append(bad, fn+" uses "+name+": only Cleaner.removePlanned (mark-gated) and DeleteVolume (after HEAD deleting and the dependents released) remove")
 				}
 			}
@@ -341,7 +349,9 @@ func removerOrderFindings(t *testing.T, srcs map[string]string) []string {
 // deleteOrderFindings checks DeleteVolume's order in the sources: among its
 // top-level statements, the first use of each step comes after the
 // previous step's: Reserve, RunMarkDeleting, RunReleaseDependent,
-// DeleteOfVolume, RunMarkDeleted.
+// DeleteOfVolume, RunMarkDeleted. The bounded page executor instead ends
+// with its final persistDeleteProgress after effects. Its earlier waiting
+// branch only opens a new pass and performs no effects.
 func deleteOrderFindings(t *testing.T, srcs map[string]string) []string {
 	t.Helper()
 	steps := []string{"Reserve", "RunMarkDeleting", "RunReleaseDependent", "DeleteOfVolume", "RunMarkDeleted"}
@@ -353,8 +363,12 @@ func deleteOrderFindings(t *testing.T, srcs map[string]string) []string {
 		}
 		for _, d := range file.Decls {
 			fn, ok := d.(*ast.FuncDecl)
-			if !ok || fn.Body == nil || fn.Name.Name != "DeleteVolume" {
+			if !ok || fn.Body == nil || (fn.Name.Name != "DeleteVolume" && fn.Name.Name != "DeleteVolumePage") {
 				continue
+			}
+			steps := steps
+			if fn.Name.Name == "DeleteVolumePage" {
+				steps = []string{"Reserve", "RunMarkDeleting", "RunReleaseDependent", "DeleteOfVolume", "persistDeleteProgress"}
 			}
 			first := map[string]int{}
 			for i, st := range fn.Body.List {
@@ -366,7 +380,7 @@ func deleteOrderFindings(t *testing.T, srcs map[string]string) []string {
 					case *ast.Ident:
 						name = x.Name
 					}
-					if _, seen := first[name]; !seen && name != "" {
+					if _, seen := first[name]; name != "" && (!seen || fn.Name.Name == "DeleteVolumePage" && name == "persistDeleteProgress") {
 						first[name] = i
 					}
 					return true
@@ -443,13 +457,14 @@ func TestGuard_Controls(t *testing.T) {
 	update := st.UpdateHead
 	return update(ctx, h.Gen, h)
 }`, want: "UpdateHead used by"},
-		"method expression":        {src: `func w(ctx context.Context, st HeadStore, h Head) error { return HeadStore.UpdateHead(st, ctx, h.Gen, h) }`, want: "UpdateHead used by"},
-		"package-level var":        {src: `var w = HeadStore.UpdateHead`, want: "UpdateHead used by"},
-		"package-level func lit":   {src: `var w = func(ctx context.Context, st HeadStore, h Head) error { return st.UpdateHead(ctx, h.Gen, h, CauseCommit) }`, want: "UpdateHead used by"},
-		"inline interface":         {src: `func w(st HeadStore) { var u interface{ UpdateHead(context.Context, uint64, Head, CauseCommit) error } = st; _ = u }`, want: "UpdateHead used by"},
-		"runTransition alias":      {src: `func w(ctx context.Context, st HeadStore) { f := runTransition; _, _ = f(ctx, st, nil) }`, want: "uses runTransition; transitions are exported"},
-		"untested transition":      {src: `func RunZz(ctx context.Context, st HeadStore) (Head, error) { return runTransition(ctx, st, nil) }`, want: "has no TestZz_Closure"},
-		"lease wait outside claim": {src: `func w(ctx context.Context, l LeaseWait) error { return l.OldLeaseEnded(ctx, 1) }`, want: "only RunClaim claims"},
+		"method expression":            {src: `func w(ctx context.Context, st HeadStore, h Head) error { return HeadStore.UpdateHead(st, ctx, h.Gen, h) }`, want: "UpdateHead used by"},
+		"package-level var":            {src: `var w = HeadStore.UpdateHead`, want: "UpdateHead used by"},
+		"package-level func lit":       {src: `var w = func(ctx context.Context, st HeadStore, h Head) error { return st.UpdateHead(ctx, h.Gen, h, CauseCommit) }`, want: "UpdateHead used by"},
+		"inline interface":             {src: `func w(st HeadStore) { var u interface{ UpdateHead(context.Context, uint64, Head, CauseCommit) error } = st; _ = u }`, want: "UpdateHead used by"},
+		"page cursor outside executor": {src: `func w() { _, _ = persistDeleteProgress(ctx, st, state, before, state, next) }`, want: "outside the ordered page executor"},
+		"runTransition alias":          {src: `func w(ctx context.Context, st HeadStore) { f := runTransition; _, _ = f(ctx, st, nil) }`, want: "uses runTransition; transitions are exported"},
+		"untested transition":          {src: `func RunZz(ctx context.Context, st HeadStore) (Head, error) { return runTransition(ctx, st, nil) }`, want: "has no TestZz_Closure"},
+		"lease wait outside claim":     {src: `func w(ctx context.Context, l LeaseWait) error { return l.OldLeaseEnded(ctx, 1) }`, want: "only RunClaim claims"},
 		"remover outside RemoveUnreachable": {src: `type p interface{ DeleteObject(context.Context, string) error }
 func w(ctx context.Context, x p) error { return x.DeleteObject(ctx, "o") }`, want: "only Cleaner.removePlanned (mark-gated) and DeleteVolume"},
 		"claim without lease wait": {src: `func RunClaim(ctx context.Context, st HeadStore, lease LeaseWait, me HolderID) (Head, error) {

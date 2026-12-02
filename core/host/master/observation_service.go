@@ -13,7 +13,9 @@ import (
 
 func (s *services) GetClusterStatus(ctx context.Context, req *control.GetClusterStatusRequest) (*control.ClusterStatusResponse, error) {
 	cluster := s.host.ObservationSnapshot(time.Now().UTC())
-	return clusterEvidenceToWire(cluster), nil
+	out := clusterEvidenceToWire(cluster)
+	out.FormatLevel = s.host.formatLevel()
+	return out, nil
 }
 
 func (s *services) ListVolumes(ctx context.Context, req *control.ListVolumesRequest) (*control.ListVolumesResponse, error) {

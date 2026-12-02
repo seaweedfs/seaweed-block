@@ -1062,3 +1062,40 @@ start retries. Closing the filer client cancels and joins this background task.
 An undeletable leftover cannot add a sweep delay to later starts. This is an
 admission check, not an ongoing fence against later filer
 configuration changes.
+
+### Resuming an offline volume delete
+
+After cluster format finalization, `sw-block volume delete V --master M
+--chunk-filer F` reserves deletion, confirms no holder lease, and deletes in
+bounded pages. It reports `deleted` as soon as that state is durable, then
+stays in the foreground through scheduled resweeps until `swept`. Add
+`--no-wait-sweep` to return with `sweep_pending`; later `volume delete V` or
+`volume sweep V` resumes the persisted cursor. `volume sweep --all` resumes
+only volumes already carrying pending delete progress; it never starts a
+live volume's deletion. These offline commands need master/filer credentials,
+not a local systemd unit. The existing `ops chunk show` status adds
+`sweep_pending` for such a volume.
+
+The resweep window starts at the no-live-lease observation. Its default is
+20 minutes, derived as twice the longest holder request bound: scheduled
+snapshots allow twice ChunkCutTimeout (five minutes by default). The foreground
+wait is up to 20 minutes after deleted, plus the final bounded pass;
+--no-wait-sweep returns at once. Set --holder-cut-timeout,
+--holder-cut-interval and --holder-metadata-timeout to any larger actual
+last-holder bounds before first admission. The admitted policy is durable;
+a retry does not reset it. Metadata writes use their RPC/context bound, not
+the HTTP payload timeout. A final pass must start after the window closes and
+finish successfully. Later arrivals belong to the report-only orphan scan;
+`swept` is not a store fence or terminal-delete guarantee.
+
+Exit 0 means swept, or a deliberately pending sweep with --no-wait-sweep;
+SIGINT/SIGTERM returns 75 and the same command resumes it. Other errors exit
+1. `--json` prints one final JSON array of volume/state/sweep_pending records;
+progress, including durable deleted, is on stderr. Without --json, durable
+deleted is also printed on stdout before the final state. A hard process kill
+cannot print an exit answer but leaves the same persisted cursor.
+
+The CLI reads `ClusterEvidenceService.GetClusterStatus.format_level` from the
+master to authorize a version-1 HEAD upgrade. An old master omitting this
+additive fact supplies level 0, so an upgrade is refused before reservation.
+It is the master's finalized durable format level, not a CLI override.

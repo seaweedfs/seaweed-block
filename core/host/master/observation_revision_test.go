@@ -20,3 +20,14 @@ func TestGetClusterStatusReportsBuildRevision(t *testing.T) {
 		t.Fatalf("master product_revision=%q; --version revision=%q", resp.GetProductRevision(), want)
 	}
 }
+
+func TestGetClusterStatusReportsFinalizedFormatLevel(t *testing.T) {
+	h := &Host{}
+	for _, level := range []uint32{0, 1} {
+		h.format.v.Store(level)
+		resp, err := newServices(h).GetClusterStatus(context.Background(), &control.GetClusterStatusRequest{})
+		if err != nil || resp.GetFormatLevel() != level {
+			t.Fatalf("level=%d response=%v err=%v", level, resp, err)
+		}
+	}
+}
