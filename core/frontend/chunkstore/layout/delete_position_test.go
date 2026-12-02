@@ -21,6 +21,31 @@ func TestVolumeDeletePositionGolden(t *testing.T) {
 	}
 }
 
+// The lease-end observation precedes the initial sweep. A slow initial pass
+// must not move the window origin to the later durable "deleted" answer.
+func TestVolumeDeletePositionCarriesLeaseEndBeforeTheInitialSweep(t *testing.T) {
+	id, _ := ParseVolumeID("00112233445566778899aabbccddeeff")
+	raw := strings.Replace(deletePositionGolden, `"state":"deleted"`, `"state":"deleting"`, 1)
+	raw = strings.Replace(raw, `"phase":"waiting","pass":1`, `"phase":"root","pass":0`, 1)
+	raw = strings.Replace(raw, `,"next_resweep_ns":105`, "", 1)
+	h, err := DecodeHead([]byte(raw), 9, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.VolumeDelete.ResweepStartNs != 100 || h.VolumeDelete.ResweepUntilNs != 120 {
+		t.Fatal("initial pass did not retain the lease-end observation")
+	}
+	for _, bad := range []string{
+		strings.Replace(raw, `"resweep_start_ns":100`, `"resweep_start_ns":0`, 1),
+		strings.Replace(raw, `"resweep_until_ns":120`, `"resweep_until_ns":119`, 1),
+		strings.Replace(raw, `"pass":0`, `"pass":1`, 1),
+	} {
+		if _, err := DecodeHead([]byte(bad), 9, id); !errors.Is(err, ErrMalformed) {
+			t.Fatalf("invalid initial-pass lease window accepted: %s: %v", bad, err)
+		}
+	}
+}
+
 func TestVolumeDeletePositionRejectsUntrustedProgress(t *testing.T) {
 	id, _ := ParseVolumeID("00112233445566778899aabbccddeeff")
 	for name, raw := range map[string]string{

@@ -247,9 +247,9 @@ the dropped references' list in the same HEAD write that drops them; it retries
 after a consumer frees capacity. The current format has one `Head.List` slot.
 
 These are activation requirements for the next wiring slice, not behavior
-enabled by this Draft. QueueCap and VolDelSweep must pass their model runs
-before queue admission, durable volume-delete position or scheduled late
-resweep is wired. The current volume-delete implementation still re-lists
+enabled by this Draft. QueueCap and VolDelSweep have passed their model runs. The additional
+lease-end window-origin row is required before scheduled late resweep
+is activated. The current volume-delete implementation still re-lists
 when retried and has no persisted resweep phase.
 
 The dormant version-1 HEAD field `volume_delete` is distinct from a snapshot
@@ -261,8 +261,11 @@ zero generation, a live-volume cursor, unknown phases and cross-phase paths
 are malformed. A `pool/<shard>/` position means that shard is not yet examined.
 
 `request_bound_ns` and `interval_ns` record the admitted policy, not defaults
-guessed by the decoder. After the initial pass, `resweep_start_ns`,
-`resweep_until_ns` and (in `waiting`) `next_resweep_ns` are Unix nanoseconds;
+guessed by the decoder. `resweep_start_ns` is the moment the last holder
+lease is known ended, persisted with `resweep_until_ns` before the initial
+sweep. Neither an interrupted initial pass nor the later durable `deleted`
+answer resets that origin. These fields and (in `waiting`) `next_resweep_ns`
+are Unix nanoseconds;
 the window must be at least twice the positive request bound, with overflow
 refused. `waiting` and `swept` require a deleted HEAD and at least one completed
 pass. A resweep which is due at the window's end still has to finish its pass
@@ -289,3 +292,25 @@ are 114452, 1119764, 1119764 and 1119764. Root bytes remain the separate
 size-dependent term: 126, 225, 2700 and 10422. The by-change segment index
 and two-level root are deferred; these measurements do not remove the
 compatibility full sweep's namespace cost.
+
+### Offline executor contract (activation pending)
+
+The CLI owns deletion and scheduled resweeps; there is no new service.
+`volume delete` reports durable `deleted`, then by default remains in the
+foreground executing scheduled passes until `swept`. `--no-wait-sweep`
+returns at that first answer with durable `sweep_pending`. A later delete
+of the same full volume identity, or `volume sweep [--all]`, resumes its
+persisted cursor; status lists pending sweeps.
+
+The admitted window is max(2 times the holder cut interval, 2 times the
+longest metadata RPC timeout), ten minutes by default, measured from the
+lease-end observation. The executor must admit the actual configured bounds,
+not infer a metadata RPC bound from the HTTP data-upload timeout. Completed
+passes advance the durable position; elapsed time by itself cannot do so.
+
+Exit 0 means swept, or sweep_pending when explicitly requested with
+--no-wait-sweep. Interruption is exit 75 and resumable; other errors are exit 1.
+The JSON answer carries the same state. Objects arriving after swept belong
+to the report-only orphan scan. This paragraph records the required CLI
+contract; these CLI entry points and their status projection are not yet
+implemented by this Draft.

@@ -9,6 +9,8 @@ import (
 // VolumeDeletePosition belongs to the enclosing full VolumeID. Generation
 // identifies the first deleting HEAD write; Pass prevents an old cursor
 // matching a later resweep. Swept is non-terminal: late orphans can remain.
+// ResweepStartNs is the time no live holder lease was observed, persisted
+// before the initial sweep, never the later time "deleted" was recorded.
 type VolumeDeletePosition struct {
 	Generation     uint64 `json:"generation"`
 	Phase          string `json:"phase"`
@@ -46,12 +48,15 @@ func (p VolumeDeletePosition) check(state string) error {
 	default:
 		return bad()
 	}
+	if p.ResweepStartNs <= 0 || p.ResweepStartNs > math.MaxInt64-2*p.RequestBoundNs || p.ResweepUntilNs < p.ResweepStartNs+2*p.RequestBoundNs {
+		return bad()
+	}
 	if state == StateDeleting {
-		if p.Pass != 0 || p.ResweepStartNs != 0 || p.ResweepUntilNs != 0 {
+		if p.Pass != 0 {
 			return bad()
 		}
 	} else {
-		if p.Pass == 0 || p.ResweepStartNs <= 0 || p.ResweepStartNs > math.MaxInt64-2*p.RequestBoundNs || p.ResweepUntilNs < p.ResweepStartNs+2*p.RequestBoundNs {
+		if p.Pass == 0 {
 			return bad()
 		}
 		if p.Phase == SweepPhaseWaiting {
