@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"path"
 	"strings"
 	"sync"
@@ -11,6 +13,50 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 )
+
+// runVerifyBounded runs verify and fails the test if it has not returned
+// within bound: a held path is ended by the test itself, not only measured
+// after it returned.
+func runVerifyBounded(t *testing.T, bound time.Duration, args ...string) (int, string, string) {
+	t.Helper()
+	type result struct {
+		code      int
+		out, errs string
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, out, errs := runChunk(append([]string{"verify"}, args...)...)
+		done <- result{code, out, errs}
+	}()
+	select {
+	case r := <-done:
+		return r.code, r.out, r.errs
+	case <-time.After(bound):
+		t.Fatalf("verify %v did not return within %s", args, bound)
+		return 0, "", ""
+	}
+}
+
+// verifyAnswer is verify's incomplete answer: the error body and the partial
+// result.
+type verifyAnswer struct {
+	Code      string `json:"code"`
+	Message   string `json:"message"`
+	Retryable bool   `json:"retryable"`
+	Verify    struct {
+		Complete   bool
+		Incomplete string
+	} `json:"verify"`
+}
+
+func decodeVerifyAnswer(t *testing.T, out string) verifyAnswer {
+	t.Helper()
+	var a verifyAnswer
+	if err := json.Unmarshal([]byte(out), &a); err != nil {
+		t.Fatalf("stdout is not a verify answer: %q (%v)", out, err)
+	}
+	return a
+}
 
 // slowStore answers every lookup after delay (a filer slower than the pass
 // is long, never silent), and holds a lookup of stall until its context
@@ -68,13 +114,10 @@ func TestOpsChunk_VerifyStopsAfterAWindowWithoutProgress(t *testing.T) {
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
 		return store, func() error { return nil }, nil
 	}
-	start := time.Now()
-	code, out, errs := runChunk("verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888", "--depth", "data", "--timeout", "200ms")
-	if took := time.Since(start); took > 5*time.Second {
-		t.Fatalf("a silent read held verify for %s past its 200ms window", took)
-	}
-	if code != chunkExitFailed || !strings.Contains(out+errs, "no object read completed") {
-		t.Fatalf("a silent pass: exit %d, out %q, err %q; want incomplete with the no-progress cause", code, out, errs)
+	code, out, errs := runVerifyBounded(t, 5*time.Second, "--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888", "--depth", "data", "--timeout", "200ms")
+	a := decodeVerifyAnswer(t, out)
+	if code != chunkExitFailed || a.Verify.Complete || a.Code != chunkstore.CodeDeadlineExceeded || !a.Retryable || !strings.Contains(a.Message, "no object read completed") {
+		t.Fatalf("a silent pass: exit %d, answer %+v, err %q; want incomplete, retryable deadline_exceeded naming the no-progress cause", code, a, errs)
 	}
 }
 
@@ -85,9 +128,10 @@ func TestOpsChunk_VerifyDeadlineBoundsAProgressingPass(t *testing.T) {
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) {
 		return store, func() error { return nil }, nil
 	}
-	code, out, errs := runChunk("verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888", "--timeout", "10s", "--deadline", "100ms")
-	if code != chunkExitFailed || !strings.Contains(out+errs, "--deadline 100ms reached") {
-		t.Fatalf("a progressing pass past its --deadline: exit %d, out %q, err %q; want incomplete naming the deadline", code, out, errs)
+	code, out, errs := runVerifyBounded(t, 5*time.Second, "--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888", "--timeout", "10s", "--deadline", "100ms")
+	a := decodeVerifyAnswer(t, out)
+	if code != chunkExitFailed || a.Verify.Complete || a.Code != chunkstore.CodeDeadlineExceeded || !a.Retryable || !strings.Contains(a.Message, "--deadline 100ms reached") {
+		t.Fatalf("a progressing pass past its --deadline: exit %d, answer %+v, err %q; want incomplete, retryable deadline_exceeded naming the deadline", code, a, errs)
 	}
 	if code, _, _ := runChunk("verify", "--volume", "v1", "--chunk-filer", "filer:18888", "--deadline", "-1s"); code != 2 {
 		t.Fatalf("a negative --deadline: exit %d, want usage (2)", code)
@@ -171,13 +215,23 @@ func TestOpsChunk_VerifySilentScanOrConfirmationNamesTheCause(t *testing.T) {
 			mem, _ := verifyCLIFixture(t)
 			s.manifestFixtureFiler = mem
 			withListStore(t, s)
-			start := time.Now()
-			code, out, errs := runChunk("verify", "--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888", "--orphans", "--timeout", "200ms")
-			if took := time.Since(start); took > 5*time.Second {
-				t.Fatalf("a silent %s held verify for %s past its 200ms window", name, took)
+			code, out, errs := runVerifyBounded(t, 5*time.Second, "--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888", "--orphans", "--timeout", "200ms")
+			if code != chunkExitFailed {
+				t.Fatalf("a silent %s: exit %d, out %q, err %q; want incomplete (1)", name, code, out, errs)
 			}
-			if code != chunkExitFailed || !strings.Contains(out+errs, "no object read completed") {
-				t.Fatalf("a silent %s: exit %d, out %q, err %q; want incomplete with the no-progress cause", name, code, out, errs)
+			a := decodeVerifyAnswer(t, out)
+			why := a.Message
+			if a.Code == "" { // the final confirmation answers its partial result
+				res := decodeVerify(t, out)
+				if res.Complete {
+					t.Fatalf("a silent %s: a complete result %+v", name, res)
+				}
+				why = res.Incomplete
+			} else if a.Verify.Complete || a.Code != chunkstore.CodeDeadlineExceeded || !a.Retryable {
+				t.Fatalf("a silent %s: answer %+v; want incomplete, retryable deadline_exceeded", name, a)
+			}
+			if !strings.Contains(why, "no object read completed") {
+				t.Fatalf("a silent %s: incomplete reason %q does not name the no-progress cause", name, why)
 			}
 		})
 	}
@@ -194,12 +248,48 @@ func TestOpsChunk_VerifyDeadlineBoundsTheStartCheck(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}
-	start := time.Now()
-	code, out, errs := runChunk("verify", "--volume", "v1", "--chunk-filer", "filer:18888", "--timeout", "1m", "--deadline", "200ms")
-	if took := time.Since(start); took > 5*time.Second {
-		t.Fatalf("a stalled start check held verify %s past its 200ms --deadline", took)
+	code, out, errs := runVerifyBounded(t, 5*time.Second, "--volume", "v1", "--chunk-filer", "filer:18888", "--timeout", "1m", "--deadline", "200ms")
+	a := decodeVerifyAnswer(t, out)
+	if code == 0 || !a.Retryable || !strings.Contains(a.Message, "--deadline 200ms reached") {
+		t.Fatalf("a stalled start check past --deadline: exit %d, answer %+v, err %q; want a retryable refusal naming the deadline", code, a, errs)
 	}
-	if code == 0 || !strings.Contains(out+errs, "--deadline 200ms reached") {
-		t.Fatalf("a stalled start check past --deadline: exit %d, out %q, err %q; want a refusal naming the deadline", code, out, errs)
+}
+
+// The window's boundary, on a fake clock: a read just inside the window
+// renews it; a read just past it, before any ticker check, expires it
+// instead (it is never renewed) and the pass is cancelled with the
+// no-progress cause.
+func TestVerifyWatchRenewsOnlyInsideTheWindow(t *testing.T) {
+	base := time.Now()
+	for _, tc := range []struct {
+		name    string
+		at      time.Duration
+		expired bool
+	}{{"inside", 99 * time.Millisecond, false}, {"past", 101 * time.Millisecond, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := base
+			var cause error
+			w := newVerifyWatch(100*time.Millisecond, func() time.Time { return now }, func(c error) { cause = c })
+			now = base.Add(tc.at)
+			w.renew()
+			if got := cause != nil; got != tc.expired || w.expired != tc.expired {
+				t.Fatalf("a read at %s: expired %v, cancelled %v (%v); want %v", tc.at, w.expired, got, cause, tc.expired)
+			}
+			if tc.expired {
+				if !errors.Is(cause, errVerifyStalled) {
+					t.Fatalf("cancel cause %v, want errVerifyStalled", cause)
+				}
+				now = base.Add(tc.at + 10*time.Millisecond)
+				w.renew()
+				if !w.check() {
+					t.Fatal("an expired window was renewed by a later read")
+				}
+				return
+			}
+			now = base.Add(tc.at + 99*time.Millisecond) // within the renewed window
+			if w.check() {
+				t.Fatal("a window renewed inside it expired before its new end")
+			}
+		})
 	}
 }

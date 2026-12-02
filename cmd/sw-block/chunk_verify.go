@@ -91,7 +91,7 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	defer cancel(nil)
 	if deadline > 0 {
 		var stopDeadline context.CancelFunc
-		ctx, stopDeadline = context.WithTimeoutCause(ctx, deadline, fmt.Errorf("verify: --deadline %s reached", deadline))
+		ctx, stopDeadline = context.WithTimeoutCause(ctx, deadline, fmt.Errorf("verify: --deadline %s reached: %w", deadline, context.DeadlineExceeded))
 		defer stopDeadline()
 	}
 	progress := watchVerifyProgress(ctx, timeout, cancel)
@@ -100,7 +100,7 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	withCause := func(err error) error {
 		if ctx.Err() != nil {
 			if c := context.Cause(ctx); c != nil && !errors.Is(err, c) {
-				return fmt.Errorf("%w (%v)", err, c)
+				return fmt.Errorf("%w (%w)", err, c)
 			}
 		}
 		return err
@@ -154,17 +154,69 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	return ops.VolumeStatusExitOK
 }
 
+// errVerifyStalled is the cause of a verify pass ended by its no-progress
+// window: a transient failure, answered like a deadline.
+var errVerifyStalled = errors.New("verify: no object read completed within the --timeout no-progress window")
+
+// verifyWatch is a pass's no-progress window. Renewal and expiry are decided
+// under one lock on the clock's (monotonic) time: whichever of a read's
+// renewal or the ticker's check comes first after the window elapsed expires
+// it, so an elapsed window is never renewed.
+type verifyWatch struct {
+	mu      sync.Mutex
+	window  time.Duration
+	now     func() time.Time
+	last    time.Time
+	expired bool
+	cancel  context.CancelCauseFunc
+}
+
+func newVerifyWatch(window time.Duration, now func() time.Time, cancel context.CancelCauseFunc) *verifyWatch {
+	return &verifyWatch{window: window, now: now, last: now(), cancel: cancel}
+}
+
+// expireLocked expires the window once it has elapsed; it reports whether
+// the window is expired.
+func (w *verifyWatch) expireLocked() bool {
+	if !w.expired && w.now().Sub(w.last) >= w.window {
+		w.expired = true
+	}
+	return w.expired
+}
+
+// renew records a completed read, unless the window has already elapsed.
+func (w *verifyWatch) renew() {
+	w.mu.Lock()
+	expired := w.expireLocked()
+	if !expired {
+		w.last = w.now()
+	}
+	w.mu.Unlock()
+	if expired {
+		w.fire()
+	}
+}
+
+// check expires an elapsed window; it reports whether the window expired.
+func (w *verifyWatch) check() bool {
+	w.mu.Lock()
+	expired := w.expireLocked()
+	w.mu.Unlock()
+	if expired {
+		w.fire()
+	}
+	return expired
+}
+
+func (w *verifyWatch) fire() {
+	w.cancel(fmt.Errorf("%w (%s)", errVerifyStalled, w.window))
+}
+
 // watchVerifyProgress returns the progress callback of a verify pass and
-// cancels ctx (cause: no progress) once window passes without a call; the
-// pass start counts as progress. Renewal and expiry are decided under one
-// lock on monotonic time: once the window has expired, a later read renews
-// nothing. It stops when ctx ends.
+// cancels ctx (cause errVerifyStalled) once its window elapses without a
+// call; the pass start counts as progress. It stops when ctx ends.
 func watchVerifyProgress(ctx context.Context, window time.Duration, cancel context.CancelCauseFunc) func() {
-	var (
-		mu      sync.Mutex
-		last    = time.Now()
-		expired bool
-	)
+	w := newVerifyWatch(window, time.Now, cancel)
 	every := min(max(window/4, time.Millisecond), time.Second)
 	go func() {
 		tick := time.NewTicker(every)
@@ -175,22 +227,12 @@ func watchVerifyProgress(ctx context.Context, window time.Duration, cancel conte
 				return
 			case <-tick.C:
 			}
-			mu.Lock()
-			expired = time.Since(last) >= window
-			mu.Unlock()
-			if expired {
-				cancel(fmt.Errorf("verify: no object read completed for %s (--timeout, the no-progress window)", window))
+			if w.check() {
 				return
 			}
 		}
 	}()
-	return func() {
-		mu.Lock()
-		if !expired {
-			last = time.Now()
-		}
-		mu.Unlock()
-	}
+	return w.renew
 }
 
 // verifyJSON is the result as one JSON object whose findings array holds
@@ -235,7 +277,7 @@ func verifyIncomplete(res layout.VerifyResult, err error, stdout, stderr io.Writ
 		Verify layout.VerifyResult `json:"verify"`
 	}{Verify: res}
 	body.Code, body.Message = codeInternalCLI, err.Error()
-	if errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled) {
 		body.Code, body.Retryable = chunkstore.CodeDeadlineExceeded, true
 	}
 	fmt.Fprintf(stderr, "sw-block ops chunk verify: %s: %s (incomplete)\n", body.Code, body.Message)
