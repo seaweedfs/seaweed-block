@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -146,4 +147,36 @@ func TestMaintenanceProgressStateDoesNotAllocatePerObject(t *testing.T) {
 	if cap > small+32 {
 		t.Fatalf("progress allocates with object count: small %.0f cap %.0f", small, cap)
 	}
+}
+
+type maintenanceFenceAfterAdmission struct {
+	maintenanceStubLayer
+	fenced atomic.Bool
+}
+
+func (l *maintenanceFenceAfterAdmission) Fenced() bool { return l.fenced.Load() }
+func TestMaintenanceFenceWithNilSettlementDoesNotCountSuccess(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		layer := &maintenanceFenceAfterAdmission{}
+		slot := &maintenanceSlot{}
+		p := &DurableProvider{volumes: map[string]*volHandle{"v1": {chunk: layer, maintenance: slot}}, cfg: ProviderConfig{
+			ChunkMaintenanceInterval: time.Hour, ChunkMaintenanceTimeout: time.Minute,
+			ChunkMaintenance: func(ctx context.Context, _ string) error { layer.fenced.Store(true); <-ctx.Done(); return nil },
+		}}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		kick := make(chan struct{}, 1)
+		go func() {
+			defer close(done)
+			p.chunkMaintenanceLoop(ctx, "v1", layer, func() bool { return true }, kick, nil)
+		}()
+		defer func() { cancel(); <-done }()
+		kick <- struct{}{}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		got := slot.status()
+		if got.PassesOK != 0 || got.InProgress || got.LastPass == nil || got.LastPass.Error != context.Canceled.Error() {
+			t.Fatalf("fenced nil settlement reported success: %+v", got)
+		}
+	})
 }

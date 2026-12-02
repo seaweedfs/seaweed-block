@@ -256,7 +256,7 @@ func assignErr(prefix string, err error) error {
 // auto-compress only fires for types it is sure about; octet-stream is
 // cleared to "" first, storage/needle/needle_parse_upload.go:116-119).
 func (c *SWFS) Put(ctx context.Context, data []byte) (string, error) {
-	return maintenanceCall(ctx, func(ctx context.Context) (string, error) {
+	return maintenanceMutation(ctx, func(ctx context.Context) (string, error) {
 		ar, err := c.fc.AssignVolume(ctx, &filerpb.AssignVolumeRequest{
 			Count:            1,
 			Collection:       c.cfg.Collection,

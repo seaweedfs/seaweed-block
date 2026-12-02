@@ -531,7 +531,7 @@ func (s maintenanceOrderedTags) Stat(ctx context.Context, rel string) (ObjectMet
 	return s.ObjectStore.Stat(ctx, rel)
 }
 
-func TestMaintenanceTagFrontierWaitsForCompletedPrefix(t *testing.T) {
+func TestMaintenanceTagPositionCountsCompletedWorkOnly(t *testing.T) {
 	for _, failed := range []bool{false, true} {
 		synctest.Test(t, func(t *testing.T) {
 			s, _, p := chainFixture(t)
@@ -555,23 +555,28 @@ func TestMaintenanceTagFrontierWaitsForCompletedPrefix(t *testing.T) {
 			go func() { defer close(done); _, _ = cleaner.Page(ctx, ListDir, 0, []string{ref.Hash, other.Hash}) }()
 			<-second
 			synctest.Wait()
-			if len(reports) != 0 {
-				t.Error("out-of-order completion skipped unfinished prefix")
+			select {
+			case got := <-reports:
+				if got[3] != 1 || got[4] != 1 {
+					t.Errorf("completed later job not counted once: %v", got)
+				}
+			default:
+				t.Error("pending earlier job hid completed work")
 			}
 			close(release)
 			<-done
 			if failed {
 				if len(reports) != 0 {
-					t.Fatal("failed prefix earned progress")
+					t.Fatal("failed job earned progress")
 				}
 			} else {
 				select {
 				case got := <-reports:
 					if got[3] != 1 || got[4] != 2 {
-						t.Fatalf("frontier=%v", got)
+						t.Fatalf("completed position=%v", got)
 					}
 				default:
-					t.Fatal("completed prefix not reported")
+					t.Fatal("completed job not reported")
 				}
 			}
 		})

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 )
 
 // Cleaner is one clean(session)'s removal plan. Tags are read before each
@@ -108,14 +109,12 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		meta  ObjectMeta
 		found bool
 		err   error
-		done  bool
 	}
 	tags := make([]tag, len(rels))
 	// Bounded parallel tag reads finish before HEAD is read. Their original order
 	// determines the first error, independent of completion order.
 	var wg sync.WaitGroup
-	var progressMu sync.Mutex
-	frontier := 0
+	var completed atomic.Uint64
 	trackProgress := HasMaintenanceProgress(ctx)
 	jobs := make(chan int)
 	for range min(c.tagParallel, len(rels)) {
@@ -123,21 +122,13 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				meta, found, err := c.os.Stat(ctx, rels[i])
-				if !trackProgress {
-					tags[i] = tag{meta: meta, found: found, err: err}
-					continue
+				tags[i].meta, tags[i].found, tags[i].err = c.os.Stat(ctx, rels[i])
+				// Each finite-list job is dispatched once. Request retries occur
+				// inside Stat; only its final successful return advances this
+				// phase. A slow earlier job cannot hide later completed work.
+				if trackProgress && tags[i].err == nil {
+					ReportMaintenanceStep(ctx, 1, completed.Add(1))
 				}
-				progressMu.Lock()
-				tags[i] = tag{meta: meta, found: found, err: err, done: true}
-				before := frontier
-				for frontier < len(tags) && tags[frontier].done && tags[frontier].err == nil {
-					frontier++
-				}
-				if frontier > before {
-					ReportMaintenanceStep(ctx, 1, uint64(frontier))
-				}
-				progressMu.Unlock()
 			}
 		}()
 	}
