@@ -1086,6 +1086,8 @@ func (p *DurableProvider) chunkLoop(ctx context.Context, volumeID string, layer 
 			continue
 		}
 		cutCtx, cancel := p.chunkCutContext(ctx)
+		// A scheduled cut: a plain detach may preempt it (CutTime r7).
+		cutCtx = storage.WithScheduledCut(cutCtx)
 		if taker != nil && ticket == nil {
 			dueAt := s.lastSuccess.Add(pol.interval)
 			if !s.firstDue.IsZero() {

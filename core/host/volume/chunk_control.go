@@ -775,6 +775,12 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		Frozen            bool   `json:"frozen,omitempty"`
 		FreezeStartedAtNs int64  `json:"freezeStartedAtNs,omitempty"`
 		AllowOverBudget   bool   `json:"allowOverBudget,omitempty"`
+		// Observe asks a plain detach for a handle (CutTime r7): the answer
+		// within timeoutMs, else in_progress with its id to poll at
+		// /chunk/cut?cutID=. Without it the plain detach keeps its total
+		// timeoutMs bound, as an older client expects.
+		Observe    bool   `json:"observe,omitempty"`
+		DeadlineNs *int64 `json:"deadlineNs,omitempty"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
@@ -790,6 +796,32 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 	}
 	ctl := s.chunkTarget(w, req.VolumeID)
 	if ctl == nil {
+		return
+	}
+	if executor, ok := ctl.(*chunkControl); ok && req.Plain && req.Observe {
+		var deadline time.Time
+		if req.DeadlineNs != nil {
+			deadline = time.Unix(0, *req.DeadlineNs)
+			if !time.Now().Before(deadline) {
+				writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "detach deadline has expired")
+				return
+			}
+		}
+		window := time.Duration(req.TimeoutMs) * time.Millisecond
+		h, err := executor.startPlainDetach(req.VolumeID, window, deadline)
+		if err != nil {
+			writeChunkFailure(w, err)
+			return
+		}
+		timer := time.NewTimer(window)
+		defer timer.Stop()
+		select {
+		case <-h.done:
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+		executor.writeManualCut(w, h)
 		return
 	}
 	ctx, cancel := chunkContext(r, req.TimeoutMs)

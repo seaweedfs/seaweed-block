@@ -1,0 +1,212 @@
+package volume
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/storage"
+)
+
+// detachHandleProvider is a provider whose manual cuts and plain detach run
+// until released. Its plain detach first waits for gate (the capture lock a
+// running manual cut holds), then reports each value on step as one of its
+// own final cut's steps, and ends on release. It counts preemptions.
+type detachHandleProvider struct {
+	handleCutProvider
+	gate      chan struct{}
+	step      chan struct{}
+	release   chan struct{}
+	preempted atomic.Int32
+}
+
+func (p *detachHandleProvider) DetachVolumePlain(ctx context.Context, volumeID string) (storage.ChunkCutResult, uint64, error) {
+	select {
+	case <-p.gate:
+	case <-ctx.Done():
+		return storage.ChunkCutResult{}, 0, ctx.Err()
+	}
+	for {
+		select {
+		case <-p.step:
+			storage.ReportCutObjectVerified(ctx)
+		case <-p.release:
+			return storage.ChunkCutResult{H: 21}, 21, nil
+		case <-ctx.Done():
+			return storage.ChunkCutResult{}, 0, ctx.Err()
+		}
+	}
+}
+
+func (p *detachHandleProvider) PreemptScheduledCapture(string) bool {
+	p.preempted.Add(1)
+	return true
+}
+
+func newDetachHandleProvider() *detachHandleProvider {
+	return &detachHandleProvider{gate: make(chan struct{}), step: make(chan struct{}), release: make(chan struct{})}
+}
+
+func detachControl(p *detachHandleProvider) *chunkControl {
+	return NewChunkControl(p, nil, chunkstore.VolumeRef{}).(*chunkControl)
+}
+
+func handleSequence(c *chunkControl, h *manualCutHandle) uint64 {
+	c.opMu.Lock()
+	ctx := h.ctx
+	c.opMu.Unlock()
+	return storage.CutProgressSequence(ctx)
+}
+
+func waitUntil(t *testing.T, what string, cond func() bool) {
+	t.Helper()
+	for end := time.Now().Add(5 * time.Second); !cond(); time.Sleep(time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal(what)
+		}
+	}
+}
+
+// The detach slot is reserved outside the manual cut handles: with all four
+// manual cut handles live, a stop (an observed plain detach) is still
+// admitted and completes.
+func TestAStopWithFourLiveManualCutHandlesSucceeds(t *testing.T) {
+	p := newDetachHandleProvider()
+	p.work = func(context.Context) (storage.ChunkCutResult, error) { return storage.ChunkCutResult{H: 7}, nil }
+	c := detachControl(p)
+	defer c.closeSnapshotOperations(context.Background())
+	for i := 0; i < manualCutHandleLimit; i++ {
+		h, err := c.startManualCut(context.Background(), "v1", 0, time.Minute, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-h.done
+	}
+	if _, err := c.startManualCut(context.Background(), "v1", 0, time.Minute, time.Time{}); err == nil {
+		t.Fatal("setup: a fifth manual cut was admitted")
+	}
+	close(p.gate)
+	h, err := c.startPlainDetach("v1", time.Minute, time.Time{})
+	if err != nil {
+		t.Fatalf("a stop with four live manual cut handles: %v, want admitted (the reserved detach slot)", err)
+	}
+	close(p.release)
+	<-h.done
+	if h.err != nil || h.detach.CutLSN != 21 {
+		t.Fatalf("the stop: %+v %v, want completed", h.detach, h.err)
+	}
+}
+
+// A stop during a running manual cut never preempts it: it waits behind it,
+// and its sequence rises with each of that cut's completed steps and once at
+// that cut's end, then with its own final cut's steps; it completes after.
+func TestAStopDuringARunningManualCutWaitsAndKeepsRising(t *testing.T) {
+	p := newDetachHandleProvider()
+	manualStep, manualRelease := make(chan struct{}), make(chan struct{})
+	p.work = func(ctx context.Context) (storage.ChunkCutResult, error) {
+		for {
+			select {
+			case <-manualStep:
+				storage.ReportCutObjectVerified(ctx)
+			case <-manualRelease:
+				return storage.ChunkCutResult{H: 9}, nil
+			case <-ctx.Done():
+				return storage.ChunkCutResult{}, ctx.Err()
+			}
+		}
+	}
+	c := detachControl(p)
+	defer c.closeSnapshotOperations(context.Background())
+	manual, err := c.startManualCut(context.Background(), "v1", 0, time.Minute, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop, err := c.startPlainDetach("v1", time.Minute, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for want := uint64(1); want <= 2; want++ {
+		manualStep <- struct{}{}
+		waitUntil(t, "the waiting stop's sequence follows the manual cut's steps", func() bool { return handleSequence(c, stop) == want })
+	}
+	close(manualRelease)
+	<-manual.done
+	waitUntil(t, "the waiting stop's sequence rises at the manual cut's end", func() bool { return handleSequence(c, stop) == 3 })
+	close(p.gate) // the manual cut released the capture lock
+	p.step <- struct{}{}
+	waitUntil(t, "the stop's own final cut raises its sequence", func() bool { return handleSequence(c, stop) == 4 })
+	close(p.release)
+	<-stop.done
+	if stop.err != nil {
+		t.Fatalf("the stop after the manual cut: %v", stop.err)
+	}
+	if n := p.preempted.Load(); n != 0 {
+		t.Fatalf("the stop preempted %d time(s) while a manual cut ran, want never", n)
+	}
+}
+
+// With no manual cut running, a stop preempts the running scheduled cut (the
+// provider cancels it; its staged uploads are reused by the stop's final cut).
+func TestAStopPreemptsARunningScheduledCut(t *testing.T) {
+	p := newDetachHandleProvider()
+	c := detachControl(p)
+	defer c.closeSnapshotOperations(context.Background())
+	close(p.gate)
+	stop, err := c.startPlainDetach("v1", time.Minute, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := p.preempted.Load(); n != 1 {
+		t.Fatalf("preemptions at the stop's admission: %d, want 1", n)
+	}
+	close(p.release)
+	<-stop.done
+}
+
+// Over HTTP a progressing observed plain detach answers in_progress with its
+// id once its window passes without an answer, and the shared status route answers the detach's terminal body
+// with that id. A second concurrent stop is refused retryably.
+func TestAnObservedPlainDetachIsPolledOnTheCutStatusRoute(t *testing.T) {
+	p := newDetachHandleProvider()
+	c := detachControl(p)
+	defer c.closeSnapshotOperations(context.Background())
+	s := chunkServer(t, c, true)
+	close(p.gate)
+	feeding := make(chan struct{})
+	go func() {
+		for {
+			select {
+			case p.step <- struct{}{}:
+				time.Sleep(50 * time.Millisecond)
+			case <-feeding:
+				return
+			}
+		}
+	}()
+	w := serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"observe":true,"timeoutMs":1000}`, "")
+	var a struct {
+		Code   string `json:"code"`
+		CutID  string `json:"cutID"`
+		CutLSN uint64 `json:"cutLSN"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &a); err != nil || w.Code != http.StatusAccepted || a.Code != "in_progress" || a.CutID == "" {
+		t.Fatalf("an observed plain detach: %d %s, want 202 in_progress with an id", w.Code, w.Body)
+	}
+	if w2 := serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"observe":true,"timeoutMs":1000}`, ""); w2.Code == http.StatusOK || w2.Code == http.StatusAccepted {
+		t.Fatalf("a second concurrent stop: %d %s, want refused", w2.Code, w2.Body)
+	}
+	close(feeding)
+	close(p.release)
+	var mu sync.Mutex
+	waitUntil(t, "the detach's terminal answer", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		w := serve(t, s, http.MethodGet, "/chunk/cut?volumeID=v1&cutID="+a.CutID, "", "")
+		return w.Code == http.StatusOK && json.Unmarshal(w.Body.Bytes(), &a) == nil && a.CutLSN == 21
+	})
+}

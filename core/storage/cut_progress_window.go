@@ -24,6 +24,7 @@ type cutProgressWindow struct {
 	stopped  bool
 	sequence uint64
 	changed  chan struct{}
+	links    cutProgressLinks // windows this window's steps also renew (LinkCutProgress)
 }
 
 // WithCutProgressWindow bounds silence, never total cut duration. Nested
@@ -78,10 +79,20 @@ func reportCompletedCutStep(ctx context.Context) {
 	if w == nil {
 		return
 	}
+	if w.step() {
+		for _, d := range w.linkedWindows() {
+			d.step()
+		}
+	}
+}
+
+// step records one completed step on w, renewing it, and reports whether w
+// was still live.
+func (w *cutProgressWindow) step() bool {
 	w.mu.Lock()
 	if w.stopped {
 		w.mu.Unlock()
-		return
+		return false
 	}
 	now := time.Now()
 	if now.Sub(w.last) >= w.window {
@@ -89,7 +100,7 @@ func reportCompletedCutStep(ctx context.Context) {
 		w.timer.Stop()
 		w.mu.Unlock()
 		w.cancel(ErrCutStalled)
-		return
+		return false
 	}
 	w.last = now
 	w.sequence++
@@ -99,6 +110,7 @@ func reportCompletedCutStep(ctx context.Context) {
 	}
 	w.timer.Reset(w.window)
 	w.mu.Unlock()
+	return true
 }
 
 // CutWindowError preserves the typed silence cause through storage adapters
