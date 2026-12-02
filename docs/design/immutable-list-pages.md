@@ -227,3 +227,27 @@ ordinary EnsureObject adoption must never restore a snapshot-intent producer
 tag after dedicated publication protected it. The held-generic-staging control
 crosses snap end, cleaner planning and refreshed publication and proves this
 door cannot recreate an earlier cleaner's removal authority.
+
+### Volume-delete completion and resweeps (planned v1.1 wiring)
+
+`deleted` means all objects present when deletion began are gone; scheduled resweeps run for a bounded window of at least twice the holder's longest write-request time, then record `swept`, while later arrivals remain orphans found by the report-only scan and are never automatically deleted near block data.
+
+This is a non-terminal deletion contract: a dead holder's already-issued
+request can still land in its old name-and-full-ID directory. A new volume
+incarnation uses a different directory, so the late object cannot become its
+data. Store-side fencing of all writes into a deleting directory, and terminal
+deletion, are deferred to v1.2. The resweep window is a leak-management policy,
+not proof that no further write can land. Its configuration must state the
+effective longest admitted write-request time; the HTTP needle timeout alone
+does not bound filer metadata RPCs.
+
+The pending-list queue is bounded: a full queue returns typed `queue_full`
+without dropping references or replacing pending work. Its producer publishes
+the dropped references' list in the same HEAD write that drops them; it retries
+after a consumer frees capacity. The current format has one `Head.List` slot.
+
+These are activation requirements for the next wiring slice, not behavior
+enabled by this Draft. QueueCap and VolDelSweep must pass their model runs
+before queue admission, durable volume-delete position or scheduled late
+resweep is wired. The current volume-delete implementation still re-lists
+when retried and has no persisted resweep phase.
