@@ -1640,6 +1640,32 @@ func (p *DurableProvider) CutVolume(ctx context.Context, volumeID string, minLSN
 	return r, nil
 }
 
+// AdmitManualCut reserves capture without queueing. The control owns the
+// returned worker and must run it once, including when shutdown cancels it.
+func (p *DurableProvider) AdmitManualCut(ctx context.Context, volumeID string, minLSN uint64, id string) (func(context.Context) (storage.ChunkCutResult, error), error) {
+	h, layer, err := p.chunkHandle(volumeID)
+	if err != nil {
+		return nil, err
+	}
+	if minLSN > 0 && minLSN > h.storage.NextLSN()-1 {
+		return nil, fmt.Errorf("durable: cut to LSN %d was never written", minLSN)
+	}
+	work, err := storage.AdmitManualChunkCut(ctx, layer, id)
+	if err != nil {
+		return nil, err
+	}
+	return func(ctx context.Context) (storage.ChunkCutResult, error) {
+		if minLSN > 0 {
+			ctx = hostlimit.WithClass(ctx, hostlimit.Urgent)
+		}
+		r, err := work(ctx)
+		if err == nil && r.H < minLSN {
+			err = fmt.Errorf("durable: cut reached LSN %d, below %d", r.H, minLSN)
+		}
+		return r, err
+	}, nil
+}
+
 // DetachVolume is a clean stop's final cut (B9 W2 Â§3.6): it stops the
 // volume's frontend I/O and waits for the I/O already admitted to finish,
 // stops the periodic cuts, then publishes one cut with HEAD state detached.

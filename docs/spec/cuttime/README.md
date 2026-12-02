@@ -1,22 +1,30 @@
-# CutTime r5
+# CutTime r6
 
-The model covers a cut's completed per-object steps, bounded individual
-requests, inactivity window, immediate manual-cut busy refusal, and CLI
-observation. The CLI starts once and polls read-only status by the holder's
-in-memory cut ID. A restart loses that ID and answers unknown, without claiming
-that the cut failed or discarding immutable stored work.
+The model covers completed own-object steps, per-call deadlines, inactivity
+windows, immediate capture-busy refusal, and one admission POST followed by
+read-only polling. The running cut belongs to the control lifetime. A holder
+restart loses its in-memory identity without claiming that publication failed.
 
-`recorded-r5` contains the model owner's supplied exhaustive run: 26/26
-configurations as expected, no bound verdict. The safe configurations explored
-15,901, 38,870 and 22,836 distinct states. All mutants violated their intended
-invariants and all witnesses were reached; recorded rule coverage exited 0.
-These are supplied results, not a new run performed by this change. Only
-provenance comments in the source header were edited for this repository.
+A manual handle survives from admission until its terminal answer has aged
+its own Wc. Sending the answer never removes it; a later cut never overwrites
+it. Four manual handles per volume bound the implementation. Capacity refusal
+is immediate `cut_busy` with reason `handles_full`, with no eviction. Scheduled
+cuts have no polling handles. The capacity number is a projection bound;
+retention and lost-answer behavior are modeled by Retire and ReplyLost.
 
-The CLI projection is covered by `TestCutCLI*`. Verification completion projects
-`Complete` after the existing own-plan ownership/adoption proof, once per
-object per attempt. The 262,144-object controls cover already-owned and adopted
-objects; the conditional-conflict control proves attempts do not renew silence.
-Server-side operation
-ownership, terminal-handle retention and restart integration remain incomplete;
-the PR stays Draft until those projections and their resource cells are closed.
+`recorded-r6` preserves the supplied 30/30 exhaustive results, no bound verdict.
+Safe configurations explored 18,019, 43,899 and 30,139 states. All 18 mutants
+violated their intended invariants; all nine witnesses were reached. These are
+supplied results, not a new implementation-side model run. Only provenance
+comments and host labels were edited for publication.
+
+Projection: `manual_cut.go` implements Admit, InProgress, Poll, Retire and
+terminal observation; the control root cancels and joins admitted workers.
+`chunk_manual_cut.go` provides immediate capture admission and Busy identity.
+`cut_progress_window.go` counts completed own-object steps without renewing
+on reads. `TestManualCutHandlesKeepLostTerminalRepliesUntilTheirOwnWindow`,
+`TestManualCutHTTPReturnsHandleAndCloseJoinsWorker`,
+`TestManualCutBusyNamesTheRunningCaptureWithoutQueueing` and
+`TestManualCutObserverCancellationDoesNotCancelAdmittedWork` cover retention,
+restart, cancellation and admission. Native/race and real CLI qualification
+remain owed; the PR remains Draft.

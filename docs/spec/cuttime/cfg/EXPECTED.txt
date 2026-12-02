@@ -1,4 +1,4 @@
-CutTime r5: U = 2 per-object steps, W = 3 window steps, P = 2 per-call deadline, MaxAtt = 2; mutants' total bound CapT = 4; total capped at TCap = 4; DL = 0 (none) or 3 (deadline rows); Prompt = TRUE with Wc = 4 unless stated; every row starts with another cut holding the capture lock or not
+CutTime r6 (the poll handle; recorded contract, recorded contract): U = 2 per-object steps, W = 3 window steps, P = 2 per-call deadline, MaxAtt = 2; mutants' total bound CapT = 4; total capped at TCap = 4; DL = 0 (none) or 3 (deadline rows); Prompt = TRUE with Wc = 4 unless stated; every row starts with another cut holding the capture lock or not
 safe_cut                     OK (NoEarlyFail, NoSilentStall, NoLongCall, ProgressKept, CliNoEarlyExit, CliNoSilentWait, CliUnknownOnlySilent, NoQueuedStall, BusyOnlyWhenHeld, CliBusyNotOwn)
 safe_cut_deadline            OK (the same rules, with the user's absolute deadline DL = 3)
 safe_cut_late                OK (the same rules; Prompt = FALSE, the server answers only within W, with Wc = 7 = 2W + 1)
@@ -17,6 +17,9 @@ mut_queued_stalls            NoQueuedStall (a manual cut queues behind the lock 
 mut_busy_when_free           BusyOnlyWhenHeld (cut_busy answered while no cut holds the lock)
 mut_repost                   CliBusyNotOwn (the CLI re-POSTs instead of polling: its own running cut answers cut_busy)
 mut_restart_as_failed        CliNoEarlyExit (a holder restart answers cut_stalled instead of unknown)
+mut_forget_on_send           CliUnknownOnlySilent (the handle is dropped when the terminal answer is sent; the reply is lost; the next poll answers unknown)
+mut_overwrite_next           CliUnknownOnlySilent (a later manual cut overwrites the ended cut's handle)
+mut_retire_early             CliUnknownOnlySilent (the handle is retired before it aged Wc)
 wit_slow_no_fail             reached (longer than the total bound, progressing: CLI exit 0, no failure)
 wit_timed_out_then_pub       reached (a hung upload cancelled at P and retried: CLI exit 0)
 wit_cli_stalled              reached (no progress for W: cut_stalled, CLI exit 1)
@@ -25,4 +28,5 @@ wit_cli_deadline             reached (the user's deadline passes: the CLI exits,
 wit_unknown_then_pub         reached (requests unanswered: CLI unknown after Wc; the cut still publishes)
 wit_busy                     reached (another cut holds the lock: cut_busy at once, the CLI's retryable exit)
 wit_restart_unknown          reached (the holder restarts: the poll answers unknown cut id, the CLI exits unknown over a live link)
+wit_lost_reply_then_ok       reached (the terminal reply is lost; the next poll finds the handle; CLI exit 0)
 Each config runs under timeout 1800 (run.sh); BOUND on expiry, never OK.

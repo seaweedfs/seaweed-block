@@ -16,12 +16,13 @@ const CutRequestTimeout = 30 * time.Second
 
 type cutWindowKey struct{}
 type cutProgressWindow struct {
-	mu      sync.Mutex
-	last    time.Time
-	window  time.Duration
-	timer   *time.Timer
-	cancel  context.CancelCauseFunc
-	stopped bool
+	mu       sync.Mutex
+	last     time.Time
+	window   time.Duration
+	timer    *time.Timer
+	cancel   context.CancelCauseFunc
+	stopped  bool
+	sequence uint64
 }
 
 // WithCutProgressWindow bounds silence, never total cut duration. Nested
@@ -90,6 +91,7 @@ func reportCompletedCutStep(ctx context.Context) {
 		return
 	}
 	w.last = now
+	w.sequence++
 	w.timer.Reset(w.window)
 	w.mu.Unlock()
 }
@@ -122,4 +124,19 @@ func RunCutRequest(ctx context.Context, call func(context.Context) error) error 
 			return CutWindowError(ctx, err)
 		}
 	}
+}
+
+// CutProgressSequence reads only completed own-object work in this window.
+// It is observational and never renews the watchdog.
+func CutProgressSequence(ctx context.Context) uint64 {
+	if ctx == nil {
+		return 0
+	}
+	w, _ := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
+	if w == nil {
+		return 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.sequence
 }

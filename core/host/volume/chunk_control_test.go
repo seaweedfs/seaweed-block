@@ -297,8 +297,8 @@ func TestStatusServer_ChunkRequestGuards(t *testing.T) {
 		t.Fatalf("other volume: %d %s", w.Code, w.Body)
 	}
 	// Transport errors are JSON too (ruling of 2026-11-15).
-	if w := serve(t, s, http.MethodGet, "/chunk/cut", "", ""); w.Code != http.StatusMethodNotAllowed || code(w) != "method_not_allowed" {
-		t.Fatalf("GET on a POST route: %d %s", w.Code, w.Body)
+	if w := serve(t, s, http.MethodDelete, "/chunk/cut", "", ""); w.Code != http.StatusMethodNotAllowed || code(w) != "method_not_allowed" {
+		t.Fatalf("DELETE on the cut route: %d %s", w.Code, w.Body)
 	}
 	if w := serve(t, s, http.MethodPost, "/chunk/cut", `{"volumeID":"v1"}`, "10.0.0.9:4000"); w.Code != http.StatusForbidden || code(w) != "forbidden" {
 		t.Fatalf("non-loopback client: %d %s", w.Code, w.Body)

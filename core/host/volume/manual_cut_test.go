@@ -1,0 +1,213 @@
+package volume
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/storage"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+type handleCutProvider struct {
+	fakeChunkProvider
+	work  func(context.Context) (storage.ChunkCutResult, error)
+	calls int
+}
+
+func (p *handleCutProvider) AdmitManualCut(ctx context.Context, _ string, _ uint64, _ string) (func(context.Context) (storage.ChunkCutResult, error), error) {
+	p.calls++
+	return p.work, nil
+}
+func cutControlForHandles(p *handleCutProvider) *chunkControl {
+	return NewChunkControl(p, nil, chunkstore.VolumeRef{}).(*chunkControl)
+}
+
+func TestManualCutHandlesKeepLostTerminalRepliesUntilTheirOwnWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &handleCutProvider{work: func(context.Context) (storage.ChunkCutResult, error) { return storage.ChunkCutResult{H: 7}, nil }}
+		c := cutControlForHandles(p)
+		defer c.closeSnapshotOperations(context.Background())
+		var first *manualCutHandle
+		for i := 0; i < 4; i++ {
+			h, err := c.startManualCut(context.Background(), "v1", 0, time.Second, time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-h.done
+			if i == 0 {
+				first = h
+			}
+			w := httptest.NewRecorder()
+			c.writeManualCut(w, h)
+			if w.Code != 200 {
+				t.Fatal(w.Code)
+			}
+		}
+		_, err := c.startManualCut(context.Background(), "v1", 0, time.Second, time.Time{})
+		var busy *storage.CutBusyError
+		if !errors.As(err, &busy) || busy.Reason != "handles_full" || p.calls != 4 {
+			t.Fatalf("capacity: err=%v calls=%d", err, p.calls)
+		}
+		time.Sleep(6*time.Second - time.Nanosecond)
+		c.opMu.Lock()
+		c.retireManualCutsLocked(time.Now())
+		kept := c.cuts[first.id]
+		c.opMu.Unlock()
+		if kept != first {
+			t.Fatal("lost reply forgotten before its Wc")
+		}
+		w := httptest.NewRecorder()
+		c.writeManualCut(w, first)
+		if w.Code != 200 {
+			t.Fatal("lost terminal reply did not replay")
+		}
+		time.Sleep(time.Nanosecond)
+		h, err := c.startManualCut(context.Background(), "v1", 0, time.Second, time.Time{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-h.done
+		if h.id == first.id || len(c.cuts) != 1 {
+			t.Fatal("retired identity reused or handles not bounded")
+		}
+	})
+}
+
+func TestManualCutHTTPReturnsHandleAndCloseJoinsWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		joined := make(chan struct{})
+		p := &handleCutProvider{work: func(ctx context.Context) (storage.ChunkCutResult, error) {
+			defer close(joined)
+			tick := time.NewTicker(400 * time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case <-ctx.Done():
+					return storage.ChunkCutResult{}, ctx.Err()
+				case <-tick.C:
+					storage.ReportCutObjectVerified(ctx)
+				}
+			}
+		}}
+		c := cutControlForHandles(p)
+		server := chunkServer(t, c, true)
+		start := time.Now()
+		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
+		if w.Code != 202 || time.Since(start) != time.Second {
+			t.Fatalf("admission HTTP=%d elapsed=%s body=%s", w.Code, time.Since(start), w.Body.String())
+		}
+		var h *manualCutHandle
+		for _, x := range c.cuts {
+			h = x
+		}
+		poll := serve(t, server, http.MethodGet, "/chunk/cut?volumeID=v1&cutID="+h.id, "", "")
+		if poll.Code != 202 || storage.CutProgressSequence(h.ctx) != 2 {
+			t.Fatalf("poll=%d sequence=%d", poll.Code, storage.CutProgressSequence(h.ctx))
+		}
+		if err := c.closeSnapshotOperations(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-joined:
+		default:
+			t.Fatal("Close returned before worker joined")
+		}
+		if _, err := c.startManualCut(context.Background(), "v1", 0, time.Second, time.Time{}); !errors.Is(err, storage.ErrChunkLayerClosed) {
+			t.Fatalf("admission after close: %v", err)
+		}
+		restarted := cutControlForHandles(p)
+		defer restarted.closeSnapshotOperations(context.Background())
+		restartServer := chunkServer(t, restarted, true)
+		poll = serve(t, restartServer, http.MethodGet, "/chunk/cut?volumeID=v1&cutID="+h.id, "", "")
+		if poll.Code != 404 {
+			t.Fatalf("restart inherited handle: %s", poll.Body.String())
+		}
+	})
+}
+
+func TestManualCutBusyNamesTheRunningCaptureWithoutQueueing(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p, fixture, st, _ := limitVolume(t)
+		entered := make(chan struct{})
+		var once sync.Once
+		fixture.Blobs.PutHook = func(ctx context.Context) error { once.Do(func() { close(entered) }); <-ctx.Done(); return ctx.Err() }
+		if _, err := st.Write(0, bytes.Repeat([]byte{7}, 4096)); err != nil {
+			t.Fatal(err)
+		}
+		c := NewChunkControl(p, fixture.Catalog, fixture.Ref).(*chunkControl)
+		server := chunkServer(t, c, true)
+		first := make(chan *httptest.ResponseRecorder, 1)
+		go func() {
+			first <- serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
+		}()
+		<-entered
+		start := time.Now()
+		busy := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
+		var refusal chunkErrorBody
+		if err := json.Unmarshal(busy.Body.Bytes(), &refusal); err != nil {
+			t.Fatal(err)
+		}
+		if busy.Code != 409 || refusal.Code != "cut_busy" || refusal.Reason != "capture_held" || refusal.CutID == "" || time.Since(start) != 0 {
+			t.Fatalf("manual cut queued: %d %s", busy.Code, busy.Body.String())
+		}
+		answer := awaitManualCutAnswer(t, server, <-first)
+		var terminal chunkErrorBody
+		if err := json.Unmarshal(answer.Body.Bytes(), &terminal); err != nil {
+			t.Fatal(err)
+		}
+		if terminal.CutID != refusal.CutID || terminal.Code != "cut_stalled" {
+			t.Fatalf("busy named another capture: %s / %s", busy.Body.String(), answer.Body.String())
+		}
+	})
+}
+
+func TestManualCutObserverCancellationDoesNotCancelAdmittedWork(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		release := make(chan struct{})
+		entered := make(chan struct{})
+		p := &handleCutProvider{work: func(ctx context.Context) (storage.ChunkCutResult, error) {
+			close(entered)
+			select {
+			case <-release:
+				return storage.ChunkCutResult{H: 9}, nil
+			case <-ctx.Done():
+				return storage.ChunkCutResult{}, ctx.Err()
+			}
+		}}
+		c := cutControlForHandles(p)
+		defer c.closeSnapshotOperations(context.Background())
+		server := chunkServer(t, c, true)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		request := httptest.NewRequest(http.MethodPost, "/chunk/cut", strings.NewReader(`{"volumeID":"v1","timeoutMs":1000}`)).WithContext(ctx)
+		request.RemoteAddr = "127.0.0.1:1"
+		returned := make(chan struct{})
+		go func() { defer close(returned); server.chunkMux().ServeHTTP(httptest.NewRecorder(), request) }()
+		<-entered
+		cancel()
+		<-returned
+		var h *manualCutHandle
+		c.opMu.Lock()
+		for _, v := range c.cuts {
+			h = v
+		}
+		c.opMu.Unlock()
+		if h.ctx.Err() != nil {
+			t.Fatal("observer canceled admitted work")
+		}
+		close(release)
+		<-h.done
+		poll := serve(t, server, http.MethodGet, "/chunk/cut?volumeID=v1&cutID="+h.id, "", "")
+		if poll.Code != 200 {
+			t.Fatalf("admitted result lost: %s", poll.Body.String())
+		}
+	})
+}

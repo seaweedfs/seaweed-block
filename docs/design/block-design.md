@@ -402,7 +402,7 @@ stateDiagram-v2
 
 ### Cut progress window
 
-The cut's transfer work follows CutWindow r1 and CutTime r5. The provider and
+The cut's transfer work follows CutWindow r1 and CutTime r6. The provider and
 HTTP control use an inactivity window, not a total duration limit. Completed
 payload uploads and successful ownership/adoption checks of own-plan objects
 renew it. A per-call deadline cancels an unanswered upload or verification
@@ -442,15 +442,23 @@ after holder restart also exits unknown. Immediate admission `cut_busy` exits
 stateDiagram-v2
     [*] --> Admission: POST once
     Admission --> Polling: in_progress with cut ID
-    Admission --> Busy: capture lock held
+    Admission --> Busy: capture lock held or four handles retained
     Polling --> Polling: same ID, sequence rise / renew Wc
     Polling --> Polling: same sequence or unanswered / do not renew
     Polling --> Success: terminal result
+    Success --> Retained: terminal reply may be lost
+    Retained --> Retired: Wc since cut ended
+    Retained --> Retained: read-only terminal replay
     Polling --> Failed: cut_stalled
     Polling --> Unknown: Wc silent, holder restart or absolute deadline
 ```
 
-The CLI policy has transport-level controls. Server worker ownership,
-in-memory handle retention and restart integration are still unimplemented.
+The control owns and joins each admitted worker. The initial call returns
+within W_cut, and polls read the completed-step sequence without renewing it.
+Four handles per volume remain until Wc after their terminal result; sending
+an answer does not retire it. At capacity admission returns cut_busy with
+reason handles_full, without eviction. Scheduled cuts get no polling handle.
+Focused controls cover retention, restart and cancellation. Native/race and
+real CLI qualification remain owed.
 Cuts do not use snapshot receipts. This section does not claim a complete or
 merge-ready cut API. The model and supplied run are in `docs/spec/cuttime`.

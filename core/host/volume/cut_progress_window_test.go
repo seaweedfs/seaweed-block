@@ -16,7 +16,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
 )
 
-func TestManualCutProgressingBeyondFiveMinutesFinishesInOneRequest(t *testing.T) {
+func TestManualCutProgressingBeyondFiveMinutesFinishesWithOneAdmission(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		fixture := testutil.NewLayoutFixture(t, "v1", 256, 16)
 		cfg := durable.ProviderConfig{Impl: durable.ImplWALStoreChunk, StorageRoot: t.TempDir(), BlockSize: 4096, NumBlocks: 256, ChunkBlocks: 16, ChunkUploadConcurrency: 1}
@@ -48,7 +48,7 @@ func TestManualCutProgressingBeyondFiveMinutesFinishesInOneRequest(t *testing.T)
 		}
 		server := chunkServer(t, NewChunkControl(p, fixture.Catalog, fixture.Ref), true)
 		began := time.Now()
-		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1"}`, "")
+		w := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1"}`, ""))
 		var answer struct {
 			CutLSN uint64 `json:"cutLSN"`
 			Stats  struct {
@@ -81,7 +81,7 @@ func TestManualCutCallTimeoutRetriesWithoutEndingTheWindow(t *testing.T) {
 		}
 		server := chunkServer(t, NewChunkControl(p, fixture.Catalog, fixture.Ref), true)
 		began := time.Now()
-		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":120000}`, "")
+		w := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":120000}`, ""))
 		if w.Code != http.StatusOK || time.Since(began) < 30*time.Second || time.Since(began) >= 2*time.Minute {
 			t.Fatalf("a per-call expiry ended a healthy window: elapsed=%s HTTP=%d body=%s", time.Since(began), w.Code, w.Body.String())
 		}
@@ -97,7 +97,7 @@ func TestManualCutSilenceReturnsTypedStallAtItsWindow(t *testing.T) {
 		}
 		server := chunkServer(t, NewChunkControl(p, fixture.Catalog, fixture.Ref), true)
 		began := time.Now()
-		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, "")
+		w := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, ""))
 		var body struct {
 			Code      string `json:"code"`
 			Retryable bool   `json:"retryable"`
@@ -139,7 +139,7 @@ func TestManualCutStallRetryKeepsProgressAndReportsAttemptCounters(t *testing.T)
 		}
 		server := chunkServer(t, NewChunkControl(p, fixture.Catalog, fixture.Ref), true)
 		began := time.Now()
-		failed := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, "")
+		failed := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, ""))
 		var failure struct {
 			Code string `json:"code"`
 		}
@@ -148,7 +148,7 @@ func TestManualCutStallRetryKeepsProgressAndReportsAttemptCounters(t *testing.T)
 			t.Fatalf("completed upload did not renew its window: elapsed=%s body=%s puts=%d", time.Since(began), failed.Body.String(), fixture.Blobs.Puts())
 		}
 		retry = true
-		answer := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, "")
+		answer := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, ""))
 		var success struct {
 			Stats struct {
 				UploadedChunks   int `json:"uploadedChunks"`
@@ -161,7 +161,7 @@ func TestManualCutStallRetryKeepsProgressAndReportsAttemptCounters(t *testing.T)
 		if answer.Code != 200 || success.Stats.UploadedChunks != 1 || success.Stats.StagedChunksUsed != 1 {
 			t.Fatalf("retry attempt counters: HTTP=%d body=%s", answer.Code, answer.Body.String())
 		}
-		noop := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, "")
+		noop := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, ""))
 		if err := json.Unmarshal(noop.Body.Bytes(), &success); err != nil {
 			t.Fatal(err)
 		}
@@ -187,6 +187,7 @@ func TestManualCutTimedOutCallsDoNotRenewProgress(t *testing.T) {
 		w := httptest.NewRecorder()
 		began := time.Now()
 		server.chunkMux().ServeHTTP(w, req)
+		w = awaitManualCutAnswer(t, server, w)
 		var body struct {
 			Code string `json:"code"`
 		}
@@ -195,4 +196,29 @@ func TestManualCutTimedOutCallsDoNotRenewProgress(t *testing.T) {
 			t.Fatalf("timeouts renewed the window: elapsed=%s calls=%d HTTP=%d body=%s", time.Since(began), calls, w.Code, w.Body.String())
 		}
 	})
+}
+
+// The initial call is bounded even when healthy work outlives its window.
+// Subsequent requests only observe its returned identity.
+func awaitManualCutAnswer(t *testing.T, s *StatusServer, w *httptest.ResponseRecorder) *httptest.ResponseRecorder {
+	t.Helper()
+	if w.Code != http.StatusAccepted {
+		return w
+	}
+	var admission struct {
+		ID string `json:"cutID"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &admission); err != nil || admission.ID == "" {
+		t.Fatalf("invalid admission: %s", w.Body.String())
+	}
+	for i := 0; i < 10000; i++ {
+		synctest.Wait()
+		w = serve(t, s, http.MethodGet, "/chunk/cut?volumeID=v1&cutID="+admission.ID, "", "")
+		if w.Code != http.StatusAccepted {
+			return w
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	t.Fatal("terminal cut answer never arrived")
+	return nil
 }

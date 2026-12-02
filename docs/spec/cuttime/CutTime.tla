@@ -1,7 +1,14 @@
 ------------------------------ MODULE CutTime ------------------------------
 (***************************************************************************)
-(* CutTime r5 (2026-12-02), after CutWindow r1.                            *)
-(* Cuts have no request id or                                            *)
+(* CutTime r6 (2026-12-02, bounded polling handles): the poll's *)
+(* cut handle. A manual cut's handle is kept by cut id from admission;     *)
+(* once the cut ended it is retired ONLY when it has aged Wc (the          *)
+(* request's own CLI window), never on sending the terminal answer (a      *)
+(* reply can be lost and the CLI polls again) and never by a later cut.    *)
+(* At a per-volume cap a new manual cut is refused, retryable; nothing is  *)
+(* evicted (cap not modelled: refusals touch no state here).               *)
+(* CutTime r5 (2026-12-02; recorded contract correcting recorded contract; recorded contract,    *)
+(* recorded contract; after CutWindow r1, recorded contract). r5: cuts have no request id or     *)
 (* receipt, so the CLI POLLS a read-only status by the cut's in-memory id  *)
 (* (never re-POSTs: a re-POST would meet its own cut's lock as cut_busy).  *)
 (* A holder restart loses the id: the poll answers "unknown cut id" and    *)
@@ -9,11 +16,11 @@
 (* a later cut). The V3 time contract for a cut and for the CLI            *)
 (* that waits on it. A cut works through U per-object steps of its own     *)
 (* set, fixed at the barrier (a payload upload, or a verification lookup   *)
-(* or adoption of one object), one request at a time, then                 *)
+(* or adoption of one object: recorded contract (1)), one request at a time, then     *)
 (* publishes.                                                              *)
 (*  - A MANUAL cut that finds another cut holding the volume's capture     *)
 (*    lock does not queue: it is refused at once, typed cut_busy {running  *)
-(*    cut id}, retryable. Otherwise it is admitted, and its                *)
+(*    cut id}, retryable (recorded contract (2)). Otherwise it is admitted, and its   *)
 (*    window starts at admission. Internal scheduled cuts keep their       *)
 (*    queue (not modelled).                                                *)
 (*  - Each request has its own per-call deadline P: a request that does    *)
@@ -32,7 +39,7 @@
 (*    Wc = W + slack suffices. FALSE needs Wc = 2W + slack.                *)
 (*  - After the CLI answered, the background schedule retries a failed or  *)
 (*    cancelled cut with the steps already done kept.                      *)
-(*  - P is the bound VolDelSweep's resweep window derives from.            *)
+(*  - P is the bound VolDelSweep's resweep window (recorded contract) derives from.   *)
 (*                                                                         *)
 (*  Break = "none", or ONE of:                                             *)
 (*   "total_cap"             a total bound around the cut (today's 5 min)  *)
@@ -54,6 +61,11 @@
 (*                           running cut answers it cut_busy               *)
 (*   "restart_as_failed"     a holder restart answers cut_stalled (a       *)
 (*                           failure) instead of unknown                   *)
+(*   "forget_on_send"        the handle is dropped when the terminal       *)
+(*                           answer is sent                                *)
+(*   "overwrite_next"        a later manual cut overwrites the handle      *)
+(*   "retire_early"          the handle is retired before it aged Wc (a    *)
+(*                           guessed TTL)                                  *)
 (*  and the cfg row mut_answer_late: Prompt = FALSE with Wc = W + 1.       *)
 (*                                                                         *)
 (* Bounded by construction: done and ever subsets of 1..U, inflight 0..U,  *)
@@ -68,14 +80,17 @@ CONSTANTS U, W, Wc, P, CapT, TCap, MaxAtt, DL, Prompt, Break
 Ups == 1..U
 VARIABLES phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
           cli, link, pollOut, pollAge, lastSeq, cliSince, realCli,
-          early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn
+          early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn,
+          handle, hAge, lostOnce
 vars == <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
           cli, link, pollOut, pollAge, lastSeq, cliSince, realCli,
-          early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn>>
-\* restarted and busyOwn sit in both groups: every action that does not name them keeps them
-cliVars  == <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn>>
+          early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn,
+          handle, hAge, lostOnce>>
+\* restarted, busyOwn, handle, hAge and lostOnce sit in both groups: every action that does not name them keeps them
+cliVars  == <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn, handle, hAge, lostOnce>>
 restVars == <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
-              early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn>>
+              early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, handle, hAge, lostOnce>>
+Ended    == phase \in {"published", "failed"}
 Min2(a, b) == IF a < b THEN a ELSE b
 Waiting  == cli = "waiting"
 Seq      == Cardinality(done)   \* the cut's own completed-step sequence (the CLI waits on the first attempt, done starts empty)
@@ -88,12 +103,14 @@ Init == /\ phase = "admitting" /\ done = {} /\ ever = {} /\ inflight = 0 /\ hung
         /\ cli = "waiting" /\ link = "up" /\ pollOut = TRUE /\ pollAge = 0 /\ lastSeq = 0 /\ cliSince = 0 /\ realCli = 0
         /\ early = FALSE /\ cliEarly = FALSE /\ linkLost = FALSE /\ timedOutOnce = FALSE /\ failedOnce = FALSE
         /\ stallQueued = FALSE /\ busyFalse = FALSE /\ restarted = FALSE /\ busyOwn = FALSE
+        /\ handle = "none" /\ hAge = 0 /\ lostOnce = FALSE
 
 \* ---- admission of the manual cut ----
 \* no other cut holds the capture lock: admitted; the window starts here (since and real are 0: no time passed)
-Admit == /\ phase = "admitting" /\ other = "none" /\ phase' = "uploading"
+Admit == /\ phase = "admitting" /\ other = "none" /\ phase' = "uploading" /\ handle' = "held"
          /\ UNCHANGED <<done, ever, inflight, hung, age, since, real, total, attempts, other,
-                        early, timedOutOnce, failedOnce, stallQueued, busyFalse>> /\ UNCHANGED cliVars
+                        early, timedOutOnce, failedOnce, stallQueued, busyFalse>>
+         /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn, hAge, lostOnce>>
 \* another cut holds it: refused at once, typed cut_busy {running cut id}, retryable; no waiting state
 Busy == /\ phase = "admitting" /\ Break # "queued_stalls"
         /\ other = "running" \/ Break = "busy_when_free"
@@ -147,7 +164,7 @@ HolderRestart == /\ phase = "uploading" /\ ~restarted
                  /\ phase' = (IF Break = "restart_as_failed" THEN "failed" ELSE "lost")
                  /\ inflight' = 0 /\ age' = 0 /\ hung' = FALSE /\ restarted' = TRUE
                  /\ UNCHANGED <<done, ever, since, real, total, attempts, other,
-                                early, timedOutOnce, failedOnce, stallQueued, busyFalse, busyOwn>>
+                                early, timedOutOnce, failedOnce, stallQueued, busyFalse, busyOwn, handle, hAge, lostOnce>>
                  /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
 
 \* after the CLI answered, the background schedule retries with the steps already done (adopted from the store)
@@ -179,7 +196,7 @@ OtherUpload == /\ Break = "global_renews" /\ Waiting /\ cliSince' = 0
 
 \* the terminal answers over a live link: exit 0 published; exit 1 cut_stalled; a distinct retryable exit on cut_busy
 Justified == real >= W \/ (DL > 0 /\ total >= DL)
-CliOk      == /\ Waiting /\ pollOut /\ link = "up" /\ phase = "published" /\ cli' = "ok"
+CliOk      == /\ Waiting /\ pollOut /\ link = "up" /\ phase = "published" /\ handle = "held" /\ cli' = "ok"
               /\ UNCHANGED restVars /\ UNCHANGED <<link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
 CliBusy    == /\ Waiting /\ pollOut /\ link = "up" /\ phase = "busy" /\ cli' = "busy"
               /\ UNCHANGED restVars /\ UNCHANGED <<link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
@@ -190,9 +207,30 @@ CliUnknownId == /\ Waiting /\ pollOut /\ link = "up" /\ phase = "lost" /\ cli' =
 RepostBusy == /\ Break = "repost" /\ Waiting /\ pollOut /\ link = "up" /\ phase = "uploading"
               /\ cli' = "busy" /\ busyOwn' = TRUE
               /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
-                             early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted>>
+                             early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, handle, hAge, lostOnce>>
               /\ UNCHANGED <<link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
-CliStalled == /\ Waiting /\ pollOut /\ link = "up" /\ phase = "failed" /\ cli' = "stalled"
+\* ---- the handle a poll reads (r6) ----
+\* a terminal answer is sent but lost on the way (the link stays up); the CLI polls again
+ReplyLost == /\ Waiting /\ pollOut /\ link = "up" /\ Ended /\ handle = "held"
+             /\ pollOut' = FALSE /\ lostOnce' = TRUE
+             /\ handle' = (IF Break = "forget_on_send" THEN "gone" ELSE "held")
+             /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
+                            early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, hAge>>
+             /\ UNCHANGED <<cli, link, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
+\* the ended cut's handle is retired once it aged Wc, the request's own CLI window (mutant: any time)
+Retire == /\ handle = "held" /\ Ended /\ (hAge >= Wc \/ Break = "retire_early") /\ handle' = "gone"
+          /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
+                         early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, hAge, lostOnce>>
+          /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
+\* (mutant) a later manual cut takes the slot and overwrites the ended cut's handle
+OtherManual == /\ Break = "overwrite_next" /\ handle = "held" /\ Ended /\ handle' = "gone"
+               /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
+                              early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, hAge, lostOnce>>
+               /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
+\* the poll finds no handle for the id: "unknown cut id"; the CLI exits unknown
+CliGone == /\ Waiting /\ pollOut /\ link = "up" /\ Ended /\ handle = "gone" /\ cli' = "unknown"
+           /\ UNCHANGED restVars /\ UNCHANGED <<link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
+CliStalled == /\ Waiting /\ pollOut /\ link = "up" /\ phase = "failed" /\ handle = "held" /\ cli' = "stalled"
               /\ cliEarly' = (cliEarly \/ ~Justified)
               /\ UNCHANGED restVars /\ UNCHANGED <<link, pollOut, pollAge, lastSeq, cliSince, realCli, linkLost>>
 
@@ -211,7 +249,7 @@ CliGiveUp  == /\ CliDue
                     THEN phase' = "cancelled" /\ inflight' = 0 /\ age' = 0 /\ hung' = FALSE
                     ELSE UNCHANGED <<phase, inflight, age, hung>>
               /\ UNCHANGED <<done, ever, since, real, total, attempts, other,
-                             early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn>>
+                             early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, handle, hAge, lostOnce>>
               /\ UNCHANGED <<link, pollOut, pollAge, lastSeq, cliSince, realCli, linkLost>>
 
 \* ---- time ----
@@ -235,19 +273,23 @@ Tick == /\ phase = "uploading" \/ Queued
         /\ age' = (IF inflight # 0 THEN Min2(age + 1, P + 1) ELSE age)
         /\ CliClocks
         /\ UNCHANGED <<phase, done, ever, inflight, hung, attempts, other, cli, link, pollOut, lastSeq,
-                       early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn>>
+                       early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn,
+                       handle, hAge, lostOnce>>
 
 \* time passes for a CLI whose answer is lost after the cut ended (over a live link the answer comes first)
 CliTick == /\ phase \notin {"uploading", "admitting"} /\ Waiting /\ TimeOK
            /\ CliClocks
+           /\ hAge' = (IF handle = "held" /\ Ended THEN Min2(hAge + 1, Wc) ELSE hAge)
            /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, attempts, other, cli, link, pollOut, lastSeq,
-                          early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn>>
+                          early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn,
+                          handle, lostOnce>>
 
 Next == \/ Admit \/ Busy \/ OtherEnd
         \/ \E u \in Ups : Start(u)
         \/ Complete \/ CallTimeout \/ Publish \/ Fail \/ HolderRestart \/ Retry
         \/ Poll \/ InProgress \/ LinkDrop \/ OtherUpload
         \/ CliOk \/ CliBusy \/ CliUnknownId \/ RepostBusy \/ CliStalled \/ CliSilent \/ CliGiveUp
+        \/ ReplyLost \/ Retire \/ OtherManual \/ CliGone
         \/ Tick \/ CliTick
 Spec == Init /\ [][Next]_vars
 
@@ -282,4 +324,5 @@ WitCliDeadline     == ~(cli = "deadline" /\ phase = "cancelled")           \* th
 WitUnknownThenPub  == ~(cli = "unknown" /\ phase = "published")            \* requests unanswered: CLI unknown, the cut still publishes
 WitBusy            == ~(cli = "busy")                                      \* another cut holds the lock: cut_busy at once, retryable exit
 WitRestartUnknown  == ~(cli = "unknown" /\ restarted /\ ~linkLost)         \* the holder restarted: unknown cut id, CLI unknown over a live link
+WitLostReplyThenOk == ~(cli = "ok" /\ lostOnce)                            \* the terminal reply was lost; the next poll still finds the handle
 =============================================================================

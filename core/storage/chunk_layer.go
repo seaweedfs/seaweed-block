@@ -132,7 +132,7 @@ type chunkLayerImpl struct {
 	cowTransitions int
 	cowClosed      bool
 
-	capMu sync.Mutex // serializes Capture, Evict, Begin/EndBaseInstall
+	capMu captureMutex // serializes Capture, Evict, Begin/EndBaseInstall
 
 	presMu sync.Mutex // serializes a whole presence save: snapshot, fsync, replace, version
 

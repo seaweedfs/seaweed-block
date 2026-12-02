@@ -47,6 +47,7 @@ type ChunkControl interface {
 
 // ChunkCutResponse is the body of a successful POST /chunk/cut (§3.1).
 type ChunkCutResponse struct {
+	CutID         string                      `json:"cutID,omitempty"`
 	CandidateTail *storage.ChunkCandidateTail `json:"candidateTail,omitempty"`
 	VolumeID      string                      `json:"volumeID"`
 	CutLSN        uint64                      `json:"cutLSN"`
@@ -218,6 +219,8 @@ type chunkFrozenRefusalBody struct {
 }
 
 type chunkErrorBody struct {
+	CutID  string `json:"cutID,omitempty"`
+	Reason string `json:"reason,omitempty"`
 	*chunkFrozenRefusalBody
 	Code      string `json:"code"`
 	Message   string `json:"message"`
@@ -324,6 +327,11 @@ func writeChunkFailure(w http.ResponseWriter, err error) {
 		msg = ce.Detail() // the code is in its own field
 	}
 	body := chunkErrorBody{Code: code, Message: msg, Retryable: retryable}
+	var busy *storage.CutBusyError
+	if errors.As(err, &busy) {
+		body.CutID = busy.CutID
+		body.Reason = busy.Reason
+	}
 	var refusal *storage.FrozenRefusal
 	// INV-WS-FREEZE-ACCOUNTING-001: transport observation, never a second forecast.
 	if code == "frozen_tail_too_large" && errors.As(err, &refusal) {
@@ -338,6 +346,10 @@ func writeChunkFailure(w http.ResponseWriter, err error) {
 // attempt was also refused or the re-read failed on the remote; otherwise
 // a refused capture reports why it was refused.
 func chunkErrorCode(err error) (int, string, bool) {
+	var busy *storage.CutBusyError
+	if errors.As(err, &busy) {
+		return http.StatusConflict, "cut_busy", true
+	}
 	if errors.Is(err, chunkstore.ErrSnapshotOperationRetired) {
 		return http.StatusGone, "operation_retired", false
 	}
@@ -527,13 +539,18 @@ func chunkContext(r *http.Request, timeoutMs int64) (context.Context, context.Ca
 }
 
 func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.handleManualCutStatus(w, r)
+		return
+	}
 	if !s.chunkAdmit(w, r, http.MethodPost) {
 		return
 	}
 	var req struct {
-		VolumeID  string `json:"volumeID"`
-		MinLSN    uint64 `json:"minLSN"`
-		TimeoutMs int64  `json:"timeoutMs"`
+		VolumeID   string `json:"volumeID"`
+		MinLSN     uint64 `json:"minLSN"`
+		TimeoutMs  int64  `json:"timeoutMs"`
+		DeadlineNs *int64 `json:"deadlineNs"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
@@ -544,12 +561,43 @@ func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
 	}
 	window := chunkstore.DefaultOpDeadline
 	if req.TimeoutMs > 0 {
-		if req.TimeoutMs > int64((1<<63-1)/int64(time.Millisecond)) {
+		if req.TimeoutMs > int64(((1<<63-1)-int64(manualCutObservationSlack))/int64(time.Millisecond)) {
 			writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "cut window is too large")
 			return
 		}
 		window = time.Duration(req.TimeoutMs) * time.Millisecond
 	}
+	if req.TimeoutMs < 0 {
+		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "cut window must be positive")
+		return
+	}
+	if executor, ok := ctl.(*chunkControl); ok {
+		var deadline time.Time
+		if req.DeadlineNs != nil {
+			deadline = time.Unix(0, *req.DeadlineNs)
+			if !time.Now().Before(deadline) {
+				writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "cut deadline has expired")
+				return
+			}
+		}
+		h, err := executor.startManualCut(r.Context(), req.VolumeID, req.MinLSN, window, deadline)
+		if err != nil {
+			writeChunkFailure(w, err)
+			return
+		}
+		timer := time.NewTimer(window)
+		defer timer.Stop()
+		select {
+		case <-h.done:
+		case <-timer.C:
+		case <-r.Context().Done():
+			return
+		}
+		executor.writeManualCut(w, h)
+		return
+	}
+	// Test and external controls without a process executor retain their
+	// synchronous contract; the production chunkControl always uses handles.
 	ctx, cancel := storage.WithCutProgressWindow(r.Context(), window)
 	defer cancel()
 	res, err := ctl.Cut(ctx, req.VolumeID, req.MinLSN)
@@ -780,6 +828,7 @@ type chunkControl struct {
 	opCtx                    context.Context
 	opCancel                 context.CancelFunc
 	opJobs                   map[string]struct{}
+	cuts                     map[string]*manualCutHandle
 	opClosed, opJoinedClosed bool
 	opJoined                 chan struct{}
 }
