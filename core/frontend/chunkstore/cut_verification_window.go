@@ -2,6 +2,11 @@ package chunkstore
 
 import (
 	"context"
+	"errors"
+
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
@@ -15,10 +20,21 @@ func (s cutVerificationObjects) Stat(ctx context.Context, rel string) (meta layo
 	err = storage.RunCutRequest(ctx, func(step context.Context) error {
 		var callErr error
 		meta, found, callErr = s.ObjectStore.Stat(step, rel)
-		return callErr
+		return cutVerificationError(step, callErr)
 	})
 	return
 }
 func (s cutVerificationObjects) Reuse(ctx context.Context, rel string, expect layout.ObjectMeta, session string) error {
-	return storage.RunCutRequest(ctx, func(step context.Context) error { return s.ObjectStore.Reuse(step, rel, expect, session) })
+	return storage.RunCutRequest(ctx, func(step context.Context) error {
+		return cutVerificationError(step, s.ObjectStore.Reuse(step, rel, expect, session))
+	})
+}
+
+// gRPC deadlines carry a transport status rather than the context sentinel.
+// Normalize only the adapter's own expired call; ordinary failures stay final.
+func cutVerificationError(ctx context.Context, err error) error {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) && status.Code(err) == codes.DeadlineExceeded {
+		return errors.Join(err, context.DeadlineExceeded)
+	}
+	return err
 }
