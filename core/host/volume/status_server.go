@@ -56,6 +56,8 @@ import (
 type StatusServer struct {
 	chunkOwnerMu  sync.Mutex
 	chunkStopping bool
+	cutsOnce      sync.Once
+	cuts          *cutHandles // observed manual cuts (cut_observe.go)
 	view          *AdapterProjectionView
 
 	mu              sync.Mutex
@@ -442,6 +444,9 @@ func (s *StatusServer) externalAccessAllowed() bool {
 // Close gracefully shuts the server down. Idempotent.
 func (s *StatusServer) Close(ctx context.Context) error {
 	if err := s.StopSnapshotOperations(ctx); err != nil {
+		return err
+	}
+	if err := s.cutHandles().close(ctx); err != nil {
 		return err
 	}
 	s.mu.Lock()

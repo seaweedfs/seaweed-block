@@ -220,6 +220,8 @@ type chunkErrorBody struct {
 	Code      string `json:"code"`
 	Message   string `json:"message"`
 	Retryable bool   `json:"retryable"`
+	// CutID names the observed cut an answer is about (cut_observe.go).
+	CutID string `json:"cutID,omitempty"`
 }
 
 // The codes the routes add to the catalog's (B9 §2.2 plus the 2026-11-15
@@ -315,6 +317,12 @@ func writeChunkErr(w http.ResponseWriter, status int, code string, retryable boo
 
 // writeChunkFailure answers err with its B9 code and HTTP status.
 func writeChunkFailure(w http.ResponseWriter, err error) {
+	status, body := chunkFailure(err)
+	writeChunkJSON(w, status, body)
+}
+
+// chunkFailure is writeChunkFailure's HTTP status and body.
+func chunkFailure(err error) (int, chunkErrorBody) {
 	status, code, retryable := chunkErrorCode(err)
 	msg := err.Error()
 	var ce *chunkstore.CatalogError
@@ -328,7 +336,7 @@ func writeChunkFailure(w http.ResponseWriter, err error) {
 		r := refusal.Report
 		body.chunkFrozenRefusalBody = &chunkFrozenRefusalBody{FrozenBudget: r.FrozenBudget, RemainingFreeze: r.RemainingFreeze, GuestFreezeElapsed: r.GuestFreezeElapsed}
 	}
-	writeChunkJSON(w, status, body)
+	return status, body
 }
 
 // chunkErrorCode maps an operation's error to (HTTP status, code,
@@ -521,6 +529,10 @@ func chunkContext(r *http.Request, timeoutMs int64) (context.Context, context.Ca
 }
 
 func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodGet {
+		s.handleChunkCutStatus(w, r)
+		return
+	}
 	if !s.chunkAdmit(w, r, http.MethodPost) {
 		return
 	}
@@ -528,12 +540,21 @@ func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
 		VolumeID  string `json:"volumeID"`
 		MinLSN    uint64 `json:"minLSN"`
 		TimeoutMs int64  `json:"timeoutMs"`
+		// Observe asks for the observed cut (CutTime r6): the answer within
+		// the window, else in_progress with the cut id to poll. Without it
+		// the cut is bounded by the window, as a v1.0 client expects.
+		Observe    bool  `json:"observe"`
+		DeadlineNs int64 `json:"deadlineNs"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
 	}
 	ctl := s.chunkTarget(w, req.VolumeID)
 	if ctl == nil {
+		return
+	}
+	if req.Observe {
+		s.observedCut(w, r, ctl, req.VolumeID, req.MinLSN, req.TimeoutMs, req.DeadlineNs)
 		return
 	}
 	ctx, cancel := chunkContext(r, req.TimeoutMs)
