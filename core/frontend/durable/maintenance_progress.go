@@ -60,7 +60,29 @@ func maintenancePass(ctx context.Context, layer storage.ChunkLayer, current func
 			slot.mu.Unlock()
 		}
 	})
-	err := boundedPass(passCtx, layer, current, 0, fn)
+	// This watcher belongs only to maintenance. It never holds the progress
+	// mutex while consulting storage, and is joined before the pass returns.
+	watchCtx, stopWatch := context.WithCancel(passCtx)
+	watchDone := make(chan struct{})
+	go func() {
+		defer close(watchDone)
+		tick := time.NewTicker(chunkSchedulePoll)
+		defer tick.Stop()
+		for {
+			select {
+			case <-watchCtx.Done():
+				return
+			case <-tick.C:
+				if layer.Fenced() || !current() {
+					cancel(context.Canceled)
+					return
+				}
+			}
+		}
+	}()
+	err := fn(passCtx)
+	stopWatch()
+	<-watchDone
 	mu.Lock()
 	if passCtx.Err() == nil && time.Since(last) >= window {
 		stall()

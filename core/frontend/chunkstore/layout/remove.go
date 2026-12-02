@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"path"
 	"sort"
 	"sync"
 )
@@ -119,6 +118,9 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 			defer wg.Done()
 			for i := range jobs {
 				tags[i].meta, tags[i].found, tags[i].err = c.os.Stat(ctx, rels[i])
+				if tags[i].err == nil && tags[i].found {
+					ReportMaintenanceObject(ctx, tags[i].meta.Volume.String()+"/"+rels[i])
+				}
 			}
 		}()
 	}
@@ -225,11 +227,7 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		live = c.metadata
 	}
 	report := func(rel string) {
-		identity := h.VolumeID.String() + "/" + rel
-		if c.r != nil && kind != ListDir {
-			identity = path.Join(c.r.base, c.r.vol, rel)
-		}
-		ReportMaintenanceObject(ctx, identity)
+		ReportMaintenanceObject(ctx, h.VolumeID.String()+"/"+rel)
 	}
 	for i, rel := range rels {
 		if err := ctx.Err(); err != nil {

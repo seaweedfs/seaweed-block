@@ -217,3 +217,5 @@ core/frontend/chunkstore/maintenance_request.go	CutTime.CallTimeout
 core/frontend/chunkstore/layout/maintenance_progress.go	CutTime.Complete
 core/frontend/chunkstore/layout/remove.go	CutTime.Complete
 core/frontend/chunkstore/retain_b.go	CutTime.Complete
+core/frontend/chunkstore/layout/read.go	CutTime.Complete
+core/frontend/chunkstore/layout/list_chain.go	CutTime.Complete

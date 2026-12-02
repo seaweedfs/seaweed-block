@@ -1483,18 +1483,11 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 }
 
 // boundedPass runs fn with a context that ends after timeout, or as soon
-// as the layer is fenced or the attachment is no longer current. A zero timeout
-// leaves time control to the caller (maintenance owns its inactivity window). The
+// as the layer is fenced or the attachment is no longer current. The
 // projection has no change channel: one bounded watcher belongs to the
 // pass, never to an individual tick, and is joined before return.
 func boundedPass(ctx context.Context, layer storage.ChunkLayer, current func() bool, timeout time.Duration, fn func(context.Context) error) error {
-	var passCtx context.Context
-	var cancel context.CancelFunc
-	if timeout > 0 {
-		passCtx, cancel = context.WithTimeout(ctx, timeout)
-	} else {
-		passCtx, cancel = context.WithCancel(ctx)
-	}
+	passCtx, cancel := context.WithTimeout(ctx, timeout)
 	watchDone := make(chan struct{})
 	go func() {
 		defer close(watchDone)

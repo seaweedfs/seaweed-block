@@ -483,3 +483,26 @@ func TestListWritesMatchExportedCensus(t *testing.T) {
 	}
 	check(CauseListAdvance, before, after)
 }
+
+func TestMaintenanceListPreparationReportsOnlyAuthenticatedPages(t *testing.T) {
+	s, c, p := chainFixture(t)
+	if _, err := StageListPage(context.Background(), s, me, "s1", p); err != nil {
+		t.Fatal(err)
+	}
+	seen := map[string]int{}
+	ctx := WithMaintenanceProgress(context.Background(), func(id string) { seen[id]++ })
+	if _, err := readListPage(ctx, s, p.VolumeID, c); err != nil {
+		t.Fatal(err)
+	}
+	rel, _ := c.Ref.Path()
+	if seen[p.VolumeID.String()+"/"+rel] != 1 {
+		t.Fatalf("completed page not reported: %v", seen)
+	}
+	c.Producer = "foreign"
+	if _, err := readListPage(ctx, s, p.VolumeID, c); !errors.Is(err, ErrIdentity) {
+		t.Fatal(err)
+	}
+	if seen[p.VolumeID.String()+"/"+rel] != 1 {
+		t.Fatal("failed preparation earned progress")
+	}
+}

@@ -133,7 +133,11 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 	}
 	res := RetainResult{Policy: p, Decisions: retain.Plan(p, snaps, now), Deleted: []string{}, DryRun: dryRun}
 	for _, d := range res.Decisions {
+		report := func() {
+			layout.ReportMaintenanceObject(ctx, fmt.Sprintf("%s/snapshot/%s/%d", v.ID, d.Name, h.Snapshots[d.Name].Gen))
+		}
 		if d.Keep {
+			report()
 			continue
 		}
 		if dryRun {
@@ -143,12 +147,13 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 		if _, err := layout.RunRetireSnapshot(ctx, s, d.Name, now.UnixNano()); err != nil {
 			if errors.Is(err, layout.ErrPinned) || errors.Is(err, layout.ErrHasDependents) {
 				res.Refused = append(res.Refused, d.Name)
+				report()
 				continue
 			}
 			return res, err
 		}
 		res.Deleted = append(res.Deleted, d.Name)
-		layout.ReportMaintenanceObject(ctx, fmt.Sprintf("%s/snapshot/%s/%d", v.ID, d.Name, h.Snapshots[d.Name].Gen))
+		report()
 	}
 	return res, nil
 }
