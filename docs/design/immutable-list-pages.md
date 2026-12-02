@@ -246,14 +246,14 @@ without dropping references or replacing pending work. Its producer publishes
 the dropped references' list in the same HEAD write that drops them; it retries
 after a consumer frees capacity. The current format has one `Head.List` slot.
 
-These are activation requirements for the next wiring slice, not behavior
-enabled by this Draft. QueueCap and VolDelSweep have passed their model runs. The additional
-lease-end window-origin model also passed (VolDelSweep r2, rows 389-395).
-Scheduled late resweep still requires its executor wiring and crash controls. The current volume-delete implementation still re-lists
-when retried and has no persisted resweep phase.
+QueueCap and VolDelSweep have passed their model runs, including the
+lease-end window-origin refinement (VolDelSweep r2, rows 389-395).
+The Draft wires scheduled resweeps through the CLI and durable cursor;
+real-process crash qualification and activation review remain pending.
+The atomic cut/upload-intent producers remain a separate incomplete slice.
 
 The dormant version-1 HEAD field `volume_delete` is distinct from a snapshot
-intent's target. It holds the volume deletion's first publishing `generation`,
+intent's target. It holds the volume deletion cursor's first publishing `generation`,
 directory `phase` (`root`, `seg`, `pool`, `lists`), canonical relative `after`
 position, completed `pass` number and durable `pass_start_ns`. A later pass must never reuse an earlier
 pass's identity. The enclosing HEAD supplies the full VolumeID; a future or
@@ -275,13 +275,12 @@ initial pass or resweep that merely finishes after that time still returns
 to waiting. `BeginResweep` preserves the window and records the new start;
 `AdvancePage` moves through root, segment, pool and list phases only after
 the executor reports successful effects. These pure position calculations
-do not themselves apply effects or perform a HEAD CAS. The future executor
-must CAS against the exact position whose page it applied.
+do not themselves apply effects or perform a HEAD CAS. The executor CASes against the exact position whose page it applied.
 
 This field has strict codecs and a fixed golden. The catalog page executor
 now writes it; whole-process crash qualification and activation review remain pending.
 Other transitions retain it without aliasing it to their receiver. Version-0
-HEADs refuse it. Executor lifetime and policy admission remain wiring work;
+HEADs refuse it. The CLI now owns executor lifetime and admits the persisted policy;
 decoding these facts alone does not start a sweep or make a terminal-delete claim.
 
 ### Candidate-shard decoding cost
