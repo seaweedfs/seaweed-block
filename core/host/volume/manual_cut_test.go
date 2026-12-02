@@ -101,7 +101,7 @@ func TestManualCutHTTPReturnsHandleAndCloseJoinsWorker(t *testing.T) {
 		defer c.closeSnapshotOperations(context.Background())
 		server := chunkServer(t, c, true)
 		start := time.Now()
-		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
+		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":1000}`, "")
 		if w.Code != 202 || time.Since(start) != 400*time.Millisecond {
 			t.Fatalf("admission HTTP=%d elapsed=%s body=%s", w.Code, time.Since(start), w.Body.String())
 		}
@@ -147,11 +147,11 @@ func TestManualCutBusyNamesTheRunningCaptureWithoutQueueing(t *testing.T) {
 		server := chunkServer(t, c, true)
 		first := make(chan *httptest.ResponseRecorder, 1)
 		go func() {
-			first <- serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
+			first <- serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":1000}`, "")
 		}()
 		<-entered
 		start := time.Now()
-		busy := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
+		busy := serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":1000}`, "")
 		var refusal chunkErrorBody
 		if err := json.Unmarshal(busy.Body.Bytes(), &refusal); err != nil {
 			t.Fatal(err)
@@ -188,7 +188,7 @@ func TestManualCutObserverCancellationDoesNotCancelAdmittedWork(t *testing.T) {
 		server := chunkServer(t, c, true)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		request := httptest.NewRequest(http.MethodPost, "/chunk/cut", strings.NewReader(`{"volumeID":"v1","timeoutMs":1000}`)).WithContext(ctx)
+		request := httptest.NewRequest(http.MethodPost, "/chunk/cut", strings.NewReader(`{"observe":true,"volumeID":"v1","timeoutMs":1000}`)).WithContext(ctx)
 		request.RemoteAddr = "127.0.0.1:1"
 		returned := make(chan struct{})
 		go func() { defer close(returned); server.chunkMux().ServeHTTP(httptest.NewRecorder(), request) }()
@@ -209,6 +209,39 @@ func TestManualCutObserverCancellationDoesNotCancelAdmittedWork(t *testing.T) {
 		poll := serve(t, server, http.MethodGet, "/chunk/cut?volumeID=v1&cutID="+h.id, "", "")
 		if poll.Code != 200 {
 			t.Fatalf("admitted result lost: %s", poll.Body.String())
+		}
+	})
+}
+
+func TestManualCutLegacyPostKeepsTerminalAnswerWithoutHandle(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &handleCutProvider{work: func(ctx context.Context) (storage.ChunkCutResult, error) {
+			storage.ReportCutObjectVerified(ctx)
+			time.Sleep(100 * time.Millisecond)
+			return storage.ChunkCutResult{H: 7}, nil
+		}}
+		p.fakeChunkProvider.cut = storage.ChunkCutResult{H: 7}
+		c := cutControlForHandles(p)
+		defer c.closeSnapshotOperations(context.Background())
+		server := chunkServer(t, c, true)
+		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
+		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "cutID") || p.calls != 0 || p.cuts != 1 || len(c.cuts) != 0 {
+			t.Fatalf("legacy answer HTTP=%d body=%s admissions=%d cuts=%d handles=%d", w.Code, w.Body.String(), p.calls, p.cuts, len(c.cuts))
+		}
+	})
+}
+
+func TestManualCutLegacyPostRetainsItsRequestDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &handleCutProvider{}
+		p.cutCheck = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+		c := cutControlForHandles(p)
+		defer c.closeSnapshotOperations(context.Background())
+		server := chunkServer(t, c, true)
+		began := time.Now()
+		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
+		if time.Since(began) != time.Second || w.Code == http.StatusAccepted || p.calls != 0 || p.cuts != 1 || len(c.cuts) != 0 {
+			t.Fatalf("legacy bound elapsed=%s HTTP=%d body=%s admissions=%d cuts=%d", time.Since(began), w.Code, w.Body.String(), p.calls, p.cuts)
 		}
 	})
 }

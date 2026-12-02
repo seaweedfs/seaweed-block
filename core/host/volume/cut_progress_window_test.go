@@ -48,7 +48,7 @@ func TestManualCutProgressingBeyondFiveMinutesFinishesWithOneAdmission(t *testin
 		}
 		server := chunkServer(t, NewChunkControl(p, fixture.Catalog, fixture.Ref), true)
 		began := time.Now()
-		w := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1"}`, ""))
+		w := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1"}`, ""))
 		var answer struct {
 			CutLSN uint64 `json:"cutLSN"`
 			Stats  struct {
@@ -81,7 +81,7 @@ func TestManualCutCallTimeoutRetriesWithoutEndingTheWindow(t *testing.T) {
 		}
 		server := chunkServer(t, NewChunkControl(p, fixture.Catalog, fixture.Ref), true)
 		began := time.Now()
-		w := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":120000}`, ""))
+		w := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":120000}`, ""))
 		if w.Code != http.StatusOK || time.Since(began) < 30*time.Second || time.Since(began) >= 2*time.Minute {
 			t.Fatalf("a per-call expiry ended a healthy window: elapsed=%s HTTP=%d body=%s", time.Since(began), w.Code, w.Body.String())
 		}
@@ -97,7 +97,7 @@ func TestManualCutSilenceReturnsTypedStallAtItsWindow(t *testing.T) {
 		}
 		server := chunkServer(t, NewChunkControl(p, fixture.Catalog, fixture.Ref), true)
 		began := time.Now()
-		w := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, ""))
+		w := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":2000}`, ""))
 		var body struct {
 			Code      string `json:"code"`
 			Retryable bool   `json:"retryable"`
@@ -139,7 +139,7 @@ func TestManualCutStallRetryKeepsProgressAndReportsAttemptCounters(t *testing.T)
 		}
 		server := chunkServer(t, NewChunkControl(p, fixture.Catalog, fixture.Ref), true)
 		began := time.Now()
-		failed := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, ""))
+		failed := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":2000}`, ""))
 		var failure struct {
 			Code string `json:"code"`
 		}
@@ -148,7 +148,7 @@ func TestManualCutStallRetryKeepsProgressAndReportsAttemptCounters(t *testing.T)
 			t.Fatalf("completed upload did not renew its window: elapsed=%s body=%s puts=%d", time.Since(began), failed.Body.String(), fixture.Blobs.Puts())
 		}
 		retry = true
-		answer := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, ""))
+		answer := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":2000}`, ""))
 		var success struct {
 			Stats struct {
 				UploadedChunks   int `json:"uploadedChunks"`
@@ -161,7 +161,7 @@ func TestManualCutStallRetryKeepsProgressAndReportsAttemptCounters(t *testing.T)
 		if answer.Code != 200 || success.Stats.UploadedChunks != 1 || success.Stats.StagedChunksUsed != 1 {
 			t.Fatalf("retry attempt counters: HTTP=%d body=%s", answer.Code, answer.Body.String())
 		}
-		noop := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, ""))
+		noop := awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":2000}`, ""))
 		if err := json.Unmarshal(noop.Body.Bytes(), &success); err != nil {
 			t.Fatal(err)
 		}
@@ -182,7 +182,7 @@ func TestManualCutTimedOutCallsDoNotRenewProgress(t *testing.T) {
 		server := chunkServer(t, NewChunkControl(p, fixture.Catalog, fixture.Ref), true)
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
-		req := httptest.NewRequest(http.MethodPost, "/chunk/cut", strings.NewReader(`{"volumeID":"v1","timeoutMs":90000}`)).WithContext(ctx)
+		req := httptest.NewRequest(http.MethodPost, "/chunk/cut", strings.NewReader(`{"observe":true,"volumeID":"v1","timeoutMs":90000}`)).WithContext(ctx)
 		req.RemoteAddr = "127.0.0.1:1"
 		w := httptest.NewRecorder()
 		began := time.Now()

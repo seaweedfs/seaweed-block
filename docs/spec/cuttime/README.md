@@ -28,3 +28,5 @@ on reads. `TestManualCutHandlesKeepLostTerminalRepliesUntilTheirOwnWindow`,
 `TestManualCutObserverCancellationDoesNotCancelAdmittedWork` cover retention,
 restart, cancellation and admission. Native/race and real CLI qualification
 remain owed; the PR remains Draft.
+
+The polling projection is opt-in: POST `observe:true`. Requests without it retain the legacy terminal-only answer and request deadline, allocate no handle, and never receive 202. The new CLI always opts in. Upload and successful own-object verification completions share the same sequence/window update; `timeoutMs` supplies the observed cut's own window.

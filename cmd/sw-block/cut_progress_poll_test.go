@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,6 +30,10 @@ func TestCutCLIStartsOnceThenOnlyPollsTheReturnedID(t *testing.T) {
 		installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
 			if r.Method == http.MethodPost {
 				posts++
+				var admission map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&admission); err != nil || admission["observe"] != true {
+					t.Errorf("missing observe opt-in: %v err=%v", admission, err)
+				}
 				if posts > 1 {
 					return cutPollReply(503, `{"code":"cut_busy","retryable":true}`), nil
 				}

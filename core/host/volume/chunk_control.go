@@ -551,6 +551,7 @@ func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
 		MinLSN     uint64 `json:"minLSN"`
 		TimeoutMs  int64  `json:"timeoutMs"`
 		DeadlineNs *int64 `json:"deadlineNs"`
+		Observe    bool   `json:"observe"`
 	}
 	if !decodeChunkBody(w, r, &req) {
 		return
@@ -571,7 +572,7 @@ func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
 		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "cut window must be positive")
 		return
 	}
-	if executor, ok := ctl.(*chunkControl); ok {
+	if executor, ok := ctl.(*chunkControl); ok && req.Observe {
 		var deadline time.Time
 		if req.DeadlineNs != nil {
 			deadline = time.Unix(0, *req.DeadlineNs)
@@ -597,9 +598,9 @@ func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
 		executor.writeManualCut(w, h)
 		return
 	}
-	// Test and external controls without a process executor retain their
-	// synchronous contract; the production chunkControl always uses handles.
-	ctx, cancel := storage.WithCutProgressWindow(r.Context(), window)
+	// Unobserved clients retain one terminal answer and the legacy total
+	// request bound. Only an explicit observer can receive a polling handle.
+	ctx, cancel := chunkContext(r, req.TimeoutMs)
 	defer cancel()
 	res, err := ctl.Cut(ctx, req.VolumeID, req.MinLSN)
 	if err != nil {
