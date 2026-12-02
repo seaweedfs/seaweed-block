@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
 
 // runVerifyBounded runs verify and fails the test if it has not returned
@@ -24,10 +26,21 @@ func runVerifyBounded(t *testing.T, bound time.Duration, args ...string) (int, s
 		out, errs string
 	}
 	done := make(chan result, 1)
+	joined := make(chan struct{})
 	go func() {
+		defer close(joined)
 		code, out, errs := runChunk(append([]string{"verify"}, args...)...)
 		done <- result{code, out, errs}
 	}()
+	// Registered after the fixture's cleanups, so it runs before them: the
+	// command is joined before the globals it reads are restored.
+	t.Cleanup(func() {
+		select {
+		case <-joined:
+		case <-time.After(30 * time.Second):
+			t.Error("a verify command was never joined")
+		}
+	})
 	select {
 	case r := <-done:
 		return r.code, r.out, r.errs
@@ -289,6 +302,59 @@ func TestVerifyWatchRenewsOnlyInsideTheWindow(t *testing.T) {
 			now = base.Add(tc.at + 99*time.Millisecond) // within the renewed window
 			if w.check() {
 				t.Fatal("a window renewed inside it expired before its new end")
+			}
+		})
+	}
+}
+
+// A pass ended inside its final HEAD confirmations publishes no absence or
+// reachability conclusion: with a real orphan planted, the control (no
+// stall) reports it, and a stalled confirmation ends incomplete with
+// OrphansChecked false and no ORPHAN or MISSING finding, naming the
+// no-progress cause.
+func TestOpsChunk_VerifyStalledConfirmationSuppressesOrphanConclusions(t *testing.T) {
+	for _, stalled := range []bool{false, true} {
+		t.Run(map[bool]string{false: "control", true: "stalled confirmation"}[stalled], func(t *testing.T) {
+			mem, chunk1 := verifyCLIFixture(t)
+			// A segment no reachable root names (the orphan scan covers roots
+			// and segments).
+			root := strings.TrimSuffix(chunk1, "/"+layout.NameChunk(1, bytes.Repeat([]byte{0x31}, 4096)).Path())
+			c := layout.NameChunk(7, bytes.Repeat([]byte{0x77}, 4096))
+			ownerID, err := layout.NewVolumeID() // the segment is never followed: any owner id
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, segs, err := layout.Build(map[uint64]layout.Ref{7: {Owner: "v1", OwnerID: ownerID, Chunk: c}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for n, b := range segs {
+				orphan := path.Join(root, n.Path())
+				if err := mem.CreateEntry(context.Background(), path.Dir(orphan), &filerpb.Entry{Name: path.Base(orphan), Content: b}, true); err != nil {
+					t.Fatal(err)
+				}
+			}
+			s := listStore{manifestFixtureFiler: mem}
+			if stalled {
+				s.stallHead = 2
+			}
+			withListStore(t, s)
+			code, out, errs := runVerifyBounded(t, 5*time.Second, "--volume", "v1", "--master", "m:1", "--chunk-filer", "filer:18888", "--orphans", "--timeout", "200ms")
+			res := decodeVerify(t, out)
+			orphans := 0
+			for _, f := range res.Findings {
+				if f.Class == layout.FindOrphan || f.Class == layout.FindMissing {
+					orphans++
+				}
+			}
+			if !stalled {
+				if code != chunkExitFindings || !res.Complete || !res.OrphansChecked || orphans == 0 {
+					t.Fatalf("control: exit %d, result %+v, err %q; want the planted orphan reported (exit 3)", code, res, errs)
+				}
+				return
+			}
+			if code != chunkExitFailed || res.Complete || res.OrphansChecked || orphans != 0 || !strings.Contains(res.Incomplete, "no object read completed") {
+				t.Fatalf("stalled confirmation: exit %d, result %+v, err %q; want incomplete, OrphansChecked false, no ORPHAN/MISSING, the no-progress cause", code, res, errs)
 			}
 		})
 	}
