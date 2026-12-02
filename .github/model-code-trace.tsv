@@ -260,3 +260,4 @@ core/storage/chunk_layer.go	CutWindow.Retry
 core/storage/chunk_layer.go	CutWindow.Publish
 core/frontend/durable/provider_chunk.go	CutWindow.Fail
 core/host/volume/chunk_control.go	CutWindow.Fail
+core/frontend/chunkstore/cut_verification_window.go	CutWindow.CallTimeout

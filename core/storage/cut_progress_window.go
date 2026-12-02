@@ -100,3 +100,24 @@ func (l *chunkLayerImpl) completedCutUpload(ctx context.Context, bytes int) {
 	l.cutUploadBytes.Add(int64(bytes))
 	reportCompletedCutUpload(ctx)
 }
+
+// RunCutRequest bounds one metadata request inside a cut, retrying only its
+// own expired calls. It never renews upload progress and leaves non-cut
+// callers and ordinary operational failures unchanged.
+func RunCutRequest(ctx context.Context, call func(context.Context) error) error {
+	if _, ok := ctx.Value(cutWindowKey{}).(*cutProgressWindow); !ok {
+		return call(ctx)
+	}
+	for {
+		if err := ctx.Err(); err != nil {
+			return CutWindowError(ctx, err)
+		}
+		step, cancel := context.WithTimeout(ctx, CutRequestTimeout)
+		err := call(step)
+		expired := errors.Is(step.Err(), context.DeadlineExceeded)
+		cancel()
+		if !expired || !errors.Is(err, context.DeadlineExceeded) {
+			return CutWindowError(ctx, err)
+		}
+	}
+}

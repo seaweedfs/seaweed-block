@@ -727,7 +727,8 @@ model run, rather than claiming a second run by this implementation.
 The source model's LF-normalized SHA-256 was `01f748c95ce0f7b6bbe71e1c639600adf5acc4d4c398686550a76b4d88f62b3a`.
 The committed copy removes internal provenance references in comments only.
 
-Projection: CutWindow.Start/CallTimeout -> chunk_upload.go per-call contexts;
+Projection: CutWindow.Start/CallTimeout -> chunk_upload.go per-call contexts and
+cut_verification_window.go individual object verification/adoption requests;
 Complete/Tick/Fail -> cut_progress_window.go; Retry/Publish -> the existing
 retained-image and conditional-publication paths in chunk_layer.go.
 The CLI's same-request progress observation remains an explicit incomplete
