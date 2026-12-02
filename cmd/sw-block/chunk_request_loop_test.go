@@ -342,14 +342,18 @@ func TestChunkLoopReportsTheHolderProgressSinceTheFirstRequest(t *testing.T) {
 	}
 }
 
-// cut and the plain detach loop the same way; the sealed generation is printed once.
-func TestChunkCutAndPlainDetachRepeatTimedOutRequests(t *testing.T) {
+// A cut with an unidentified admission outcome must not start a second cut.
+// Plain detach retains its retry loop; the sealed generation is printed once.
+func TestChunkCutUnknownIsNotRepostedAndPlainDetachRetries(t *testing.T) {
 	shortLoop(t, 200*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond)
 	s := &scripted{replies: []scriptedReply{{503, cutUnknown}, {200, `{"volumeID":"v1","cutLSN":9}`}}}
 	srv := s.start(t)
 	code, out, errs := runChunk("cut", "--volume", "v1", "--status-addr", srv.URL, "--timeout", "5s")
-	if code != 0 || out != `{"volumeID":"v1","cutLSN":9}` || len(s.recorded()) != 2 {
+	if code != chunkExitUnknown || !strings.Contains(out, `"code":"outcome_unknown"`) || len(s.recorded()) != 1 {
 		t.Fatalf("cut: exit %d stdout %q stderr %q, %d requests", code, out, errs, len(s.recorded()))
+	}
+	if s.recorded()[0].body["observe"] != true {
+		t.Fatal("cut did not opt in to read-only observation")
 	}
 	if strings.Contains(errs, "stopped guest I/O") {
 		t.Fatalf("cut stderr %q: an outcome_unknown cut does not stop guest I/O", errs)
