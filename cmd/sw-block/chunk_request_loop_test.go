@@ -388,8 +388,8 @@ func TestChunkDetachOutcomeUnknownSettles(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// A non-plain detach still settles by repeating the request. An observed
-			// plain detach is settled by the holder on its own handle (r2.942;
-			// TestAStopWithALostPublishAnswerSettlesOnTheSameHandle), never re-posted.
+			// plain detach is never re-posted: a handle the holder ends outcome_unknown
+			// is reported unknown.
 			for _, plain := range []bool{false} {
 				s := &scripted{replies: tc.replies}
 				srv := s.start(t)

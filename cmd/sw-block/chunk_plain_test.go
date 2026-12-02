@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 )
 
 // M5 PlainStop -> Quiesce, INV-CUT-PLAIN-DETACH-001: encode the existing
@@ -49,4 +51,24 @@ func TestOpsChunkPlainDetachPreservesTypedFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An observed plain detach whose handle the holder ends outcome_unknown is
+// reported unknown (exit 3) at once: one admission, one read, no re-POST.
+func TestOpsChunkPlainDetachHandleEndedUnknownIsReportedAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start, posts, polls := time.Now(), 0, 0
+		installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost {
+				posts++
+				return cutPollReply(202, `{"code":"in_progress","cutID":"d1","sequence":1}`), nil
+			}
+			polls++
+			return cutPollReply(503, `{"code":"outcome_unknown","cutID":"d1","message":"publish answer lost","retryable":true}`), nil
+		})
+		code, out, _ := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", "http://holder", "--timeout", "1m")
+		if code != 3 || posts != 1 || polls != 1 || !strings.Contains(out, `"code":"outcome_unknown"`) || time.Since(start) >= time.Minute {
+			t.Fatalf("code=%d posts=%d polls=%d elapsed=%s out=%s", code, posts, polls, time.Since(start), out)
+		}
+	})
 }
