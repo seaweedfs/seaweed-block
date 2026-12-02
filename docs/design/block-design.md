@@ -425,24 +425,28 @@ per-attempt phase logs and rate samples retain their existing scope.
 
 ### Cut CLI observation projection (Draft)
 
-The client re-sends one request ID and accepts only that cut's sequence rises
+The client POSTs once, then polls read-only status by the holder's in-memory
+cut ID. It accepts only that cut's sequence rises
 as progress. `--timeout` remains 60 seconds by default, now an inactivity
 window; observation adds five seconds of slack. `--deadline` is an optional
 absolute RFC3339 timestamp. A stalled terminal answer exits 1; unanswered or
-unchanging observation expires as `outcome_unknown`, exit 3, with the ID to
-resume. Request replies use the existing JSON HTTP transport.
+unchanging observation expires as `outcome_unknown`, exit 3. An unknown ID
+after holder restart also exits unknown. Immediate admission `cut_busy` exits
+4 (retryable); it never re-POSTs the CLI's own cut. Replies use JSON HTTP.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Polling
+    [*] --> Admission: POST once
+    Admission --> Polling: in_progress with cut ID
+    Admission --> Busy: capture lock held
     Polling --> Polling: same ID, sequence rise / renew Wc
     Polling --> Polling: same sequence or unanswered / do not renew
     Polling --> Success: terminal result
     Polling --> Failed: cut_stalled
-    Polling --> Unknown: Wc silent or absolute deadline
+    Polling --> Unknown: Wc silent, holder restart or absolute deadline
 ```
 
-The CLI policy has transport-level controls; server receipt admission,
-publication reconciliation, retry-set identity and the format gate are still
-unimplemented refinements. The existing snapshot receipt supports create and
-delete only. This section does not claim a complete or merge-ready cut API.
+The CLI policy has transport-level controls. Server worker ownership,
+in-memory handle retention and restart integration are still unimplemented.
+Cuts do not use snapshot receipts. This section does not claim a complete or
+merge-ready cut API. The model and supplied run are in `docs/spec/cuttime`.

@@ -736,3 +736,17 @@ projection in cut-time-resource-grid.tsv; this core slice is not the complete
 CLI time-contract fix. Remote adapters must honor cancellation and join owned
 workers. Authority, storage durability and conditional HEAD publication are
 separate existing proof obligations.
+
+### Cut CLI observation
+
+[CutTime r5](cuttime/CutTime.tla) adds completed per-object steps, immediate
+manual-cut busy refusal, and one admission POST followed by read-only status
+polls using the holder's in-memory cut ID. A restart loses that ID and answers
+unknown, while stored immutable work remains adoptable. Only the observed
+cut's sequence rises renew the CLI window; a selected deadline stays absolute.
+[Configurations](cuttime/cfg), [supplied verdicts](cuttime/recorded-r5/verdicts.txt)
+and [recorded coverage](cuttime/recorded-r5/coverage.txt) preserve the model
+owner's 26/26 exhaustive results, with no bound verdict. This is not a new
+implementation-side model run. The CLI transport projection is tested;
+server worker ownership and bounded terminal-handle retention remain Draft
+refinement obligations in the cut resource grid.
