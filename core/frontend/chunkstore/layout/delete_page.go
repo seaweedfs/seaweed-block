@@ -58,9 +58,17 @@ func DeleteVolumePage(ctx context.Context, st HeadStore, auth DeleteAuthority, i
 	if identity.VolumeID != id {
 		return Head{}, ErrIdentity
 	}
+	if identity.Version < HeadVersion1 && FormatLevelOf(ctx) < 1 {
+		return Head{}, ErrFormatLevelBelowHeadVersion
+	}
 	if identity.VolumeDelete == nil {
 		if auth == nil {
 			return Head{}, ErrMalformed
+		}
+		// Reject an invalid policy before acquiring permanent authority. This
+		// sample is discarded; RunMarkDeleting samples again after lease end.
+		if _, err := policy.position(identity.Gen + 1); err != nil {
+			return Head{}, err
 		}
 		if err := auth.Reserve(ctx); err != nil {
 			return Head{}, err

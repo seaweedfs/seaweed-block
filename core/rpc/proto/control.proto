@@ -453,6 +453,8 @@ message ClusterStatusResponse {
     repeated ObservationCondition conditions = 7;
     repeated ClusterEvent events = 8;
     repeated string non_claims = 9;
+    // Authoritative, monotone finalized cluster level; absent on old masters = 0.
+    uint32 format_level = 10;
 }
 
 message NodeEvidence {

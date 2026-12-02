@@ -240,8 +240,9 @@ func chunkShowContext(ctx context.Context, args []string, stdout, stderr io.Writ
 			return nil, err
 		}
 		body := struct {
-			Volume *layout.Volume `json:"volume"`
-			Head   *layout.Head   `json:"head"`
+			Volume       *layout.Volume `json:"volume"`
+			Head         *layout.Head   `json:"head"`
+			SweepPending bool           `json:"sweep_pending,omitempty"`
 		}{}
 		if v, ok, err := s.ReadVolumeRecord(ctx); err != nil {
 			return nil, err
@@ -252,6 +253,7 @@ func chunkShowContext(ctx context.Context, args []string, stdout, stderr io.Writ
 			return nil, err
 		} else if ok {
 			body.Head = &h
+			body.SweepPending = h.VolumeDelete != nil && h.VolumeDelete.Phase != layout.SweepPhaseSwept
 		}
 		return body, nil
 	})
@@ -355,6 +357,7 @@ func layoutCode(err error) string {
 		err  error
 		code string
 	}{
+		{layout.ErrFormatLevelBelowHeadVersion, "format_level_below_head_version"},
 		{layout.ErrQueueFull, chunkstore.CodeQueueFull},
 		{layout.ErrNoSnapshot, "snapshot_not_found"},
 		{layout.ErrHasDependents, "snapshot_has_dependents"},

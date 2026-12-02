@@ -279,8 +279,7 @@ do not themselves apply effects or perform a HEAD CAS. The future executor
 must CAS against the exact position whose page it applied.
 
 This field has strict codecs and a fixed golden. The catalog page executor
-now writes it; CLI activation and whole-process crash qualification remain
-pending.
+now writes it; whole-process crash qualification and activation review remain pending.
 Other transitions retain it without aliasing it to their receiver. Version-0
 HEADs refuse it. Executor lifetime and policy admission remain wiring work;
 decoding these facts alone does not start a sweep or make a terminal-delete claim.
@@ -320,9 +319,8 @@ passes advance the durable position; elapsed time by itself cannot do so.
 Exit 0 means swept, or sweep_pending when explicitly requested with
 --no-wait-sweep. Interruption is exit 75 and resumable; other errors are exit 1.
 The JSON answer carries the same state. Objects arriving after swept belong
-to the report-only orphan scan. This paragraph records the required CLI
-contract; these CLI entry points and their status projection are not yet
-implemented by this Draft.
+to the report-only orphan scan. The CLI entry points and pending status projection are wired in this Draft;
+Linux process-crash/race qualification and activation review remain pending.
 
 ### Bounded volume-delete executor seam
 
@@ -347,5 +345,9 @@ never grants an effect.
 
 The internal cursor writer has no caller outside the ordered page executor;
 the source guards enforce that restriction and the source-release/removal/
-final-cursor order. This remains a Draft seam until the CLI and real-process
-crash controls pass.
+final-cursor order. This remains a Draft until real-process crash controls and integration
+review pass. The tagged crash control starts a real filer and kills the
+owned child both before a cursor write and after persistence with its reply
+held. A new executor reconstructs from HEAD, removes a late object and
+abandoned list metadata, preserves VOLUME and reads an independent keeper
+volume. Its injected policy clock is not a real-duration soak claim.

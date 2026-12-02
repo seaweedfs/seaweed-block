@@ -3,6 +3,7 @@ package chunkstore
 import (
 	"context"
 	"errors"
+	"path"
 	"testing"
 	"time"
 
@@ -13,6 +14,42 @@ import (
 type volumePageProbe struct {
 	Filer
 	calls int
+}
+
+func TestCatalogVolumeDeletePagesReleaseSourcesBeforeRootEffects(t *testing.T) {
+	ctx := layout.WithFormatLevel(context.Background(), 1)
+	c, filer, _, source, target := rerunFixture(t)
+	now := time.Unix(0, 100)
+	policy := layout.DeleteSweepPolicy{RequestBound: time.Minute, Interval: time.Second, Now: func() time.Time { return now }}
+	checked := false
+	filer.failDelete = func(full string) error {
+		if path.Dir(full) != path.Join(c.base, target.Dir(), layout.RootDir) {
+			return nil
+		}
+		// The fake invokes this hook under its own lock; inspect the copied
+		// source entry directly rather than recursively calling the filer.
+		e := filer.entries[path.Join(c.base, source.Dir(), layout.HeadName)]
+		h, err := DecodeLayoutHeadEntry(e, source.ID)
+		if err != nil || len(h.Snapshots["daily"].Dependents) != 0 {
+			return errors.New("target root removed before durable source release")
+		}
+		checked = true
+		return nil
+	}
+	defer func() { filer.failDelete = nil }()
+	for range 20 {
+		h, err := c.SweepVolumePage(ctx, target, okDeleteAuthority{}, policy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.VolumeDelete.Phase == layout.SweepPhaseWaiting {
+			if !checked {
+				t.Fatal("control did not reach a target root deletion")
+			}
+			return
+		}
+	}
+	t.Fatal("initial pass did not finish")
 }
 
 func (f *volumePageProbe) ListEntries(ctx context.Context, dir, prefix, after string, limit uint32) ([]*filerpb.Entry, error) {

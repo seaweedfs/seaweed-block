@@ -24,6 +24,7 @@ import (
 // pins it. "GAP" marks a reader that takes an absent HEAD for an empty
 // one; a change that treats an absent HEAD as unknown flips those probes.
 var headReaders = map[string]string{
+	"cmd/sw-block/volume_sweep.go volumeCatalogDelete -> ReadHead":                                "absent HEAD refuses before reservation or effects (TestVolumeSweepAbsentHEADDoesNotReserve)",
 	"core/frontend/chunkstore/delete_page_b.go SweepVolumePage -> ReadHead":                       "absent HEAD refuses before authority or effects (TestHeadReaders_Absent/BCatalog)",
 	"core/frontend/chunkstore/layout/delete_page.go DeleteVolumePage -> ReadHead":                 "absence refuses before reservation (TestDeletePageAbsentHEADNeverSettlesProgress)",
 	"core/frontend/chunkstore/layout/delete_page.go persistDeleteProgress -> ReadHead":            "absence never confirms a lost cursor CAS (TestDeletePageAbsentHEADNeverSettlesProgress)",

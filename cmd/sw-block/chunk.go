@@ -354,6 +354,9 @@ type chunkErrBody struct {
 // stderr, and the exit code. The message does not repeat the code.
 func chunkFail(name string, stdout, stderr io.Writer, exit int, code, message string, retryable bool) int {
 	prefix := "sw-block ops chunk"
+	if strings.HasPrefix(name, "volume ") {
+		prefix = "sw-block"
+	}
 	if name != "" {
 		prefix += " " + name
 	}

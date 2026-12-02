@@ -371,7 +371,7 @@ var kernelEntryFuncs = map[string]string{
 	"MarkDeleted": "RunMarkDeleted", "DeletedHeadCreate": "OperatorReleaseDependent",
 }
 
-var kernelComposed = map[string]string{"DeleteVolume": "Reserve, MarkDeleting, ReleaseDependent per source, the objects, MarkDeleted"}
+var kernelComposed = map[string]string{"DeleteVolume": "Reserve, MarkDeleting, ReleaseDependent per source, the objects, MarkDeleted", "DeleteVolumePage": "Reserve and MarkDeleting once, source releases, one bounded effects page, exact cursor CAS; waiting/swept from VolDelSweep"}
 
 // kernelStateConsts maps every State*/Act* constant to the table's
 // columns it gives.
@@ -394,7 +394,7 @@ func TestKernelTable_Covers(t *testing.T) {
 			switch x := d.(type) {
 			case *ast.FuncDecl:
 				n := x.Name.Name
-				if x.Recv == nil && (strings.HasPrefix(n, "Run") || strings.HasPrefix(n, "Create") || n == "Start" || strings.HasPrefix(n, "Remove") || strings.HasPrefix(n, "Operator") || n == "DeleteVolume") {
+				if x.Recv == nil && (strings.HasPrefix(n, "Run") || strings.HasPrefix(n, "Create") || n == "Start" || strings.HasPrefix(n, "Remove") || strings.HasPrefix(n, "Operator") || (n == "DeleteVolume" || n == "DeleteVolumePage")) {
 					funcs[n] = true
 				}
 			case *ast.GenDecl:
