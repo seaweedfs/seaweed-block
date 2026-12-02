@@ -1077,10 +1077,12 @@ not a local systemd unit. The existing `ops chunk show` status adds
 `sweep_pending` for such a volume.
 
 The resweep window starts at the no-live-lease observation. Its default is
-10 minutes, and it is at least twice the configured `--holder-cut-interval`
-and `--holder-metadata-timeout`. Set these to the last holder's actual bounds
-before first admission; use `--holder-metadata-timeout 10m` with scheduled
-snapshots (giving at least a 20-minute window). The admitted policy is durable;
+20 minutes, derived as twice the longest holder request bound: scheduled
+snapshots allow twice ChunkCutTimeout (five minutes by default). The foreground
+wait is up to 20 minutes after deleted, plus the final bounded pass;
+--no-wait-sweep returns at once. Set --holder-cut-timeout,
+--holder-cut-interval and --holder-metadata-timeout to any larger actual
+last-holder bounds before first admission. The admitted policy is durable;
 a retry does not reset it. Metadata writes use their RPC/context bound, not
 the HTTP payload timeout. A final pass must start after the window closes and
 finish successfully. Later arrivals belong to the report-only orphan scan;

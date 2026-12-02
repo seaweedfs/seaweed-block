@@ -49,6 +49,20 @@ func (s *sweepLifecycleClient) CheckVolumeNoLiveLease(context.Context, *control.
 }
 
 func TestVolumeDeleteNoWaitAndSweepAllResumeTheDurableCursor(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		args   []string
+		window time.Duration
+	}{
+		{name: "default", window: 20 * time.Minute},
+		{name: "longer cut", args: []string{"--holder-cut-timeout", "7m"}, window: 28 * time.Minute},
+		{name: "longer metadata", args: []string{"--holder-metadata-timeout", "16m"}, window: 32 * time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testVolumeDeleteNoWaitAndSweepAllResumeTheDurableCursor(t, tc.args, tc.window) })
+	}
+}
+
+func testVolumeDeleteNoWaitAndSweepAllResumeTheDurableCursor(t *testing.T, extraArgs []string, window time.Duration) {
 	store := newMemChunkStore()
 	useMemChunkStore(t, store)
 	v := cliVolume(t, store, "sweep-test", "daily")
@@ -65,6 +79,7 @@ func TestVolumeDeleteNoWaitAndSweepAllResumeTheDurableCursor(t *testing.T) {
 	}
 	t.Cleanup(func() { volumeCatalogDial = previous })
 	args := []string{v.Name, "--master", "m:1", "--chunk-filer", "f:1", "--json", "--no-wait-sweep"}
+	args = append(args, extraArgs...)
 	var out, diagnostic bytes.Buffer
 	if exit := runVolume(append([]string{"delete"}, args...), &out, &diagnostic); exit != 0 {
 		t.Fatalf("delete exit=%d stdout=%s stderr=%s", exit, &out, &diagnostic)
@@ -78,7 +93,7 @@ func TestVolumeDeleteNoWaitAndSweepAllResumeTheDurableCursor(t *testing.T) {
 		t.Fatal(err)
 	}
 	h, found, err := cat.ReadHead(context.Background(), v)
-	if err != nil || !found || h.State != layout.StateDeleted || h.VolumeDelete == nil || h.VolumeDelete.ResweepUntilNs-h.VolumeDelete.ResweepStartNs != int64(10*time.Minute) {
+	if err != nil || !found || h.State != layout.StateDeleted || h.VolumeDelete == nil || h.VolumeDelete.ResweepUntilNs-h.VolumeDelete.ResweepStartNs != int64(window) {
 		t.Fatalf("pending window not durable: %+v %v", h, err)
 	}
 	before := *h.VolumeDelete

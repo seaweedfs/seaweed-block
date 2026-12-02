@@ -287,10 +287,7 @@ func (p *DurableProvider) chunkSnapshotLoop(ctx context.Context, volumeID string
 	defer close(workerDone)
 	timer := time.NewTimer(time.Until(slot.due()))
 	defer timer.Stop()
-	timeout := 2 * p.cfg.ChunkCutTimeout
-	if timeout <= 0 {
-		timeout = 10 * time.Minute
-	}
+	timeout := ChunkSnapshotRequestTimeout(p.cfg.ChunkCutTimeout)
 	cut := func(ctx context.Context) (storage.ChunkHead, error) {
 		r, err := p.CutVolume(hostlimit.WithClass(ctx, hostlimit.Urgent), volumeID, 0)
 		return r.Head, err

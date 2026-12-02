@@ -13,6 +13,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
@@ -99,14 +100,15 @@ func volumeCatalogDelete(ctx context.Context, args []string, sweepOnly bool, std
 	}
 	var all, noWait, asJSON bool
 	var requestID string
-	var cutInterval, metadataTimeout time.Duration
+	var cutInterval, cutTimeout, metadataTimeout time.Duration
 	c.fs.BoolVar(&all, "all", false, "resume every volume with a pending sweep (sweep only)")
 	c.fs.BoolVar(&noWait, "no-wait-sweep", false, "return once deleted is durable, leaving the scheduled sweep pending")
 	c.fs.BoolVar(&asJSON, "json", false, "print the final answer as JSON; progress stays on stderr")
 	c.fs.StringVar(&requestID, "request-id", "", "stable admission id (default derived from the full volume id)")
 	c.fs.DurationVar(&cutInterval, "holder-cut-interval", 5*time.Minute, "last holder's configured cut interval for the resweep window")
-	c.fs.DurationVar(&metadataTimeout, "holder-metadata-timeout", 5*time.Minute, "longest last-holder metadata write request; use 10m with scheduled snapshots")
-	if err := c.fs.Parse(volumeArgsFirst(args)); err != nil || c.master == "" || c.filer == "" || c.timeout <= 0 || cutInterval < 0 || metadataTimeout <= 0 || all && !sweepOnly || all && c.fs.NArg() != 0 || !all && c.fs.NArg() != 1 {
+	c.fs.DurationVar(&cutTimeout, "holder-cut-timeout", durable.DefaultChunkCutTimeout, "last holder's configured chunk cut timeout")
+	c.fs.DurationVar(&metadataTimeout, "holder-metadata-timeout", durable.ChunkSnapshotRequestTimeout(0), "longest last-holder metadata write request bound")
+	if err := c.fs.Parse(volumeArgsFirst(args)); err != nil || c.master == "" || c.filer == "" || c.timeout <= 0 || cutInterval < 0 || cutTimeout <= 0 || cutTimeout > time.Duration(1<<63-1)/4 || metadataTimeout <= 0 || all && !sweepOnly || all && c.fs.NArg() != 0 || !all && c.fs.NArg() != 1 {
 		fmt.Fprintln(stderr, "usage: sw-block volume delete <volume> | volume sweep <volume>|--all --master host:port --chunk-filer host:port [--no-wait-sweep] [--json]")
 		return 1
 	}
@@ -172,7 +174,7 @@ func volumeCatalogDelete(ctx context.Context, args []string, sweepOnly bool, std
 			token = "volume-delete-" + id.String()
 		}
 		auth := &masterAuthority{lc: lifecycle, req: &control.MarkVolumeDeletingRequest{VolumeId: volume, Token: token}}
-		policy := layout.DeleteSweepPolicy{RequestBound: max(5*time.Minute, cutInterval, metadataTimeout), Interval: time.Minute, Now: time.Now}
+		policy := layout.DeleteSweepPolicy{RequestBound: max(durable.ChunkSnapshotRequestTimeout(cutTimeout), cutInterval, metadataTimeout), Interval: time.Minute, Now: time.Now}
 		announced := false
 		h, err = driveVolumeSweep(ctx, func(ctx context.Context) (layout.Head, error) {
 			pageCtx, stop := context.WithTimeout(ctx, c.timeout)

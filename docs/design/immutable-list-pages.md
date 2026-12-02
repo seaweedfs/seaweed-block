@@ -309,8 +309,10 @@ returns at that first answer with durable `sweep_pending`. A later delete
 of the same full volume identity, or `volume sweep [--all]`, resumes its
 persisted cursor; status lists pending sweeps.
 
-The admitted window is max(2 times the holder cut interval, 2 times the
-longest metadata RPC timeout), ten minutes by default, measured from the
+The admitted window is twice the maximum of the holder cut interval,
+metadata RPC timeout and scheduled snapshot request bound. The last is twice
+the shared holder cut timeout, so the default window is twenty minutes,
+measured from the
 lease-end observation. The executor must admit the actual configured bounds,
 not infer a metadata RPC bound from the HTTP data-upload timeout. Completed
 passes advance the durable position; elapsed time by itself cannot do so.

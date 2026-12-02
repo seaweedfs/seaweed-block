@@ -1603,7 +1603,7 @@ func chunkFenced(volumeID string, h *volHandle) error {
 func (p *DurableProvider) chunkCutContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	timeout := p.cfg.ChunkCutTimeout
 	if timeout <= 0 {
-		timeout = 5 * time.Minute
+		timeout = DefaultChunkCutTimeout
 	}
 	return context.WithTimeout(ctx, timeout)
 }
