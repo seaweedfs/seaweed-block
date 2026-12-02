@@ -27,18 +27,24 @@ func runVerifyBounded(t *testing.T, bound time.Duration, args ...string) (int, s
 	}
 	done := make(chan result, 1)
 	joined := make(chan struct{})
+	release := make(chan struct{})
+	heldRelease = release // read by the held store calls of this run
 	go func() {
 		defer close(joined)
 		code, out, errs := runChunk(append([]string{"verify"}, args...)...)
 		done <- result{code, out, errs}
 	}()
-	// Registered after the fixture's cleanups, so it runs before them: the
-	// command is joined before the globals it reads are restored.
+	// Registered after the fixture's cleanups, so it runs before them: every
+	// held store call is released, then the command is joined before the
+	// globals it reads are restored. A worker that survives its release stops
+	// the test binary, so no later test runs beside it.
 	t.Cleanup(func() {
+		close(release)
 		select {
 		case <-joined:
-		case <-time.After(30 * time.Second):
-			t.Error("a verify command was never joined")
+			heldRelease = make(chan struct{}) // the next run starts unreleased
+		case <-time.After(10 * time.Second):
+			panic("a verify command survived the release of its held calls; stopping so no later test runs under restored globals")
 		}
 	})
 	select {
@@ -49,6 +55,14 @@ func runVerifyBounded(t *testing.T, bound time.Duration, args ...string) (int, s
 		return 0, "", ""
 	}
 }
+
+// heldRelease is closed by runVerifyBounded's cleanup: every held store call
+// (and a stubbed start check) also returns on it, so the command can always
+// be joined. It is never closed outside a bounded run.
+var heldRelease = make(chan struct{})
+
+// errHeldReleased is what a held call returns when the test releases it.
+var errHeldReleased = errors.New("held call released by the test")
 
 // verifyAnswer is verify's incomplete answer: the error body and the partial
 // result.
@@ -82,13 +96,19 @@ type slowStore struct {
 
 func (s slowStore) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
 	if s.stall != "" && path.Join(dir, name) == s.stall {
-		<-ctx.Done()
-		return nil, ctx.Err()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-heldRelease:
+			return nil, errHeldReleased
+		}
 	}
 	select {
 	case <-time.After(s.delay):
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-heldRelease:
+		return nil, errHeldReleased
 	}
 	return s.manifestFixtureFiler.LookupEntry(ctx, dir, name)
 }
@@ -165,13 +185,19 @@ type listStore struct {
 
 func (s listStore) ListEntries(ctx context.Context, dir, prefix, startAfter string, limit uint32) ([]*filerpb.Entry, error) {
 	if s.stallList {
-		<-ctx.Done()
-		return nil, ctx.Err()
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-heldRelease:
+			return nil, errHeldReleased
+		}
 	}
 	select {
 	case <-time.After(s.pageDelay):
 	case <-ctx.Done():
 		return nil, ctx.Err()
+	case <-heldRelease:
+		return nil, errHeldReleased
 	}
 	return s.manifestFixtureFiler.ListEntries(ctx, dir, prefix, startAfter, limit)
 }
@@ -183,8 +209,12 @@ func (s listStore) LookupEntry(ctx context.Context, dir, name string) (*filerpb.
 		n := *s.headLookup
 		s.mu.Unlock()
 		if n == s.stallHead {
-			<-ctx.Done()
-			return nil, ctx.Err()
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-heldRelease:
+				return nil, errHeldReleased
+			}
 		}
 	}
 	return s.manifestFixtureFiler.LookupEntry(ctx, dir, name)
@@ -258,8 +288,12 @@ func TestOpsChunk_VerifyDeadlineBoundsTheStartCheck(t *testing.T) {
 	t.Cleanup(func() { dialChunkFiler, checkSingleFiler = prevDial, prevCheck })
 	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return mem, func() error { return nil }, nil }
 	checkSingleFiler = func(ctx context.Context, _ chunkstore.Filer) error {
-		<-ctx.Done()
-		return ctx.Err()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-heldRelease:
+			return errHeldReleased
+		}
 	}
 	code, out, errs := runVerifyBounded(t, 5*time.Second, "--volume", "v1", "--chunk-filer", "filer:18888", "--timeout", "1m", "--deadline", "200ms")
 	a := decodeVerifyAnswer(t, out)
