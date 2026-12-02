@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -113,14 +114,14 @@ func TestManualCutSilenceReturnsTypedStallAtItsWindow(t *testing.T) {
 func TestManualCutStallRetryKeepsProgressAndReportsAttemptCounters(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, fixture, st, _ := limitVolume(t)
-		calls := 0
+		var calls atomic.Uint64
 		retry := false
 		fixture.Blobs.PutHook = func(ctx context.Context) error {
-			calls++
+			ticket := calls.Add(1)
 			if retry {
 				return nil
 			}
-			if calls == 1 {
+			if ticket == 1 {
 				select {
 				case <-time.After(500 * time.Millisecond):
 					return nil
