@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -405,7 +406,20 @@ func TestManualCutRealAdmissionCloseRaceJoinsBothSidesOfReservation(t *testing.T
 func TestManualCutRealPostGetReportsPromptOwnProgress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, fixture, st, _ := limitVolume(t)
+		remaining := make(chan struct{})
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(remaining) }) }
+		defer release()
+		var uploads atomic.Uint32
 		fixture.Blobs.PutHook = func(ctx context.Context) error {
+			if uploads.Add(1) > 1 {
+				select {
+				case <-remaining:
+					return nil
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
 			select {
 			case <-time.After(200 * time.Millisecond):
 				return nil
@@ -419,6 +433,14 @@ func TestManualCutRealPostGetReportsPromptOwnProgress(t *testing.T) {
 			}
 		}
 		c := NewChunkControl(p, fixture.Catalog, fixture.Ref).(*chunkControl)
+		defer func() {
+			release()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			if err := c.closeSnapshotOperations(ctx); err != nil {
+				t.Errorf("join manual cut: %v", err)
+			}
+		}()
 		server := chunkServer(t, c, true)
 		began := time.Now()
 		post := serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":1000}`, "")
@@ -438,6 +460,7 @@ func TestManualCutRealPostGetReportsPromptOwnProgress(t *testing.T) {
 		if err := json.Unmarshal(poll.Body.Bytes(), &second); err != nil || poll.Code != 202 || second.ID != first.ID || second.Sequence < first.Sequence {
 			t.Fatalf("GET changed progress: %d %s err=%v", poll.Code, poll.Body.String(), err)
 		}
+		release()
 		terminal := awaitManualCutAnswer(t, server, poll)
 		var result ChunkCutResponse
 		if err := json.Unmarshal(terminal.Body.Bytes(), &result); err != nil || terminal.Code != 200 || result.CutID != first.ID || result.CutLSN != 2 {
