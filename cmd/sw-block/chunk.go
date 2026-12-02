@@ -305,10 +305,10 @@ func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
 func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	fs := chunkFlagSet("detach", stderr)
 	var (
-		volumeID, statusAddr           string
-		timeout                        time.Duration
-		plain, frozen, allowOverBudget bool
-		freezeStartedAtNs              int64
+		volumeID, statusAddr, deadlineText string
+		timeout                            time.Duration
+		plain, frozen, allowOverBudget     bool
+		freezeStartedAtNs                  int64
 	)
 	fs.StringVar(&volumeID, "volume", "", "volume id")
 	fs.StringVar(&statusAddr, "status-addr", "", "blockvolume status address or URL (with --chunk-control-endpoint)")
@@ -317,8 +317,17 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	fs.BoolVar(&frozen, "frozen", false, "not supported in this release: the server refuses a frozen detach (frozen_detach_unsupported)")
 	fs.Int64Var(&freezeStartedAtNs, "freeze-started-at-ns", 0, "not supported in this release; only valid with --frozen")
 	fs.BoolVar(&allowOverBudget, "allow-over-budget", false, "not supported in this release; only valid with --frozen")
+	fs.StringVar(&deadlineText, "deadline", "", "with --plain: optional absolute RFC3339 deadline, the only total bound on the observed detach")
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
+	}
+	var deadline time.Time
+	if deadlineText != "" {
+		var err error
+		deadline, err = time.Parse(time.RFC3339Nano, deadlineText)
+		if err != nil || deadline.IsZero() || !time.Unix(0, deadline.UnixNano()).Equal(deadline) || !plain {
+			return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--deadline needs --plain and a nonzero absolute RFC3339 time representable as Unix nanoseconds", false)
+		}
 	}
 	if volumeID == "" || statusAddr == "" {
 		return chunkFail("detach", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume and --status-addr are required", false)
@@ -334,7 +343,7 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 	body := map[string]any{"volumeID": volumeID}
 	if plain {
 		body["plain"] = true
-		return chunkPlainDetachPost(statusAddr, volumeID, timeout, body, stdout, stderr)
+		return chunkPlainDetachPost(statusAddr, volumeID, timeout, deadline, body, stdout, stderr)
 	}
 	if frozen {
 		body["frozen"] = true

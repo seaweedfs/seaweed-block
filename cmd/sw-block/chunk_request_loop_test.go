@@ -387,7 +387,10 @@ func TestChunkDetachOutcomeUnknownSettles(t *testing.T) {
 		{"fenced", []scriptedReply{{503, detachUnknown}, {409, detachFenced}}, chunkExitFailed, detachFenced},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, plain := range []bool{false, true} {
+			// A non-plain detach still settles by repeating the request. An observed
+			// plain detach is settled by the holder on its own handle (r2.942;
+			// TestAStopWithALostPublishAnswerSettlesOnTheSameHandle), never re-posted.
+			for _, plain := range []bool{false} {
 				s := &scripted{replies: tc.replies}
 				srv := s.start(t)
 				args := []string{"detach", "--volume", "v1", "--status-addr", srv.URL, "--timeout", "5s"}
