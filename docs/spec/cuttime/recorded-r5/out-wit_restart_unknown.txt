@@ -1,6 +1,6 @@
 TLC2 Version 2.19 of 08 August 2024 (rev: 5a47802)
 Running breadth-first search Model-Checking with fp 121 and seed 4150404087366978728 with 4 workers on 8 cores with 14288MB heap and 64MB offheap memory [pid: 2513980] (Linux 7.0.0-1020-azure amd64, Ubuntu 17.0.21.1 x86_64, MSBDiskFPSet, DiskStateQueue).
-Parsing file /home/swtest/c01-tlc-ct5/CutTime.tla
+Parsing file recorded-model/CutTime.tla
 Parsing file /tmp/Integers.tla
 Parsing file /tmp/FiniteSets.tla
 Parsing file /tmp/Naturals.tla

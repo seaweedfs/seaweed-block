@@ -1,4 +1,4 @@
-CutTime r5 (r2.931, r2.929): U = 2 per-object steps, W = 3 window steps, P = 2 per-call deadline, MaxAtt = 2; mutants' total bound CapT = 4; total capped at TCap = 4; DL = 0 (none) or 3 (deadline rows); Prompt = TRUE with Wc = 4 unless stated; every row starts with another cut holding the capture lock or not
+CutTime r5: U = 2 per-object steps, W = 3 window steps, P = 2 per-call deadline, MaxAtt = 2; mutants' total bound CapT = 4; total capped at TCap = 4; DL = 0 (none) or 3 (deadline rows); Prompt = TRUE with Wc = 4 unless stated; every row starts with another cut holding the capture lock or not
 safe_cut                     OK (NoEarlyFail, NoSilentStall, NoLongCall, ProgressKept, CliNoEarlyExit, CliNoSilentWait, CliUnknownOnlySilent, NoQueuedStall, BusyOnlyWhenHeld, CliBusyNotOwn)
 safe_cut_deadline            OK (the same rules, with the user's absolute deadline DL = 3)
 safe_cut_late                OK (the same rules; Prompt = FALSE, the server answers only within W, with Wc = 7 = 2W + 1)
