@@ -110,7 +110,7 @@ func TestManualCutSilenceReturnsTypedStallAtItsWindow(t *testing.T) {
 	})
 }
 
-func TestManualCutStallRetryKeepsProgressAndReportsCutTotal(t *testing.T) {
+func TestManualCutStallRetryKeepsProgressAndReportsAttemptCounters(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p, fixture, st, _ := limitVolume(t)
 		calls := 0
@@ -157,8 +157,8 @@ func TestManualCutStallRetryKeepsProgressAndReportsCutTotal(t *testing.T) {
 		if err := json.Unmarshal(answer.Body.Bytes(), &success); err != nil {
 			t.Fatal(err)
 		}
-		if answer.Code != 200 || success.Stats.UploadedChunks != 2 || success.Stats.StagedChunksUsed != 1 {
-			t.Fatalf("retry total: HTTP=%d body=%s", answer.Code, answer.Body.String())
+		if answer.Code != 200 || success.Stats.UploadedChunks != 1 || success.Stats.StagedChunksUsed != 1 {
+			t.Fatalf("retry attempt counters: HTTP=%d body=%s", answer.Code, answer.Body.String())
 		}
 		noop := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":2000}`, "")
 		if err := json.Unmarshal(noop.Body.Bytes(), &success); err != nil {

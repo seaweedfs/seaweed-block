@@ -141,13 +141,11 @@ type chunkLayerImpl struct {
 	hydrationStarted bool
 	closeDone        chan struct{} // closed when Close has finished
 
-	cutAttempt     uint64       // stMu; process-local observational attempt identity
-	cutUploadTotal atomic.Int64 // completed payloads since the last confirmed publication
-	cutUploadBytes atomic.Int64
-	currentCut     *CurrentCutStatus // stMu; nil outside captureLocked
-	stMu           sync.Mutex
-	closed         bool
-	head           chunkHead
+	cutAttempt uint64            // stMu; process-local observational attempt identity
+	currentCut *CurrentCutStatus // stMu; nil outside captureLocked
+	stMu       sync.Mutex
+	closed     bool
+	head       chunkHead
 	// refs is the ref table of head on the v1.1 format (nil on v1.0): headRef
 	// reads it; setHeadLocked and setHeadChangedLocked keep it head's.
 	refs     *refTable
@@ -1623,10 +1621,6 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		st.ManifestBytesWritten = work.counts[CountManifestBytesWritten].Load()
 		if err == nil {
 			res.Stats = st
-			// Counts cover this cut's retained attempts; latency/rate spans
-			// remain those of this attempt and must not be recomputed from totals.
-			res.Stats.UploadedChunks = int(l.cutUploadTotal.Swap(0))
-			res.Stats.UploadedBytes = l.cutUploadBytes.Swap(0)
 			if !pauseStart.IsZero() {
 				fixed := time.Since(pauseStart).Nanoseconds() - st.PayloadNs + payloadBeforeBarrier
 				l.samplePrecopy(st, fixed, payloadFloor)
@@ -2927,7 +2921,7 @@ func (l *chunkLayerImpl) recordCut(r chunkCutResult, st chunkCutStats, err error
 		l.stats.CutsRefused[reason]++
 	}
 	if err == nil {
-		l.stats.LastCut, l.stats.LastCutH, l.stats.LastCutNs = r.Stats, r.H, time.Now().UnixNano()
+		l.stats.LastCut, l.stats.LastCutH, l.stats.LastCutNs = st, r.H, time.Now().UnixNano()
 		l.stats.CutSeq++
 		if l.stats.LastCutFailure != nil {
 			log.Printf("level=INFO storage: cuts succeed again after %d failure(s) with code %s", l.stats.LastCutFailure.Repeats, l.stats.LastCutFailure.Code)

@@ -35,7 +35,7 @@ func (l *chunkLayerImpl) putCapturedWith(ctx context.Context, key string, data [
 		err := put(callCtx)
 		cancelCall()
 		if err == nil {
-			l.completedCutUpload(ctx, len(data))
+			reportCompletedCutUpload(ctx)
 			return nil
 		}
 		lastErr = err
@@ -48,7 +48,7 @@ func (l *chunkLayerImpl) putCapturedWith(ctx context.Context, key string, data [
 		cancelRead()
 		if readErr == nil {
 			if bytes.Equal(got, data) {
-				l.completedCutUpload(ctx, len(data))
+				reportCompletedCutUpload(ctx)
 				return nil
 			}
 			return errChunkKeyExists

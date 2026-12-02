@@ -92,15 +92,6 @@ func CutWindowError(ctx context.Context, err error) error {
 	return err
 }
 
-// completedCutUpload records one proved payload completion, including a lost
-// reply resolved by exact bytes. Immutable reuse does not call this again.
-// The series ends only on a confirmed publication; reopening starts a new one.
-func (l *chunkLayerImpl) completedCutUpload(ctx context.Context, bytes int) {
-	l.cutUploadTotal.Add(1)
-	l.cutUploadBytes.Add(int64(bytes))
-	reportCompletedCutUpload(ctx)
-}
-
 // RunCutRequest bounds one metadata request inside a cut, retrying only its
 // own expired calls. It never renews upload progress and leaves non-cut
 // callers and ordinary operational failures unchanged.

@@ -420,5 +420,5 @@ stateDiagram-v2
 
 Caller cancellation and explicitly selected absolute deadlines still end work;
 no timer grants publication, readiness or resource admission. The returned
-payload count and bytes cover retained attempts up to confirmed publication;
+payload count and bytes describe each attempt, including the final answer;
 per-attempt phase logs and rate samples retain their existing scope.
