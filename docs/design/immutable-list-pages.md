@@ -278,10 +278,12 @@ the executor reports successful effects. These pure position calculations
 do not themselves apply effects or perform a HEAD CAS. The future executor
 must CAS against the exact position whose page it applied.
 
-This field has strict codecs and a fixed golden, but no production writer yet.
+This field has strict codecs and a fixed golden. The catalog page executor
+now writes it; CLI activation and whole-process crash qualification remain
+pending.
 Other transitions retain it without aliasing it to their receiver. Version-0
 HEADs refuse it. Executor lifetime and policy admission remain wiring work;
-decoding these facts does not start a sweep or make a terminal-delete claim.
+decoding these facts alone does not start a sweep or make a terminal-delete claim.
 
 ### Candidate-shard decoding cost
 
@@ -321,3 +323,29 @@ The JSON answer carries the same state. Objects arriving after swept belong
 to the report-only orphan scan. This paragraph records the required CLI
 contract; these CLI entry points and their status projection are not yet
 implemented by this Draft.
+
+### Bounded volume-delete executor seam
+
+`BCatalog.SweepVolumePage` calls `layout.DeleteVolumePage` for one bounded
+phase page. Admission reserves deletion and checks no live lease before the
+conditional deleting HEAD with the window and position is persisted. That
+record is durable authority to resume without the old receipt; a retry never
+resets it or needs another reservation. Dependencies are released before any
+root removal. The compatibility ancestry discovery may reread live roots on
+retry and remains a stated full-root cost until complete restore ancestry is
+wired.
+
+Listings request at most 128 objects. Pool enumeration examines one shard
+at a time with at most three listing calls per step, preserving the shard
+and file position across invocations. The executor validates candidate paths
+before effects, deletes conditionally on full volume identity, then advances
+only with the exact observed position/state CAS (`delete-progress`). Failed
+effects leave the cursor unchanged; a lost cursor reply is accepted only
+when HEAD contains exactly the proposed result. An absent HEAD never settles
+it. HEAD, VOLUME and directories stay in place. Generic time-based progress
+never grants an effect.
+
+The internal cursor writer has no caller outside the ordered page executor;
+the source guards enforce that restriction and the source-release/removal/
+final-cursor order. This remains a Draft seam until the CLI and real-process
+crash controls pass.

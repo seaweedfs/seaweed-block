@@ -24,6 +24,9 @@ import (
 // pins it. "GAP" marks a reader that takes an absent HEAD for an empty
 // one; a change that treats an absent HEAD as unknown flips those probes.
 var headReaders = map[string]string{
+	"core/frontend/chunkstore/delete_page_b.go SweepVolumePage -> ReadHead":                       "absent HEAD refuses before authority or effects (TestHeadReaders_Absent/BCatalog)",
+	"core/frontend/chunkstore/layout/delete_page.go DeleteVolumePage -> ReadHead":                 "absence refuses before reservation (TestDeletePageAbsentHEADNeverSettlesProgress)",
+	"core/frontend/chunkstore/layout/delete_page.go persistDeleteProgress -> ReadHead":            "absence never confirms a lost cursor CAS (TestDeletePageAbsentHEADNeverSettlesProgress)",
 	"core/frontend/chunkstore/layout/delete_intent.go adoptDeleteIntentPage -> ReadHead":          "absence refuses adoption (probe TestDeleteIntentAdoptionCannotRestoreStaleTags)",
 	"core/frontend/chunkstore/layout/delete_intent.go StageSnapshotDeletePage -> ReadHead":        "refuses ErrHeadAbsent before staging (probe TestLayoutDeleteIntentAbsentHEAD)",
 	"core/frontend/chunkstore/layout/delete_intent.go RunDeleteSnapshotWithIntent -> ReadHead":    "absence cannot settle unknown unlink (probe TestLayoutDeleteIntentAbsentHEAD and TestRunDeleteSnapshotWithIntent_InterruptAtEveryStep)",
@@ -201,6 +204,9 @@ func TestHeadReaders_AbsentHeadProbes(t *testing.T) {
 		}
 		if err := c.SetRetention(ctx, v, retain.DefaultPolicy()); !errors.Is(err, layout.ErrHeadAbsent) || len(f.written) != 0 {
 			t.Fatalf("policy of an absent HEAD: %v (%d writes); want ErrHeadAbsent and none", err, len(f.written))
+		}
+		if _, err := c.SweepVolumePage(ctx, v, okDeleteAuthority{}, layout.DeleteSweepPolicy{RequestBound: time.Minute, Interval: time.Second, Now: time.Now}); !errors.Is(err, layout.ErrHeadAbsent) || len(f.written) != 0 {
+			t.Fatalf("paged delete of absent HEAD: %v", err)
 		}
 		if _, err := c.DeleteVolume(ctx, v, okDeleteAuthority{}); !errors.Is(err, layout.ErrHeadAbsent) || len(f.written) != 0 {
 			t.Fatalf("delete of an absent HEAD: %v (%d writes); want ErrHeadAbsent and none", err, len(f.written))

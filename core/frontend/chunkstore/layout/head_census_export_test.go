@@ -183,6 +183,19 @@ func checkRealTransitionFieldSets(t *testing.T, reserved bool) {
 		{CauseDependentAdd, base, func(h Head) (Head, bool, error) {
 			return h.AddDependent("daily", Dependent{Target: "target", TargetID: idFor("target"), Root: root}, root)
 		}},
+		{CauseDeleteProgress, func() Head {
+			h := base()
+			h.Version, h.State = HeadVersion1, StateDeleting
+			snapshot := h.Snapshots["daily"]
+			snapshot.Gen = h.Gen
+			h.Snapshots["daily"] = snapshot
+			h.VolumeDelete = &VolumeDeletePosition{Generation: h.Gen, Phase: RootDir, RequestBoundNs: 10, IntervalNs: 5, PassStartNs: 100, ResweepStartNs: 100, ResweepUntilNs: 120}
+			return h
+		}, func(h Head) (Head, bool, error) {
+			next := h.clone()
+			next.VolumeDelete.Phase = SegDir
+			return next, true, nil
+		}},
 		{CauseDeleteMarking, base, func(h Head) (Head, bool, error) { return h.MarkDeleting() }},
 		{CauseDeleteDone, func() Head { h := base(); h.State = StateDeleting; return h }, func(h Head) (Head, bool, error) { return h.MarkDeleted() }},
 		{CauseDependentRelease, func() Head {

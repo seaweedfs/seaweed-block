@@ -122,17 +122,34 @@ func (h Head) ReleaseDependent(target VolumeID) (next Head, changed bool, err er
 //
 // The authority's no-live-lease check runs after the read and before the
 // update, as the claim's lease wait does.
-func RunMarkDeleting(ctx context.Context, st HeadStore, auth DeleteAuthority) (Head, error) {
+func RunMarkDeleting(ctx context.Context, st HeadStore, auth DeleteAuthority, sweep ...DeleteSweepPolicy) (Head, error) {
 	if auth == nil {
 		return Head{}, errors.New("layout: MarkDeleting needs the master's delete authority")
 	}
 	return runTransition(ctx, st, CauseDeleteMarking, func(h Head) (Head, bool, error) {
 		next, changed, err := h.MarkDeleting()
-		if err != nil || !changed {
+		if err != nil {
 			return next, changed, err
+		}
+		initialize := len(sweep) == 1 && h.VolumeDelete == nil
+		if len(sweep) > 1 {
+			return Head{}, false, ErrMalformed
+		}
+		if !changed && !initialize {
+			return next, false, nil
 		}
 		if err := auth.NoLiveLease(ctx); err != nil {
 			return Head{}, false, fmt.Errorf("%w: %v", ErrHolderActive, err)
+		}
+		if initialize {
+			p, err := sweep[0].position(h.Gen + 1)
+			if err != nil {
+				return Head{}, false, err
+			}
+			if h.State == StateDeleted {
+				p.Pass = 1 // an older deletion's initial pass already completed
+			}
+			next.Version, next.VolumeDelete = HeadVersion1, &p
 		}
 		return next, true, nil
 	})
