@@ -261,3 +261,7 @@ core/storage/chunk_layer.go	CutWindow.Publish
 core/frontend/durable/provider_chunk.go	CutWindow.Fail
 core/host/volume/chunk_control.go	CutWindow.Fail
 core/frontend/chunkstore/cut_verification_window.go	CutWindow.CallTimeout
+cmd/sw-block/cut_progress_poll.go	CutTime.Resend
+cmd/sw-block/cut_progress_poll.go	CutTime.CliSilent
+cmd/sw-block/cut_progress_poll.go	CutTime.CliGiveUp
+cmd/sw-block/chunk.go	CutTime.Resend

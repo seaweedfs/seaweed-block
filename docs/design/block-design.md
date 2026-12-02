@@ -422,3 +422,27 @@ Caller cancellation and explicitly selected absolute deadlines still end work;
 no timer grants publication, readiness or resource admission. The returned
 payload count and bytes describe each attempt, including the final answer;
 per-attempt phase logs and rate samples retain their existing scope.
+
+### Cut CLI observation projection (Draft)
+
+The client re-sends one request ID and accepts only that cut's sequence rises
+as progress. `--timeout` remains 60 seconds by default, now an inactivity
+window; observation adds five seconds of slack. `--deadline` is an optional
+absolute RFC3339 timestamp. A stalled terminal answer exits 1; unanswered or
+unchanging observation expires as `outcome_unknown`, exit 3, with the ID to
+resume. Request replies use the existing JSON HTTP transport.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Polling
+    Polling --> Polling: same ID, sequence rise / renew Wc
+    Polling --> Polling: same sequence or unanswered / do not renew
+    Polling --> Success: terminal result
+    Polling --> Failed: cut_stalled
+    Polling --> Unknown: Wc silent or absolute deadline
+```
+
+The CLI policy has transport-level controls; server receipt admission,
+publication reconciliation, retry-set identity and the format gate are still
+unimplemented refinements. The existing snapshot receipt supports create and
+delete only. This section does not claim a complete or merge-ready cut API.

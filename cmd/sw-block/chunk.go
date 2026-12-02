@@ -222,21 +222,37 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 func chunkCut(args []string, stdout, stderr io.Writer) int {
 	fs := chunkFlagSet("cut", stderr)
 	var (
-		volumeID, statusAddr string
-		minLSN               uint64
-		timeout              time.Duration
+		volumeID, statusAddr, requestID, deadlineText string
+		minLSN                                        uint64
+		timeout                                       time.Duration
 	)
 	fs.StringVar(&volumeID, "volume", "", "volume id")
 	fs.StringVar(&statusAddr, "status-addr", "", "blockvolume status address or URL (with --chunk-control-endpoint)")
 	fs.Uint64Var(&minLSN, "min-lsn", 0, "fail unless the cut reaches this LSN")
-	fs.DurationVar(&timeout, "timeout", 60*time.Second, chunkTimeoutHelp)
+	fs.DurationVar(&timeout, "timeout", 60*time.Second, "no-progress window for this cut; answered polls alone do not renew it")
+	fs.StringVar(&requestID, "request-id", "", "stable identity for re-polling this cut (printed when omitted)")
+	fs.StringVar(&deadlineText, "deadline", "", "optional absolute RFC3339 deadline")
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if volumeID == "" || statusAddr == "" {
 		return chunkFail("cut", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume and --status-addr are required", false)
 	}
-	return chunkPostLoop("cut", statusAddr, "/chunk/cut", timeout, map[string]any{"volumeID": volumeID, "minLSN": minLSN}, stdout, stderr)
+	var deadline time.Time
+	if deadlineText != "" {
+		var err error
+		deadline, err = time.Parse(time.RFC3339Nano, deadlineText)
+		if err != nil {
+			return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, "--deadline must be an absolute RFC3339 time", false)
+		}
+	}
+	if requestID == "" {
+		requestID = newRequestID()
+	}
+	if len(requestID) > 128 {
+		return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, "--request-id must be 1..128 bytes", false)
+	}
+	return chunkObserveCut(statusAddr, timeout, requestID, deadline, map[string]any{"volumeID": volumeID, "minLSN": minLSN}, stdout, stderr)
 }
 
 func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
