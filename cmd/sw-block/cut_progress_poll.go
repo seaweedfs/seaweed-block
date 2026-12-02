@@ -72,10 +72,11 @@ func chunkObserveCut(addr string, window time.Duration, id string, deadline time
 			if resp.StatusCode == http.StatusOK {
 				var result struct {
 					VolumeID string  `json:"volumeID"`
+					CutID    string  `json:"cutID"`
 					CutLSN   *uint64 `json:"cutLSN"`
 					HeadGen  *uint64 `json:"headGen"`
 				}
-				if json.Unmarshal(raw, &result) == nil && result.VolumeID == body["volumeID"] && result.CutLSN != nil && result.HeadGen != nil {
+				if json.Unmarshal(raw, &result) == nil && (result.CutID == "" || result.CutID == id) && result.VolumeID == body["volumeID"] && result.CutLSN != nil && result.HeadGen != nil {
 					if err := writeAll(stdout, raw); err != nil {
 						return chunkExitFailed
 					}
@@ -94,7 +95,7 @@ func chunkObserveCut(addr string, window time.Duration, id string, deadline time
 						seen = answer.Sequence
 						last = time.Now()
 					}
-				} else if answer.Code == "cut_stalled" || (!answer.Retryable && answer.Code != "outcome_unknown") {
+				} else if (answer.ID == "" || answer.ID == id) && (answer.Code == "cut_stalled" || (!answer.Retryable && answer.Code != "outcome_unknown")) {
 					if err := writeAll(stdout, raw); err != nil {
 						return chunkExitFailed
 					}

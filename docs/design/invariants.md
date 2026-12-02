@@ -686,6 +686,15 @@ cannot strand it. Lost publication or settlement replies resume the same target.
 
 Name-only snapshot deletion is a legacy-format transition only: it refuses a v1.1 HEAD before publication. Incarnation-qualified deletion uses the admitted target and atomic unlink/intent transition; a retry never resolves a replacement by name.
 
+### Cut CLI observation (Draft projection)
+
+| From | To | Trigger / guard | Code | Invariant |
+|---|---|---|---|---|
+| Start | Polling | Issue one request ID, retained across every POST; the explicit deadline is fixed once | `chunkCut`, `chunkObserveCut` | `INV-CLI-CUT-PROGRESS-WINDOW-001` (STUB: server refinement owed) |
+| Polling | Polling | Re-send the same ID. Only a strictly higher sequence for that ID renews Wc; errors, unchanged or foreign progress do not | `chunkObserveCut` | `INV-CLI-CUT-PROGRESS-WINDOW-001` |
+| Polling | Success / Failed | A valid result / cut_stalled answer ends observation; an explicit foreign cut ID cannot settle it | `chunkObserveCut` | `INV-CLI-CUT-PROGRESS-WINDOW-001` |
+| Polling | Unknown | Wc with no observed rise, unanswered transport, or the selected absolute deadline expires | `chunkObserveCut` | `INV-CLI-CUT-PROGRESS-WINDOW-001` |
+
 ## Part B. Invariant ledger
 
 
@@ -1478,12 +1487,16 @@ One row per wait in the data and control paths. Guest-visible rows on one path m
 
 Format v3 row 4 runs in production recovery (`WALStore.recoverV3`). Its typed scan result preserves trusted records, absolute end, highest LSN, contiguous frontier, trusted DurableLSN and stop cause separately. The W/BASE/fence owner (`WALStore.recoverV3`) must check R < W*, fence and publish bounds before readiness or append admission; neither codec nor scan success is readiness. The installed scan begins at max(BaseCursor, retainedTail). No ACTIVE v2 machine/guard is replaced by this step.
 
+| `cmd/sw-block/cut_progress_poll.go` `chunkObserveCut`, HTTP request/body | one same-ID re-poll answer | remaining Wc since the last own sequence rise, shortened by the chosen absolute deadline | CLI cancels its per-request context and closes the response body | unknown (exit 3); no new cut identity issued | none | no |
+| `cmd/sw-block/cut_progress_poll.go` `chunkObserveCut`, poll pause | next re-poll opportunity | min(100 ms, remaining observation/deadline time) | CLI loop; synchronous sleep returns within that bound | next loop checks expiry before sending | none | no |
+
 ### C.L Fixed limits
 
 One row per fixed time limit on a volume's path that surrounds, or once surrounded, work that grows with the volume. A limit around work that does not grow (one object, one lease call, a shutdown) needs no row.
 
 | Site | Limit | Inside the limit | Grows with the volume | Outside it, judged by progress | Test at 262,144 chunks |
 |---|---|---|---|---|---|
+| `cmd/sw-block/cut_progress_poll.go` `chunkObserveCut` | Wc = requested cut window + 5 s slack; --timeout default 60 s; optional --deadline absolute | repeated observation of the same cut; no total cap | yes: cut work grows with C | no own sequence rise or silence -> outcome_unknown exit 3; cut_stalled -> exit 1. Server receipt refinement remains STUB | transport controls in `cut_progress_poll_test.go`, including 46 simulated minutes; no native or size measurement claim |
 | `core/storage/chunk_head_belt.go` `casChunkHead`, applied by `LayoutRemote.commitStepLocked` | 2 s per attempt | one HEAD step: the HEAD read, the commit's decision from its plan, the conditional write | no | the commit's preparation (the previous manifest, the next root and segments, the plan) and its object lookups, under the cut's limit; a commit after a passed check reuses the preparation | `TestHolderCommitAtOneTiBKeepsItsPreparationOutOfTheHeadStep`, `TestCommitUpdateStepDoesNotRereadTheManifests` |
 | the same step, for a commit that was NOT checked first | 2 s per attempt | the step and the object lookups of every new chunk, and of a new root's segments and root even when no chunk is new | **yes** | nothing: no production caller commits without the check; a new caller must check first | none: a known gap, stated here so it is not claimed. Kept true by `TestEveryHeadCommitIsCheckedFirst`: every HEAD commit of the chunk layer (a cut's commit, a detach's cancellation, an unresolved cut's re-proposal) runs the object check before its CAS, and a new site fails until it does. `TestDetachCancellationAfterALostUpdateLooksUpNothingInTheHeadStep` measures the cancellation. The snapshot of an unchanged image commits under its caller's limit, not in this step |
 | `core/storage/chunk_head_belt.go` the chunk layer's HEAD reads: `confirmChunkHead` after a HEAD write, a no-op cut's authority read (`noopCutHead`), and `readChunkHead` when a write's outcome is settled | 2 s per remote call | the confirmation and a no-op cut over an unchanged HEAD read HEAD only (`GetHeadRoot`), no root and no segment; a settlement reads the whole manifest, one root fetch and one fetch per segment, each bounded on its own | the confirmation and the no-op read: no; a settlement's fetch count: **yes** | a settlement's read as a whole, under the cut's limit; a no-op cut over a changed HEAD reads the whole manifest the same way | `TestTheConfirmationAfterAHeadWriteReadsNoManifest`, `TestANoOpCutReadsNoManifestWhileHeadIsUnchanged` (count 0 fetches whatever the size), `TestAWholeHeadReadIsBoundedPerFetchWhenTheRemoteBoundsItsStep` |

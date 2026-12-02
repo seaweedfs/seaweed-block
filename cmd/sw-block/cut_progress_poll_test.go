@@ -135,3 +135,32 @@ func TestCutCLIStalledAnswerIsAFailure(t *testing.T) {
 		}
 	})
 }
+
+func TestCutCLIForeignTerminalCannotSettleThisObservation(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"success", 200, `{"volumeID":"v1","cutID":"foreign","cutLSN":16,"headGen":4}`},
+		{"stalled", 503, `{"code":"cut_stalled","cutID":"foreign","retryable":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				start := time.Now()
+				installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+					select {
+					case <-time.After(10 * time.Second):
+					case <-r.Context().Done():
+						return nil, r.Context().Err()
+					}
+					return cutPollReply(tc.status, tc.body), nil
+				})
+				code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut", "--request-id", "same", "--deadline", start.Add(3*time.Minute).Format(time.RFC3339Nano))
+				if code != 3 || !strings.Contains(out, `"code":"outcome_unknown"`) || time.Since(start) != 65*time.Second {
+					t.Fatalf("foreign terminal settled observation: code=%d elapsed=%s out=%s", code, time.Since(start), out)
+				}
+			})
+		})
+	}
+}
