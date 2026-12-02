@@ -341,6 +341,11 @@ The volume then reports `recovery_stalled`; retrying cannot interrupt a write
 already waiting in the kernel. Isolating only an external neighbour does not
 isolate two volume processes that still share one capped child cgroup.
 
+Give the master and filer their own I/O shares as well. Initial authority
+grants and changed store attestations require durable metadata writes. Putting
+the master behind bulk filer writeback in one capped group can delay frontend
+readiness even when the volume is making recovery progress.
+
 ## Recovery point and sync policy
 
 - **A stopped volume** keeps everything it acknowledged, on its host.
