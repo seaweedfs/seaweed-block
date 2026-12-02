@@ -18,6 +18,7 @@ type VolumeDeletePosition struct {
 	Pass           uint64 `json:"pass"`
 	RequestBoundNs int64  `json:"request_bound_ns"`
 	IntervalNs     int64  `json:"interval_ns"`
+	PassStartNs    int64  `json:"pass_start_ns"`
 	ResweepStartNs int64  `json:"resweep_start_ns,omitempty"`
 	ResweepUntilNs int64  `json:"resweep_until_ns,omitempty"`
 	NextResweepNs  int64  `json:"next_resweep_ns,omitempty"`
@@ -27,6 +28,73 @@ const (
 	SweepPhaseWaiting = "waiting"
 	SweepPhaseSwept   = "swept"
 )
+
+// AdvancePage computes the cursor after a successful, bounded page of
+// effects. The executor must persist this with a CAS against the exact
+// position whose effects it performed. A failed effect must not call it.
+// finished means the lister proved the current directory phase exhausted.
+func (p VolumeDeletePosition) AdvancePage(state, after string, finished bool, nowNs int64) (VolumeDeletePosition, string, error) {
+	if err := p.check(state); err != nil {
+		return p, state, err
+	}
+	if p.Phase == SweepPhaseWaiting || p.Phase == SweepPhaseSwept || nowNs < p.PassStartNs {
+		return p, state, ErrPrecondition
+	}
+	if err := checkDeleteAfter(p.Phase, after); err != nil {
+		return p, state, err
+	}
+	if after < p.After || (!finished && after == p.After) {
+		return p, state, ErrPrecondition
+	}
+	next := p
+	next.After = after
+	if !finished {
+		return next, state, nil
+	}
+	next.After = ""
+	switch p.Phase {
+	case RootDir:
+		next.Phase = SegDir
+	case SegDir:
+		next.Phase = PoolDir
+	case PoolDir:
+		next.Phase = ListDir
+	case ListDir:
+		if p.Pass == math.MaxUint64 {
+			return p, state, ErrPrecondition
+		}
+		next.Pass++
+		if state == StateDeleted && p.PassStartNs >= p.ResweepUntilNs {
+			next.Phase = SweepPhaseSwept
+		} else {
+			next.Phase = SweepPhaseWaiting
+			// Clamp before adding, so even a late retry cannot overflow.
+			next.NextResweepNs = p.ResweepUntilNs
+			if nowNs < p.ResweepUntilNs && p.IntervalNs < p.ResweepUntilNs-nowNs {
+				next.NextResweepNs = nowNs + p.IntervalNs
+			}
+		}
+		state = StateDeleted
+	}
+	if err := next.check(state); err != nil {
+		return p, state, err
+	}
+	return next, state, nil
+}
+
+// BeginResweep resumes a due waiting cursor without resetting its lease-end
+// window. Persisting this start time prevents a restart from treating a pass
+// begun before the window closed as a qualifying final pass.
+func (p VolumeDeletePosition) BeginResweep(nowNs int64) (VolumeDeletePosition, error) {
+	if err := p.check(StateDeleted); err != nil {
+		return p, err
+	}
+	if p.Phase != SweepPhaseWaiting || nowNs < p.NextResweepNs || nowNs < p.PassStartNs {
+		return p, ErrPrecondition
+	}
+	p.Phase, p.After, p.NextResweepNs, p.PassStartNs = RootDir, "", 0, nowNs
+	return p, nil
+}
 
 func (p VolumeDeletePosition) check(state string) error {
 	bad := func() error { return fmt.Errorf("%w: invalid volume-delete position", ErrMalformed) }
@@ -49,6 +117,9 @@ func (p VolumeDeletePosition) check(state string) error {
 		return bad()
 	}
 	if p.ResweepStartNs <= 0 || p.ResweepStartNs > math.MaxInt64-2*p.RequestBoundNs || p.ResweepUntilNs < p.ResweepStartNs+2*p.RequestBoundNs {
+		return bad()
+	}
+	if p.PassStartNs < p.ResweepStartNs || p.Phase == SweepPhaseSwept && p.PassStartNs < p.ResweepUntilNs {
 		return bad()
 	}
 	if state == StateDeleting {

@@ -248,14 +248,14 @@ after a consumer frees capacity. The current format has one `Head.List` slot.
 
 These are activation requirements for the next wiring slice, not behavior
 enabled by this Draft. QueueCap and VolDelSweep have passed their model runs. The additional
-lease-end window-origin row is required before scheduled late resweep
-is activated. The current volume-delete implementation still re-lists
+lease-end window-origin model also passed (VolDelSweep r2, rows 389-395).
+Scheduled late resweep still requires its executor wiring and crash controls. The current volume-delete implementation still re-lists
 when retried and has no persisted resweep phase.
 
 The dormant version-1 HEAD field `volume_delete` is distinct from a snapshot
 intent's target. It holds the volume deletion's first publishing `generation`,
 directory `phase` (`root`, `seg`, `pool`, `lists`), canonical relative `after`
-position and completed `pass` number. A later pass must never reuse an earlier
+position, completed `pass` number and durable `pass_start_ns`. A later pass must never reuse an earlier
 pass's identity. The enclosing HEAD supplies the full VolumeID; a future or
 zero generation, a live-volume cursor, unknown phases and cross-phase paths
 are malformed. A `pool/<shard>/` position means that shard is not yet examined.
@@ -270,6 +270,13 @@ the window must be at least twice the positive request bound, with overflow
 refused. `waiting` and `swept` require a deleted HEAD and at least one completed
 pass. A resweep which is due at the window's end still has to finish its pass
 before recording `swept`; reaching a time alone is not completed work.
+The qualifying pass must have started at or after `resweep_until_ns`. An
+initial pass or resweep that merely finishes after that time still returns
+to waiting. `BeginResweep` preserves the window and records the new start;
+`AdvancePage` moves through root, segment, pool and list phases only after
+the executor reports successful effects. These pure position calculations
+do not themselves apply effects or perform a HEAD CAS. The future executor
+must CAS against the exact position whose page it applied.
 
 This field has strict codecs and a fixed golden, but no production writer yet.
 Other transitions retain it without aliasing it to their receiver. Version-0
