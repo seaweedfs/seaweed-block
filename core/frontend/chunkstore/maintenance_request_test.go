@@ -33,7 +33,7 @@ func TestMaintenanceLookupRetriesItsOwnDeadlineWithoutProgress(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
 		defer cancel()
 		progress := 0
-		ctx = layout.WithMaintenanceProgress(ctx, func(string) { progress++ })
+		ctx = layout.WithMaintenanceProgress(ctx, func(layout.MaintenancePosition) { progress++ })
 		client := &maintenanceDeadlineClient{}
 		sw := &SWFS{fc: client}
 		_, err := sw.LookupEntry(ctx, "/v/pool/0", "chunk")

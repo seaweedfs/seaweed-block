@@ -647,7 +647,7 @@ and the volume does not serve. A monitor that only watches for failed units does
   holder itself (the schedule's retention) and every `--chunk-maintenance-interval` (default 1 h). A snapshot deleted
   with `ops chunk snapshot-delete` is cleaned at the next pass, so its space can take up to that interval to return;
   when freeing space on a full store, allow for it. `--chunk-maintenance-gc=false` turns it off, and then nothing
-  removes them. The disk space returns when SeaweedFS vacuums its volumes. A maintenance pass has no total time limit: each distinct completed object renews its one-minute inactivity window. A stalled pass reports `no_progress` and the next pass resumes its cursor; each remote request is bounded separately at 30 seconds.
+  removes them. The disk space returns when SeaweedFS vacuums its volumes. A maintenance pass has no total time limit: each strict advance of the finite (phase, cursor) work position renews its one-minute inactivity window. A stalled pass reports `no_progress` and the next pass resumes its cursor; each remote request is bounded separately at 30 seconds.
 - **Node reattach events under mutual TLS.** Node reattach events are not recorded in the cluster event log under
   mutual TLS: a CSI node's certificate is `viewer`, so blockmaster refuses the event and the node logs one line per
   reattach.

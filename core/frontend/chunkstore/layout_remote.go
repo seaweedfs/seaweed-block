@@ -1311,11 +1311,13 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 
 	// Resume only the dedicated delete intent. A generic list is consumed by
 	// its own protocol; membership alone must not grant delete authority.
+	var intentPage uint64
 	for h.List != nil && h.List.Kind == layout.ListSnapshotDeleteIntent {
 		if err := cctx.Err(); err != nil {
 			return err
 		}
-		h, err = layout.RunConsumeSnapshotDeleteIntent(cctx, l.st, l.r)
+		intentPage++
+		h, err = layout.RunConsumeSnapshotDeleteIntent(layout.WithMaintenanceIntentPage(cctx, intentPage), l.st, l.r)
 		if err != nil {
 			return layoutRemoteErr(err)
 		}

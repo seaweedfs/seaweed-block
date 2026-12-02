@@ -67,8 +67,7 @@ func readListPage(ctx context.Context, r ListPageReader, volume VolumeID, c List
 	if p.Kind != c.Kind || p.Producer != c.Producer || p.Generation != c.Generation || !sameTarget(p.Target, c.Target) {
 		return ListPage{}, fmt.Errorf("%w: list continuation context", ErrIdentity)
 	}
-	rel, _ := c.Ref.Path()
-	ReportMaintenanceObject(ctx, volume.String()+"/"+rel)
+	reportMaintenanceRead(ctx)
 	return p, nil
 }
 

@@ -3,7 +3,6 @@ package durable
 import (
 	"context"
 	"errors"
-	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"testing"
 	"testing/synctest"
@@ -24,7 +23,7 @@ func TestMaintenanceProgressingPastOneMinuteCompletes(t *testing.T) {
 						return ctx.Err()
 					case <-time.After(15 * time.Second):
 					}
-					layout.ReportMaintenanceObject(ctx, fmt.Sprintf("v1/pool/%d", i))
+					layout.ReportMaintenanceStep(ctx, 1, uint64(i+1))
 				}
 				return nil
 			},
@@ -47,17 +46,20 @@ func TestMaintenanceProgressingPastOneMinuteCompletes(t *testing.T) {
 	})
 }
 
-func TestMaintenanceRepeatedObjectDoesNotHideAStall(t *testing.T) {
+func TestMaintenanceRepeatedPositionDoesNotHideAStall(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		start := time.Now()
 		err := maintenancePass(context.Background(), maintenanceStubLayer{}, func() bool { return true }, time.Minute, func(ctx context.Context) error {
-			layout.ReportMaintenanceObject(ctx, "v1/pool/one")
+			layout.ReportMaintenanceStep(ctx, 1, 1)
+			guard := time.After(2 * time.Minute)
 			for {
 				select {
+				case <-guard:
+					return errors.New("duplicate-progress test guard")
 				case <-ctx.Done():
 					return ctx.Err()
 				case <-time.After(10 * time.Second):
-					layout.ReportMaintenanceObject(ctx, "v1/pool/one")
+					layout.ReportMaintenanceStep(ctx, 1, 1)
 				}
 			}
 		})
@@ -72,7 +74,7 @@ func TestMaintenanceSilentPassReturnsTypedNoProgress(t *testing.T) {
 		start := time.Now()
 		err := maintenancePass(context.Background(), maintenanceStubLayer{}, func() bool { return true }, time.Minute, func(ctx context.Context) error {
 			<-ctx.Done()
-			layout.ReportMaintenanceObject(ctx, "late/object")
+			layout.ReportMaintenanceStep(ctx, 1, 1)
 			// Even a late completion and a callback that loses its cancellation error cannot report success.
 			return nil
 		})
@@ -80,4 +82,68 @@ func TestMaintenanceSilentPassReturnsTypedNoProgress(t *testing.T) {
 			t.Fatalf("silent pass: elapsed=%v err=%v", time.Since(start), err)
 		}
 	})
+}
+
+func TestMaintenanceReplayedPhaseCannotRenewWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		err := maintenancePass(context.Background(), maintenanceStubLayer{}, func() bool { return true }, time.Minute, func(ctx context.Context) error {
+			old := layout.WithMaintenancePhase(ctx, layout.MaintenanceRetention)
+			layout.ReportMaintenanceStep(old, 1, 100)
+			time.Sleep(30 * time.Second)
+			next := layout.WithMaintenancePhase(ctx, layout.MaintenanceSweep)
+			layout.ReportMaintenanceStep(next, 1, 1)
+			guard := time.After(2 * time.Minute)
+			for {
+				select {
+				case <-guard:
+					return errors.New("replay-progress test guard")
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(10 * time.Second):
+					layout.ReportMaintenanceStep(old, 1, 999)
+				}
+			}
+		})
+		if !errors.Is(err, ErrMaintenanceNoProgress) || time.Since(start) != 90*time.Second {
+			t.Fatalf("replayed phase renewed: %v %v", time.Since(start), err)
+		}
+	})
+}
+
+func TestMaintenanceFiniteStagesCanCompleteAcrossWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		err := maintenancePass(context.Background(), maintenanceStubLayer{}, func() bool { return true }, time.Minute, func(ctx context.Context) error {
+			for stage := uint64(1); stage <= 3; stage++ {
+				time.Sleep(30 * time.Second)
+				layout.ReportMaintenanceStep(ctx, stage, 1)
+			}
+			return nil
+		})
+		if err != nil || time.Since(start) != 90*time.Second {
+			t.Fatalf("finite phase advance: %v %v", time.Since(start), err)
+		}
+	})
+}
+
+func TestMaintenanceProgressStateDoesNotAllocatePerObject(t *testing.T) {
+	allocations := func(objects uint64) float64 {
+		return testing.AllocsPerRun(1, func() {
+			err := maintenancePass(context.Background(), maintenanceStubLayer{}, func() bool { return true }, time.Minute, func(ctx context.Context) error {
+				for i := uint64(1); i <= objects; i++ {
+					layout.ReportMaintenanceStep(ctx, 1, i)
+				}
+				return nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	small, cap := allocations(32), allocations(2_900_000)
+	t.Logf("watchdog allocations: 32 positions %.0f; 2900000 positions %.0f", small, cap)
+	if cap > small+32 {
+		t.Fatalf("progress allocates with object count: small %.0f cap %.0f", small, cap)
+	}
 }

@@ -132,9 +132,10 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 		snaps = append(snaps, retain.Snapshot{Name: n, CreatedNs: sn.Meta.CreatedNs, Class: sn.Meta.Class, ExpiresNs: sn.Meta.ExpiresNs, Labels: sn.Meta.Labels})
 	}
 	res := RetainResult{Policy: p, Decisions: retain.Plan(p, snaps, now), Deleted: []string{}, DryRun: dryRun}
-	for _, d := range res.Decisions {
+	ctx = layout.WithMaintenancePhase(ctx, layout.MaintenanceRetention)
+	for i, d := range res.Decisions {
 		report := func() {
-			layout.ReportMaintenanceObject(ctx, fmt.Sprintf("%s/snapshot/%s/%d", v.ID, d.Name, h.Snapshots[d.Name].Gen))
+			layout.ReportMaintenanceStep(ctx, 1, uint64(i+1))
 		}
 		if d.Keep {
 			report()

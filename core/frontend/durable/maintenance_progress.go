@@ -15,14 +15,14 @@ import (
 // Cancellation still joins the callback before the next pass can start.
 var ErrMaintenanceNoProgress = errors.New("durable: maintenance no_progress")
 
-// maintenancePass has no total deadline. Only a new completed object renews
-// the window; one pass never earns progress twice for the same full identity.
+// maintenancePass has no total deadline. Only strict advancement of the finite
+// pass cursor renews the window. Its progress state is constant-sized.
 func maintenancePass(ctx context.Context, layer storage.ChunkLayer, current func() bool, window time.Duration, fn func(context.Context) error) error {
 	passCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	var mu sync.Mutex
 	last := time.Now()
-	seen := make(map[string]struct{})
+	var highest layout.MaintenancePosition
 	closed := false
 	var timer *time.Timer
 	stall := func() { cancel(fmt.Errorf("%w: %w", ErrMaintenanceNoProgress, context.DeadlineExceeded)) }
@@ -38,7 +38,7 @@ func maintenancePass(ctx context.Context, layer storage.ChunkLayer, current func
 		}
 		stall()
 	})
-	passCtx = layout.WithMaintenanceProgress(passCtx, func(identity string) {
+	passCtx = layout.WithMaintenanceProgress(passCtx, func(position layout.MaintenancePosition) {
 		mu.Lock()
 		defer mu.Unlock()
 		if closed || passCtx.Err() != nil {
@@ -48,10 +48,10 @@ func maintenancePass(ctx context.Context, layer storage.ChunkLayer, current func
 			stall()
 			return
 		}
-		if _, ok := seen[identity]; ok {
+		if !position.After(highest) {
 			return
 		}
-		seen[identity] = struct{}{}
+		highest = position
 		last = time.Now()
 		timer.Reset(window)
 		if slot, _ := ctx.Value(maintenanceContextKey{}).(*maintenanceSlot); slot != nil {

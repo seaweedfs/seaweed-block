@@ -219,3 +219,6 @@ core/frontend/chunkstore/layout/remove.go	CutTime.Complete
 core/frontend/chunkstore/retain_b.go	CutTime.Complete
 core/frontend/chunkstore/layout/read.go	CutTime.Complete
 core/frontend/chunkstore/layout/list_chain.go	CutTime.Complete
+core/frontend/chunkstore/clean_b.go	CutTime.Complete
+core/frontend/chunkstore/layout/delete_intent.go	CutTime.Complete
+core/frontend/chunkstore/layout_remote.go	CutTime.Complete

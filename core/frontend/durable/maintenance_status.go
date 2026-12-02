@@ -20,7 +20,7 @@ type MaintenanceStatus struct {
 
 // MaintenancePassStatus describes the last completed or failed pass.
 type MaintenancePassStatus struct {
-	Processed       int64                           `json:"processed"`            // distinct completed objects in this pass
+	Processed       int64                           `json:"processed"`            // strict completed-work cursor advances in this pass
 	ErrorCode       string                          `json:"errorCode,omitempty"`  // no_progress when the inactivity window ends
 	SkipReason      layout.ListRetirementSkipReason `json:"skipReason,omitempty"` // conservative list-page retirement skip; never changes serving or the pass outcome
 	AtNs            int64                           `json:"atNs"`                 // unix ns when the pass ended

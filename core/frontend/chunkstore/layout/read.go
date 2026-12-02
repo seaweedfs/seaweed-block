@@ -176,7 +176,7 @@ func (r *Reader) Open(ctx context.Context, rn RootName) (*Image, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%w: root %s: %v", ErrCorrupt, rn, err)
 	}
-	r.reportMaintenanceRead(ctx, rn.Path())
+	reportMaintenanceRead(ctx)
 	return &Image{r: r, root: root}, nil
 }
 
@@ -198,7 +198,7 @@ func (img *Image) Segment(ctx context.Context, shard uint64) (seg Segment, ok bo
 	if seg.Shard != shard {
 		return Segment{}, false, fmt.Errorf("%w: segment %s holds shard %d", ErrCorrupt, n, seg.Shard)
 	}
-	img.r.reportMaintenanceRead(ctx, n.Path())
+	reportMaintenanceRead(ctx)
 	return seg, true, nil
 }
 
@@ -245,16 +245,4 @@ func (img *Image) Chunk(ctx context.Context, index uint64) (Chunk, error) {
 		return Chunk{}, fmt.Errorf("chunk %d: %w", index, err)
 	}
 	return Chunk{Ref: ref, Data: b}, nil
-}
-
-// Preparation and final decisions share the same volume-scoped identity.
-// A failed identity read earns no credit; the authoritative walk still fails
-// closed through its existing identity checks before any removal.
-func (r *Reader) reportMaintenanceRead(ctx context.Context, rel string) {
-	if !HasMaintenanceProgress(ctx) {
-		return
-	}
-	if id, err := r.VolumeID(ctx, r.vol); err == nil {
-		ReportMaintenanceObject(ctx, id.String()+"/"+rel)
-	}
 }

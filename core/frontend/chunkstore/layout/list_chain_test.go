@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"testing"
+	"testing/synctest"
 )
 
 func TestListCursorGoldenBytes(t *testing.T) {
@@ -489,20 +490,90 @@ func TestMaintenanceListPreparationReportsOnlyAuthenticatedPages(t *testing.T) {
 	if _, err := StageListPage(context.Background(), s, me, "s1", p); err != nil {
 		t.Fatal(err)
 	}
-	seen := map[string]int{}
-	ctx := WithMaintenanceProgress(context.Background(), func(id string) { seen[id]++ })
+	count := 0
+	ctx := maintenanceReads(WithMaintenanceProgress(context.Background(), func(MaintenancePosition) { count++ }), 2)
 	if _, err := readListPage(ctx, s, p.VolumeID, c); err != nil {
 		t.Fatal(err)
 	}
-	rel, _ := c.Ref.Path()
-	if seen[p.VolumeID.String()+"/"+rel] != 1 {
-		t.Fatalf("completed page not reported: %v", seen)
+	if count != 1 {
+		t.Fatalf("completed page not reported: %d", count)
 	}
 	c.Producer = "foreign"
 	if _, err := readListPage(ctx, s, p.VolumeID, c); !errors.Is(err, ErrIdentity) {
 		t.Fatal(err)
 	}
-	if seen[p.VolumeID.String()+"/"+rel] != 1 {
+	if count != 1 {
 		t.Fatal("failed preparation earned progress")
+	}
+}
+
+type maintenanceOrderedTags struct {
+	ObjectStore
+	first      string
+	release    <-chan struct{}
+	secondDone chan struct{}
+	failFirst  bool
+}
+
+func (s maintenanceOrderedTags) Stat(ctx context.Context, rel string) (ObjectMeta, bool, error) {
+	if rel == s.first {
+		select {
+		case <-ctx.Done():
+			return ObjectMeta{}, false, ctx.Err()
+		case <-s.release:
+		}
+		if s.failFirst {
+			return ObjectMeta{}, false, ErrPrecondition
+		}
+	} else {
+		defer close(s.secondDone)
+	}
+	return s.ObjectStore.Stat(ctx, rel)
+}
+
+func TestMaintenanceTagFrontierWaitsForCompletedPrefix(t *testing.T) {
+	for _, failed := range []bool{false, true} {
+		synctest.Test(t, func(t *testing.T) {
+			s, _, p := chainFixture(t)
+			ref, err := StageListPage(context.Background(), s, me, "s1", p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.Entries = []string{RootName{Hash: Sum([]byte("other"))}.Path()}
+			other, err := StageListPage(context.Background(), s, me, "s1", p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			first, _ := ref.Path()
+			release := make(chan struct{})
+			second := make(chan struct{})
+			obj := maintenanceOrderedTags{ObjectStore: s, first: first, release: release, secondDone: second, failFirst: failed}
+			reports := make(chan MaintenancePosition, 4)
+			ctx := WithMaintenanceProgress(context.Background(), func(p MaintenancePosition) { reports <- p })
+			cleaner := NewCleaner(s, nil, obj, me, "not-open")
+			done := make(chan struct{})
+			go func() { defer close(done); _, _ = cleaner.Page(ctx, ListDir, 0, []string{ref.Hash, other.Hash}) }()
+			<-second
+			synctest.Wait()
+			if len(reports) != 0 {
+				t.Error("out-of-order completion skipped unfinished prefix")
+			}
+			close(release)
+			<-done
+			if failed {
+				if len(reports) != 0 {
+					t.Fatal("failed prefix earned progress")
+				}
+			} else {
+				select {
+				case got := <-reports:
+					if got[3] != 1 || got[4] != 2 {
+						t.Fatalf("frontier=%v", got)
+					}
+				default:
+					t.Fatal("completed prefix not reported")
+				}
+			}
+		})
 	}
 }

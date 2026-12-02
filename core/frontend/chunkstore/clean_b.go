@@ -59,6 +59,7 @@ func (c *BCatalog) cleaningCursor(v VolumeRef) *cleanCursor {
 // to the namespace, not the number of changes; interruptions leave unnamed
 // content for a later pass.
 func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me layout.HolderID, session string) (res CleanResult, err error) {
+	ctx = layout.WithMaintenancePhase(ctx, layout.MaintenanceSweep)
 	cur := c.cleaningCursor(v)
 	if !cur.mu.TryLock() {
 		return res, layout.ErrBusy

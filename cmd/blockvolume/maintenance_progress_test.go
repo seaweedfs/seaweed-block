@@ -100,7 +100,7 @@ func TestRealMaintenanceProgressingPastOneMinuteCompletes(t *testing.T) {
 			t.Fatalf("real 90s sweep failed to complete: %v", m)
 		}
 		last := m["lastPass"].(map[string]any)
-		if last["removedChunks"] != float64(192) || last["processed"] != float64(192) || last["error"] != "" {
+		if last["removedChunks"] != float64(192) || last["processed"].(float64) < 192 || last["error"] != "" {
 			t.Fatalf("real sweep counts: %v", last)
 		}
 	})

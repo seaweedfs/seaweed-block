@@ -15,6 +15,7 @@ type Cleaner struct {
 	// intent is set only by the persisted delete-intent consumer. Ordinary
 	// full-sweep cleaners retain their holder + clean-session authority.
 	intent      *ListCursor
+	page        uint64 // completed/attempted pages in this finite sweep; not request retries
 	tagParallel int
 	st          HeadStore
 	r           *Reader
@@ -92,7 +93,8 @@ func (c *Cleaner) Page(ctx context.Context, kind string, shard uint64, names []s
 		}
 		rels = append(rels, rel)
 	}
-	return c.removePlanned(ctx, rels, kind, shard)
+	c.page++
+	return c.removePlanned(maintenancePage(ctx, c.page), rels, kind, shard)
 }
 
 // removePlanned is the single mark/delete writer for all content-named objects:
@@ -106,21 +108,36 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		meta  ObjectMeta
 		found bool
 		err   error
+		done  bool
 	}
 	tags := make([]tag, len(rels))
 	// Bounded parallel tag reads finish before HEAD is read. Their original order
 	// determines the first error, independent of completion order.
 	var wg sync.WaitGroup
+	var progressMu sync.Mutex
+	frontier := 0
+	trackProgress := HasMaintenanceProgress(ctx)
 	jobs := make(chan int)
 	for range min(c.tagParallel, len(rels)) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			for i := range jobs {
-				tags[i].meta, tags[i].found, tags[i].err = c.os.Stat(ctx, rels[i])
-				if tags[i].err == nil && tags[i].found {
-					ReportMaintenanceObject(ctx, tags[i].meta.Volume.String()+"/"+rels[i])
+				meta, found, err := c.os.Stat(ctx, rels[i])
+				if !trackProgress {
+					tags[i] = tag{meta: meta, found: found, err: err}
+					continue
 				}
+				progressMu.Lock()
+				tags[i] = tag{meta: meta, found: found, err: err, done: true}
+				before := frontier
+				for frontier < len(tags) && tags[frontier].done && tags[frontier].err == nil {
+					frontier++
+				}
+				if frontier > before {
+					ReportMaintenanceStep(ctx, 1, uint64(frontier))
+				}
+				progressMu.Unlock()
 			}
 		}()
 	}
@@ -174,6 +191,7 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 			}
 		}
 	}
+	ctx = maintenanceReads(ctx, 2)
 	live := map[string]bool{}
 	if kind == ListDir {
 		// Reserved producer chains are opaque to this binary. Do not retire
@@ -226,9 +244,7 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		}
 		live = c.metadata
 	}
-	report := func(rel string) {
-		ReportMaintenanceObject(ctx, h.VolumeID.String()+"/"+rel)
-	}
+	report := func(index int) { ReportMaintenanceStep(ctx, 3, uint64(index+1)) }
 	for i, rel := range rels {
 		if err := ctx.Err(); err != nil {
 			return out, err
@@ -236,7 +252,7 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		tag := tags[i]
 		if !tag.found || live[rel] {
 			out.After = rel
-			report(rel)
+			report(i)
 			continue
 		}
 		if err := c.os.Mark(ctx, rel, tag.meta, c.session); err != nil {
@@ -245,7 +261,7 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 					return out, err
 				}
 				out.After = rel
-				report(rel)
+				report(i)
 				continue
 			}
 			return out, fmt.Errorf("layout: mark %s: %w", rel, err)
@@ -256,14 +272,14 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 					return out, err
 				}
 				out.After = rel
-				report(rel)
+				report(i)
 				continue
 			}
 			return out, fmt.Errorf("layout: delete %s: %w", rel, err)
 		}
 		out.Names = append(out.Names, rel)
 		out.After = rel
-		report(rel)
+		report(i)
 	}
 	return out, nil
 }
