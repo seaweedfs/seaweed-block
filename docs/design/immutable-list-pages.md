@@ -1,10 +1,12 @@
 # Immutable cleaning and intent list pages
 
-This Draft integrates the immutable codec with the existing filer/blob store,
-HEAD CAS and cleaning exclusion. It is dormant: no cut/restore/delete driver
-calls the producer or consumer yet, and no automatic cleaner policy changes.
-This is not the final format declaration or the complete V8 producer wiring.
+This Draft builds on the separate reserved-encoding prerequisite and integrates immutable list codecs with the existing filer/blob
+store and HEAD CAS. Catalog delete-intent continuation, holder maintenance
+and durable offline volume-delete resweeps are wired; their merge remains
+conditional on the corresponding regression controls and release gates.
+The compatibility cleaner remains a full mark/sweep.
 
+The by-change cut and upload-intent producers are deferred beyond v1.1.
 The ProducerSeam r1 encoding reserves four pending-chain slots in HEAD:
 existing `list` plus `lists`, an optional array of at most three `ListCursor`
 values. New v1.1 volumes leave `lists` empty (canonical JSON omits it).
@@ -71,9 +73,10 @@ in-memory cursor only schedules retries; it grants no reclamation authority.
 Maintenance totals include list pages, with separate `plannedLists` and
 `removedLists` counters so they never count as chunks.
 
-This is the compatibility sweep, not the by-change switch. Complete V8
-producer/consumer activation, restore-source and volume-delete progress
-integration, and their crash/counting qualification remain required. No
+This is the compatibility sweep, not the by-change switch. By-change producer/consumer activation and complete restore-source ancestry
+are deferred. The persisted encoding must reserve what that producer handoff
+will need before the v1.1 format is finalized. The wired continuation and
+volume-delete paths still require their exact-head qualification and gates. No
 proportional-to-changes claim is made for this full namespace scan.
 ## Publication, continuation and retirement
 
@@ -94,13 +97,10 @@ sequenceDiagram
     Consumer->>Store: tags -> current HEAD reachability -> conditional mark/delete
 ```
 
-HEAD has an active optional `list` field, containing `ref`, `kind`, `producer`,
-`generation`, and optional captured `target`. It is a serialized admission
-slot: a second outstanding chain is refused, never overwrites unfinished
-work. The slot is bounded and admitted only in version 1; a legacy encoding
-cannot carry it. The three reserved `lists` slots are not populated or consumed
-by this binary; their presence does not change the active slot admission. The version remains 1;
-all v1.1 fields belong to the final schema, never to `ext`.
+HEAD's active `list` contains `ref`, `kind`, `producer`, `generation` and
+an optional captured `target`. Its existing consumer still serializes this
+one slot; reserved `lists` entries are preserved but not executed by v1.1.
+The final version-1 schema contains both fields explicitly, never in `ext`.
 
 Pages are staged by the already-open snap session. The original base
 HEAD generation and the full holder identity gate publication. Ending a

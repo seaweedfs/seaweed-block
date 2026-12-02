@@ -153,7 +153,8 @@ type Head struct {
 	// List is the single admitted list continuation. A producer must finish
 	// or settle it before publishing another; HEAD stays bounded.
 	List *ListCursor `json:",omitempty"`
-	// Lists reserves three further ProducerSeam slots, preserved but never consumed.
+	// Lists reserves three further ProducerSeam slots. This binary preserves
+	// them but never publishes or consumes them. Empty is omitted on write.
 	Lists        []ListCursor          `json:",omitempty"`
 	VolumeDelete *VolumeDeletePosition `json:",omitempty"`
 
@@ -300,7 +301,6 @@ func (h Head) check() error {
 		}
 		refs[c.Ref] = true
 	}
-
 	if h.VolumeDelete != nil {
 		if h.Version != HeadVersion1 {
 			return fmt.Errorf("%w: legacy HEAD carries volume-delete progress", ErrMalformed)
@@ -423,7 +423,7 @@ func (h Head) Encode() ([]byte, error) {
 	if err := h.check(); err != nil {
 		return nil, err
 	}
-	d := headDoc{Lists: h.Lists, VolumeDelete: h.VolumeDelete, List: h.List, Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
+	d := headDoc{VolumeDelete: h.VolumeDelete, List: h.List, Lists: h.Lists, Version: h.Version, VolumeID: h.VolumeID.String(), Epoch: h.Epoch, Holder: h.Holder, ClaimID: h.ClaimID, Activity: h.Activity, Position: h.Position, State: h.State, CurrentBytes: h.CurrentBytes, Ext: h.Ext}
 	if h.Current != nil {
 		d.Current = h.Current.String()
 	}
@@ -482,14 +482,14 @@ func DecodeHead(b []byte, gen uint64, volume VolumeID) (Head, error) {
 	if err := dec.Decode(&d); err != nil {
 		return Head{}, fmt.Errorf("%w: HEAD: %v", ErrMalformed, err)
 	}
-	if d.Version == 0 && (d.Lists != nil || d.VolumeDelete != nil || d.List != nil || d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
+	if d.Version == 0 && (d.VolumeDelete != nil || d.List != nil || d.Lists != nil || d.CurrentBytes != nil || d.Ext != nil || snapshotsSized(d.Snapshots)) {
 		return Head{}, fmt.Errorf("%w: HEAD of the v1.0 format carries v1.1 fields", ErrMalformed)
 	}
 	vid, err := ParseVolumeID(d.VolumeID)
 	if err != nil {
 		return Head{}, err
 	}
-	h := Head{Lists: d.Lists, VolumeDelete: d.VolumeDelete, List: d.List, Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
+	h := Head{VolumeDelete: d.VolumeDelete, List: d.List, Lists: d.Lists, Gen: gen, VolumeID: vid, Epoch: d.Epoch, Holder: d.Holder, ClaimID: d.ClaimID, Activity: d.Activity, Position: d.Position, State: d.State, CurrentBytes: d.CurrentBytes, Version: d.Version, Ext: d.Ext}
 	if h.VolumeDelete != nil && h.VolumeDelete.Generation > gen {
 		return Head{}, fmt.Errorf("%w: future volume-delete identity", ErrMalformed)
 	}
