@@ -251,3 +251,24 @@ enabled by this Draft. QueueCap and VolDelSweep must pass their model runs
 before queue admission, durable volume-delete position or scheduled late
 resweep is wired. The current volume-delete implementation still re-lists
 when retried and has no persisted resweep phase.
+
+The dormant version-1 HEAD field `volume_delete` is distinct from a snapshot
+intent's target. It holds the volume deletion's first publishing `generation`,
+directory `phase` (`root`, `seg`, `pool`, `lists`), canonical relative `after`
+position and completed `pass` number. A later pass must never reuse an earlier
+pass's identity. The enclosing HEAD supplies the full VolumeID; a future or
+zero generation, a live-volume cursor, unknown phases and cross-phase paths
+are malformed. A `pool/<shard>/` position means that shard is not yet examined.
+
+`request_bound_ns` and `interval_ns` record the admitted policy, not defaults
+guessed by the decoder. After the initial pass, `resweep_start_ns`,
+`resweep_until_ns` and (in `waiting`) `next_resweep_ns` are Unix nanoseconds;
+the window must be at least twice the positive request bound, with overflow
+refused. `waiting` and `swept` require a deleted HEAD and at least one completed
+pass. A resweep which is due at the window's end still has to finish its pass
+before recording `swept`; reaching a time alone is not completed work.
+
+This field has strict codecs and a fixed golden, but no production writer yet.
+Other transitions retain it without aliasing it to their receiver. Version-0
+HEADs refuse it. Executor lifetime and policy admission remain wiring work;
+decoding these facts does not start a sweep or make a terminal-delete claim.
