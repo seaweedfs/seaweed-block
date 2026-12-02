@@ -8,7 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"sync/atomic"
+	"sync"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
@@ -117,12 +117,19 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 		return usage(err.Error())
 	}
 	defer closeFn()
-	if exit := refuseUnlessSingleFiler("verify", f, timeout, stdout, stderr); exit >= 0 {
+	if exit := refuseUnlessSingleFilerWithin(ctx, "verify", f, timeout, stdout, stderr); exit >= 0 {
 		return exit
 	}
 	res, err := chunkstore.VerifyLayout(ctx, f, base, dir, opts)
 	if err != nil {
 		return verifyIncomplete(res, withCause(err), stdout, stderr)
+	}
+	if !res.Complete && ctx.Err() != nil {
+		// A pass ended inside a step that reports incomplete rather than an
+		// error (the final HEAD confirmations): keep why it was ended.
+		if c := context.Cause(ctx); c != nil {
+			res.Incomplete += " (" + c.Error() + ")"
+		}
 	}
 	if master == "" && res.Incomplete == "no VOLUME" {
 		return usage("no VOLUME in the supplied directory: give --master to resolve a name, or the <name>-<id8> store directory")
@@ -149,10 +156,15 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 
 // watchVerifyProgress returns the progress callback of a verify pass and
 // cancels ctx (cause: no progress) once window passes without a call; the
-// pass start counts as progress. It stops when ctx ends.
+// pass start counts as progress. Renewal and expiry are decided under one
+// lock on monotonic time: once the window has expired, a later read renews
+// nothing. It stops when ctx ends.
 func watchVerifyProgress(ctx context.Context, window time.Duration, cancel context.CancelCauseFunc) func() {
-	var last atomic.Int64
-	last.Store(time.Now().UnixNano())
+	var (
+		mu      sync.Mutex
+		last    = time.Now()
+		expired bool
+	)
 	every := min(max(window/4, time.Millisecond), time.Second)
 	go func() {
 		tick := time.NewTicker(every)
@@ -163,13 +175,22 @@ func watchVerifyProgress(ctx context.Context, window time.Duration, cancel conte
 				return
 			case <-tick.C:
 			}
-			if idle := time.Since(time.Unix(0, last.Load())); idle >= window {
+			mu.Lock()
+			expired = time.Since(last) >= window
+			mu.Unlock()
+			if expired {
 				cancel(fmt.Errorf("verify: no object read completed for %s (--timeout, the no-progress window)", window))
 				return
 			}
 		}
 	}()
-	return func() { last.Store(time.Now().UnixNano()) }
+	return func() {
+		mu.Lock()
+		if !expired {
+			last = time.Now()
+		}
+		mu.Unlock()
+	}
 }
 
 // verifyJSON is the result as one JSON object whose findings array holds

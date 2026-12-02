@@ -43,9 +43,9 @@ type VerifyOptions struct {
 	// Stat checks a chunk's presence and size without reading its body.
 	// In-memory callers may omit it and supply those bytes through Fetch.
 	Stat func(ctx context.Context, p string, expectedSize uint64) (found bool, err error)
-	// Progress, when set, is called after every object read (fetch or stat)
-	// that completed without error: a caller bounds the pass by the time
-	// since the last one, not by its total length.
+	// Progress, when set, is called after every object read (fetch, stat or
+	// list) that completed without error: a caller bounds the pass by the
+	// time since the last one, not by its total length.
 	Progress func()
 }
 
@@ -124,6 +124,15 @@ func Verify(ctx context.Context, base, vol string, fetch Fetch, opts VerifyOptio
 					progress()
 				}
 				return ok, err
+			}
+		}
+		if list := opts.List; list != nil {
+			opts.List = func(ctx context.Context, p string) ([]string, error) {
+				names, err := list(ctx, p)
+				if err == nil {
+					progress()
+				}
+				return names, err
 			}
 		}
 	}
