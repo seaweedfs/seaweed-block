@@ -48,6 +48,7 @@ type nodesMaster struct {
 	// early, with stall: answers DeadlineExceeded this long BEFORE its own
 	// deadline, as a gRPC server whose deadline (from the client's
 	// grpc-timeout) runs out ahead of the client's context does.
+	leaderCalls  int
 	early        time.Duration
 	calls        int
 	got          *masterpb.ListClusterNodesRequest
@@ -57,6 +58,7 @@ type nodesMaster struct {
 
 func (m *nodesMaster) GetMasterConfiguration(ctx context.Context, _ *masterpb.GetMasterConfigurationRequest) (*masterpb.GetMasterConfigurationResponse, error) {
 	m.mu.Lock()
+	m.leaderCalls++
 	leader, stall, early := m.leader, m.stall, m.early
 	m.mu.Unlock()
 	if stall {
@@ -787,5 +789,27 @@ func TestMasterCensusKeepsCustomCallerDeadline(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// A malformed configured address is known before any census request. An
+// earlier unavailable master must not hide it behind the startup window.
+func TestCheckSingleFilerValidatesAllMasterAddressesBeforeCensus(t *testing.T) {
+	m := &nodesMaster{stall: true}
+	valid := startMaster(t, m)
+	f := &configFiler{masters: []string{valid, "m1:9333.notaport"}}
+	c, _ := startConfigFiler(t, f)
+	oldWait, oldAttempt := singleFilerWait, singleFilerAttempt
+	singleFilerWait, singleFilerAttempt = 100*time.Millisecond, 50*time.Millisecond
+	defer func() { singleFilerWait, singleFilerAttempt = oldWait, oldAttempt }()
+	err := c.CheckSingleFiler(context.Background())
+	m.mu.Lock()
+	calls := m.leaderCalls
+	m.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("invalid configured master reached census: %d master requests", calls)
+	}
+	if !errors.Is(err, ErrNotSingleFiler) || errors.Is(err, ErrSingleFilerWindowExpired) || status.Code(err) == codes.Unavailable || !strings.Contains(err.Error(), "m1:9333.notaport") || !strings.Contains(err.Error(), "rerun when they answer") {
+		t.Fatalf("invalid configured master must refuse before census: %v", err)
 	}
 }

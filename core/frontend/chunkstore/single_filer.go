@@ -72,6 +72,13 @@ func (c *SWFS) checkSingleFiler(ctx context.Context) error {
 	if len(cfg.GetMasters()) == 0 {
 		return fmt.Errorf("%w: filer %s reports no master, cannot list its group", ErrNotSingleFiler, c.cfg.FilerGRPC)
 	}
+	// Validate the whole configured set before waiting for any master. A
+	// malformed address cannot recover by retrying a census round.
+	for _, master := range cfg.GetMasters() {
+		if _, err := grpcAddress(master); err != nil {
+			return fmt.Errorf("%w: master %s: %v; every master must answer, these did not: %s (rerun when they answer)", ErrNotSingleFiler, master, err, master)
+		}
+	}
 	var tried, unanswered []string
 	var observationErr error
 	for {
