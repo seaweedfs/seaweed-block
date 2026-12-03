@@ -1,4 +1,27 @@
-# CutTime r6
+# CutTime r8b
+
+The supplied r8b refinement adds PublishLost, Settle, SettleStall and
+CliServerUnknown. A completed settlement read both renews the worker's
+window and raises its CLI sequence. The lost publication either succeeds
+from HEAD or re-proposes with immutable uploads kept; unanswered settlement
+is typed unknown, never a false cut_stalled failure. `recorded-r8b/RESULT.txt`
+preserves the supplied exhaustive 42/42 result: four safe configurations,
+all mutants and all witnesses, no bound. No new local model run is claimed.
+The model also contains the separate detach waiter refinement; this change
+projects its manual-cut settlement path only.
+
+Projection: `captureManualCut` keeps capture and the original pending
+proposal while `resolvePendingWithProgress` reads/re-proposes it. A successful
+read reports the shared progress step. The registered worker follows layer
+and control cancellation and is joined before close. The CLI handles the
+same ID's terminal settlement unknown without another POST or another Wc.
+`TestManualCutSettlesLostPublicationWithoutUploadingAgain` covers landed and
+unapplied lost answers, one upload and own-sequence renewal;
+`TestManualCutUnansweredSettlementIsUnknownNeverStalled` covers silence;
+`TestCutCLISettlementUnknownEndsWithoutRepostingOrWaitingAnotherWindow`
+covers terminal observation. Native/race qualification remains owed.
+
+## Earlier r6 handle projection
 
 The model covers completed own-object steps, per-call deadlines, inactivity
 windows, immediate capture-busy refusal, and one admission POST followed by

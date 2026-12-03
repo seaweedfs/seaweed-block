@@ -402,12 +402,17 @@ stateDiagram-v2
 
 ### Cut progress window
 
-The cut's transfer work follows CutWindow r1 and CutTime r6. The provider and
+The cut's transfer work follows CutWindow r1 and CutTime r8b. The provider and
 HTTP control use an inactivity window, not a total duration limit. Completed
 payload uploads and successful ownership/adoption checks of own-plan objects
 renew it. A per-call deadline cancels an unanswered upload or verification
 read; retrying the same immutable payload does not renew progress. A silent
-cut returns `cut_stalled` and retains completed immutable work for retry.
+cut returns `cut_stalled` and retains completed immutable work for retry,
+provided no publication is uncertain. An observed manual worker settles a
+lost publish answer by reading HEAD within the same window. A completed
+settlement read renews W and raises the same cut's sequence. A landed
+proposal succeeds; an unapplied proposal is retried with its uploads kept.
+Unanswered settlement exhausts W as `outcome_unknown`, never `cut_stalled`.
 
 ```mermaid
 stateDiagram-v2
@@ -420,6 +425,10 @@ stateDiagram-v2
     Uploading --> Stalled: W without completed upload
     Stalled --> Uploading: retry / keep completed payloads
     Verifying --> Published: all objects proved, HEAD publication confirmed
+    Verifying --> Settling: publish answer lost
+    Settling --> Published: read-back proves landed / renew W and sequence
+    Settling --> Settling: read-back and same-proposal retry / keep uploads
+    Settling --> Unknown: W without completed settlement read
 ```
 
 Caller cancellation and explicitly selected absolute deadlines still end work;
@@ -452,6 +461,7 @@ stateDiagram-v2
     Retained --> Retained: read-only terminal replay
     Polling --> Failed: cut_stalled
     Polling --> Unknown: Wc silent, holder restart or absolute deadline
+    Polling --> Unknown: terminal settlement outcome_unknown
 ```
 
 Intended projection, not yet qualified (INV-CUT-HANDLE-LIFETIME-001 is STUB):

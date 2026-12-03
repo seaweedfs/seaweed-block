@@ -276,3 +276,8 @@ core/host/volume/manual_cut.go	CutTime.Retire
 core/storage/chunk_manual_cut.go	CutTime.Busy
 core/frontend/durable/provider_chunk.go	CutTime.Admit
 core/host/volume/chunk_control.go	CutTime.InProgress
+core/storage/chunk_manual_cut.go	CutTime.PublishLost
+core/storage/chunk_manual_cut.go	CutTime.Settle
+core/storage/chunk_manual_cut.go	CutTime.SettleStall
+core/storage/chunk_layer.go	CutTime.Settle
+cmd/sw-block/cut_progress_poll.go	CutTime.CliServerUnknown

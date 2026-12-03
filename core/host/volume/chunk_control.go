@@ -369,6 +369,10 @@ func chunkErrorCode(err error) (int, string, bool) {
 	var ce *chunkstore.CatalogError
 	var pass *storage.ErrUpgradePassInProgress
 	switch {
+	case errors.Is(err, storage.ErrChunkCASOutcomeUnknown):
+		// A possibly landed publication cannot be reported as a failed cut,
+		// even when its settlement also exhausted the progress window.
+		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
 	case errors.Is(err, storage.ErrCutStalled):
 		return http.StatusServiceUnavailable, "cut_stalled", true
 	case errors.As(err, &pass):
@@ -402,10 +406,6 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return catalogStatus(ce.Code), ce.Code, ce.Retryable
 	case errors.Is(err, storage.ErrChunkLayerFenced):
 		return http.StatusConflict, codeFenced, false
-	case errors.Is(err, storage.ErrChunkCASOutcomeUnknown):
-		// An earlier CAS may still land: report that even when this
-		// attempt was also refused (the re-proposal re-checks admission).
-		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
 	case errors.Is(err, storage.ErrChunkLSNBehind):
 		return http.StatusConflict, codeLSNBehind, false
 	case errors.Is(err, durable.ErrChunkAwaitingAuthority):

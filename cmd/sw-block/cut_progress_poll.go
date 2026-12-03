@@ -129,6 +129,8 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 					return chunkExitCutBusy
 				} else if answer.Code == "unknown_cut_id" && answer.ID == id && id != "" {
 					return unknown("holder no longer knows this cut id")
+				} else if answer.Code == "outcome_unknown" && answer.ID == id && id != "" {
+					return unknown("cut publication settlement exhausted its progress window")
 				} else if (id == "" || answer.ID == id) && (answer.Code == "cut_stalled" || (!answer.Retryable && answer.Code != "outcome_unknown")) {
 					if err := writeAll(stdout, raw); err != nil {
 						return chunkExitFailed

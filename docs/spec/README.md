@@ -749,3 +749,10 @@ and [recorded coverage](cuttime/recorded-r6/coverage.txt) preserve the model
 owner's 30/30 exhaustive results, with no bound verdict. This is not a new
 implementation-side model run. CLI, server worker ownership and bounded terminal-handle retention have
 focused projection controls; native/race and real CLI qualification remain owed.
+
+The supplied [CutTime r8b settlement refinement](cuttime/README.md) records
+42/42 exhaustive outcomes, including four safe configurations and the
+NoFalseFailure / settlement-sequence mutants. A lost manual publish answer
+is settled inside the same progress window; completed reads renew both the
+worker and its observed sequence. Only unanswered settlement ends unknown.
+The checked-in verdicts are supplied model evidence, not a local rerun.

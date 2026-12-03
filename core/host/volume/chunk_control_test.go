@@ -218,6 +218,7 @@ func TestStatusServer_ChunkErrorBodyIsTyped(t *testing.T) {
 		{fmt.Errorf("%w: %w", storage.ErrChunkCaptureRefused, storage.ErrChunkReconciling), "reconciling", 409, true},
 		{fmt.Errorf("%w: %w", storage.ErrChunkReconciling, context.DeadlineExceeded), "reconciling", 409, true},
 		{fmt.Errorf("x: %w", storage.ErrChunkCASOutcomeUnknown), "outcome_unknown", 503, true},
+		{errors.Join(storage.ErrChunkCASOutcomeUnknown, storage.ErrCutStalled), "outcome_unknown", 503, true},
 		{fmt.Errorf("x: %w", storage.ErrChunkHeadPrecondition), "head_conflict", 409, true},
 		{fmt.Errorf("x: %w", layout.ErrPrecondition), "head_conflict", 409, true}, // a raced catalog transition (snapshot delete)
 		{fmt.Errorf("x: %w", layout.ErrQueueFull), "queue_full", 409, true},

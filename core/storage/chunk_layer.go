@@ -2734,6 +2734,10 @@ func (l *chunkLayerImpl) applyCommitLocked(id chunkHead, changed []uint64) {
 }
 
 func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
+	return l.resolvePendingWithProgress(ctx, nil)
+}
+
+func (l *chunkLayerImpl) resolvePendingWithProgress(ctx context.Context, completedRead func()) (err error) {
 	// Registered before the state unlock, so invalidation runs without stMu.
 	defer func() {
 		if errors.Is(err, errChunkLayerFenced) {
@@ -2749,7 +2753,14 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 	// reproposed: cur is the re-proposal this settlement landed, not HEAD
 	// as read; by change it names the cut's chunks only.
 	reproposed := false
-	cur, err := readChunkHead(ctx, l.remote)
+	read := func() (chunkHead, error) {
+		head, err := readChunkHead(ctx, l.remote)
+		if err == nil && completedRead != nil {
+			completedRead()
+		}
+		return head, err
+	}
+	cur, err := read()
 	if err != nil {
 		return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved: %w: %w", errChunkCASOutcomeUnknown, err)
 	}
@@ -2775,7 +2786,7 @@ func (l *chunkLayerImpl) resolvePending(ctx context.Context) (err error) {
 		} else if errors.Is(casErr, errChunkLayerFenced) {
 			l.fencePublication(chunkHead{})
 			return errChunkLayerFenced
-		} else if cur, err = readChunkHead(ctx, l.remote); err != nil {
+		} else if cur, err = read(); err != nil {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%v): %w: %w", casErr, errChunkCASOutcomeUnknown, err)
 		} else if !proposalLanded(cur, *pending, base.Gen, changes, marked) && !l.publicationOwnerChanged(cur) && cur.Gen == base.Gen && cur.Epoch == base.Epoch {
 			return fmt.Errorf("storage: capture: earlier CAS outcome still unresolved (%v): HEAD unchanged: %w", casErr, errChunkCASOutcomeUnknown)

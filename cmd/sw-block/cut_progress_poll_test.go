@@ -81,6 +81,27 @@ func TestCutCLIBusyIsDistinctAndDoesNotStartAnotherCut(t *testing.T) {
 		}
 	})
 }
+
+func TestCutCLISettlementUnknownEndsWithoutRepostingOrWaitingAnotherWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		calls := 0
+		installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+			calls++
+			if calls == 1 {
+				return cutPollReply(202, `{"code":"in_progress","cutID":"settling","sequence":1}`), nil
+			}
+			if r.Method != http.MethodGet || r.URL.Query().Get("cutID") != "settling" {
+				t.Errorf("settlement was restarted: %s %s", r.Method, r.URL)
+			}
+			return cutPollReply(503, `{"code":"outcome_unknown","cutID":"settling","retryable":true}`), nil
+		})
+		code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
+		if code != chunkExitUnknown || calls != 2 || time.Since(start) >= time.Second || !strings.Contains(out, `"code":"outcome_unknown"`) {
+			t.Fatalf("code=%d calls=%d elapsed=%s out=%s", code, calls, time.Since(start), out)
+		}
+	})
+}
 func TestCutCLIAdmissionRedirectCannotReplayThePost(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		calls := 0

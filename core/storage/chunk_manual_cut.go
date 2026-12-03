@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"sync"
+	"time"
 )
 
 // CutBusyError identifies the current capture owner, or a full handle table.
@@ -93,7 +94,56 @@ func AdmitManualChunkCut(ctx context.Context, layer ChunkLayer, id string) (func
 		if err := ctx.Err(); err != nil {
 			return ChunkCutResult{}, CutWindowError(ctx, err)
 		}
-		r, err := l.captureLocked(ctx, false)
-		return r, CutWindowError(ctx, err)
+		return l.captureManualCut(ctx)
 	}, nil
+}
+
+// The capture reservation stays owned while an uncertain publication is
+// settled. Retrying the same pending proposal cannot create a second cut.
+func (l *chunkLayerImpl) captureManualCut(ctx context.Context) (ChunkCutResult, error) {
+	done, err := l.register()
+	if err != nil {
+		return ChunkCutResult{}, err
+	}
+	defer done()
+	ctx, cancel := l.opCtx(ctx)
+	defer cancel()
+	r, err := l.captureLocked(ctx, false)
+	for err != nil {
+		l.stMu.Lock()
+		if l.pending == nil {
+			l.stMu.Unlock()
+			return r, CutWindowError(ctx, err)
+		}
+		proposal, base := copyHead(*l.pending), l.pendingBase
+		changes, marked, result := l.pendingChanges, l.pendingMarked, l.pendingCut
+		l.stMu.Unlock()
+		if ctx.Err() != nil {
+			// Do not wrap the stalled cause: publication may already have landed.
+			return ChunkCutResult{}, fmt.Errorf("%w: manual cut settlement stopped: %v", errChunkCASOutcomeUnknown, context.Cause(ctx))
+		}
+		err = l.resolvePendingWithProgress(ctx, func() { reportCompletedCutStep(ctx) })
+		if err == nil {
+			l.stMu.Lock()
+			head := l.wholeHeadLocked()
+			landed := proposalLanded(head, proposal, base.Gen, changes, marked)
+			result.Head = l.resultHead(head)
+			l.stMu.Unlock()
+			if landed {
+				return result, nil
+			}
+			// A definite non-publication can retry capture using retained work.
+			r, err = l.captureLocked(ctx, false)
+			continue
+		}
+		// Failed reads do not renew the window. Avoid a hot retry loop when
+		// an unavailable remote answers immediately rather than timing out.
+		timer := time.NewTimer(chunkHeadSettleTime)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		timer.Stop()
+	}
+	return r, nil
 }
