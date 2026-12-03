@@ -163,7 +163,7 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 						"app":                            name,
 						"sw-block.seaweedfs.com/volume":  plan.VolumeID,
 						"sw-block.seaweedfs.com/replica": replica.ReplicaID,
-					}},
+					}, Annotations: annotations},
 					Spec: podSpec{
 						HostNetwork:    true,
 						DNSPolicy:      "ClusterFirstWithHostNet",

@@ -42,6 +42,11 @@ DEFAULT_DEMO_APP_MANIFEST="$ROOT/deploy/k8s/alpha/demo-app-pvc.yaml"
 DEMO_APP_MANIFEST="${SW_BLOCK_DEMO_APP_MANIFEST:-$DEFAULT_DEMO_APP_MANIFEST}"
 # Generated blockvolume Deployments live in the launcher namespace, PVC owner or not.
 BLOCKVOLUME_NAMESPACE="kube-system"
+# PVC metadata mode (launcher PVC annotations + CSI PVC UID lookup) is its own switch.
+PVC_OWNER_MODE=0
+if [[ "$LAUNCHER_PVC_OWNER_REF" == "1" || "$LAUNCHER_PVC_OWNER_REF" == "true" ]]; then
+  PVC_OWNER_MODE=1
+fi
 if [[ "$RESTART_CSI_NODE_BEFORE_READER" == "1" || "$RESTART_CSI_NODE_BEFORE_READER" == "true" ]]; then
   if [[ "$DEMO_APP_MANIFEST" == "$DEFAULT_DEMO_APP_MANIFEST" || "$(basename "$DEMO_APP_MANIFEST")" == "demo-app-pvc.yaml" ]]; then
     echo "restart mode requires a writer manifest that keeps the PVC mounted, e.g. deploy/k8s/alpha/demo-app-pvc-writer-hold.yaml" >&2
@@ -1414,7 +1419,7 @@ awk -v nodes_file="$CLUSTER_SPEC_NODES" '
   { print }
 ' "$STACK_RENDERED.tmp" >"$STACK_RENDERED"
 rm -f "$STACK_RENDERED.tmp"
-if [[ "$BLOCKVOLUME_NAMESPACE" != "kube-system" ]]; then
+if [[ "$PVC_OWNER_MODE" == "1" ]]; then
   awk '/--launcher-namespace=/{print; print "            - \"--launcher-pvc-owner-ref\""; next} {print}' "$STACK_RENDERED" >"$STACK_RENDERED.tmp"
   mv "$STACK_RENDERED.tmp" "$STACK_RENDERED"
   grep -q -- '--launcher-pvc-owner-ref' "$STACK_RENDERED" || { echo "failed to inject --launcher-pvc-owner-ref into $STACK_RENDERED" >&2; exit 1; }
@@ -1442,7 +1447,7 @@ fi
 sed -e "s/sw-block-csi:local/${CSI_IMAGE_SED}/g" \
   -e "s/imagePullPolicy: Never/imagePullPolicy: IfNotPresent/g" \
   "$ROOT/deploy/k8s/alpha/csi-controller.yaml" >"$CSI_CONTROLLER_RENDERED"
-if [[ "$BLOCKVOLUME_NAMESPACE" != "kube-system" ]]; then
+if [[ "$PVC_OWNER_MODE" == "1" ]]; then
   awk '/--node-id=\$\(NODE_NAME\)/{print; print "            - \"--kubernetes-pvc-uid-lookup\""; next} {print}' "$CSI_CONTROLLER_RENDERED" >"$CSI_CONTROLLER_RENDERED.tmp"
   mv "$CSI_CONTROLLER_RENDERED.tmp" "$CSI_CONTROLLER_RENDERED"
   grep -q -- '--kubernetes-pvc-uid-lookup' "$CSI_CONTROLLER_RENDERED" || { echo "failed to inject --kubernetes-pvc-uid-lookup into $CSI_CONTROLLER_RENDERED" >&2; exit 1; }
@@ -1816,18 +1821,10 @@ if ! kubectl -n kube-system exec deploy/sw-blockmaster -c blockmaster -- sh -c '
   exit 1
 fi
 
-if [[ "$BLOCKVOLUME_NAMESPACE" == "kube-system" ]]; then
-  log "delete generated blockvolume Deployment after manifest cleanup"
-  kubectl -n kube-system delete deploy -l app=sw-blockvolume --ignore-not-found=true --wait=true --timeout=120s | tee "$ARTIFACT_DIR/delete-generated-blockvolume.log"
-else
-  log "wait for the launcher to remove the deleted PVC's blockvolume Deployment"
-  for _ in $(seq 1 180); do
-    if ! kubectl -n "$BLOCKVOLUME_NAMESPACE" get deploy -l app=sw-blockvolume --no-headers 2>/dev/null | grep -q .; then
-      break
-    fi
-    sleep 1
-  done
-fi
+# Generated Deployments live in the launcher namespace with no PVC ownerReference;
+# until the launcher removes a deleted PVC's Deployment itself, remove it here.
+log "delete generated blockvolume Deployment after manifest cleanup"
+kubectl -n kube-system delete deploy -l app=sw-blockvolume --ignore-not-found=true --wait=true --timeout=120s | tee "$ARTIFACT_DIR/delete-generated-blockvolume.log"
 
 collect_post_delete_state
 
