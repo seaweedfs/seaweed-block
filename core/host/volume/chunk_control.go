@@ -1042,9 +1042,10 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 				stop()
 				return result, terminalErr
 			}
-			_, code, _ := chunkErrorCode(err)
-			if code == codeFenced || code == codeEpochStale || code == codeNotPrimary {
-				// A displaced worker may observe a receipt, but cannot mutate it.
+			if errors.Is(err, storage.ErrChunkLayerFenced) || errors.Is(err, durable.ErrChunkEpochStale) || errors.Is(err, durable.ErrChunkNotPrimary) {
+				// Authority comes from the typed cause, independently of the wire
+				// outcome_unknown precedence. A displaced worker may observe a
+				// receipt, but cannot mutate it.
 				stop()
 				return chunkstore.SnapshotInfo{}, err
 			}
