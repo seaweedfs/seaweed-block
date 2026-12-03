@@ -3,6 +3,7 @@ package master
 import (
 	"context"
 	"errors"
+	"os"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -318,5 +319,170 @@ func TestSpecRetirementFreshHostFinishesHalfRetiredTail(t *testing.T) {
 	}
 	if !slices.Contains(fresh.volumesServedBy("node-a"), "live") {
 		t.Fatal("unrelated live work disappeared from host census")
+	}
+}
+
+// A pacing clock is supplied only to the background-scan implementation;
+// authority's lease clock and all proof guards remain the production ones.
+func retirementScanHost(t *testing.T, ids ...string) (*Host, string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux lifecycle directory fsync")
+	}
+	root := t.TempDir()
+	h, err := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: filepath.Join(root, "authority"), LifecycleStoreDir: filepath.Join(root, "lifecycle")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.Start()
+	t.Cleanup(func() { closeTestMaster(t, h) })
+	for _, id := range ids {
+		if _, err := h.Lifecycle().Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: id, SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Lifecycle().Deletions.Admit(id, "delete-"+id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := h.Lifecycle().Deletions.Commit(id, "delete-"+id); err != nil {
+			t.Fatal(err)
+		}
+		if err := h.Publisher().ReserveWorkspaceDeletion(t.Context(), id, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return h, root
+}
+func TestSpecRetirementBackgroundBoundsReadsAndCachesTerminalProof(t *testing.T) {
+	h, _ := retirementScanHost(t, "a", "b", "c")
+	h.specDesired = map[string]bool{"a": true, "b": true, "c": true}
+	reads := map[string]int{}
+	h.cfg.LayoutReadHead = func(_ context.Context, v lifecycle.VolumeSpec) (layout.Head, error) {
+		reads[v.VolumeID]++
+		switch v.VolumeID {
+		case "a":
+			return layout.Head{State: layout.StateDeleted}, nil
+		case "b":
+			return layout.Head{State: layout.StateDeleting}, nil
+		default:
+			return layout.Head{}, errors.New("slow/unavailable filer")
+		}
+	}
+	if _, err := h.RunLifecycleProductTick(); err != nil {
+		t.Fatal(err)
+	}
+	if reads["a"]+reads["b"]+reads["c"] != 1 {
+		t.Fatalf("actual product tick did not enforce one-read budget: %v", reads)
+	}
+	at := time.Now()
+	tick := func(now time.Time) {
+		t.Helper()
+		before := reads["a"] + reads["b"] + reads["c"]
+		if err := h.reconcileDeletedSpecVolumes(t.Context(), true, now); err != nil {
+			t.Fatal(err)
+		}
+		after := reads["a"] + reads["b"] + reads["c"]
+		if after-before > 1 {
+			t.Fatalf("one background tick made %d remote reads", after-before)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		tick(at)
+	}
+	if reads["a"] != 1 || reads["b"] != 1 || reads["c"] != 1 {
+		t.Fatalf("scan starved a volume: %v", reads)
+	}
+	for i := 0; i < 100; i++ {
+		tick(at.Add(time.Millisecond))
+	}
+	if reads["a"] != 1 || reads["b"] != 1 || reads["c"] != 1 {
+		t.Fatalf("no-progress/error volumes polled on every tick: %v", reads)
+	}
+	later := at.Add(h.cfg.Freshness.EffectiveFreshnessWindow())
+	tick(later)
+	tick(later)
+	if reads["a"] != 1 || reads["b"] != 2 || reads["c"] != 2 {
+		t.Fatalf("terminal proof repolled or due retry starved: %v", reads)
+	}
+	if _, ok := h.Lifecycle().Volumes.GetVolume("a"); !ok {
+		t.Fatal("in-spec terminal metadata retired")
+	}
+	// Pacing memory cannot retain externally removed records as history.
+	if err := h.Lifecycle().Volumes.DeleteVolume("c"); err != nil {
+		t.Fatal(err)
+	}
+	tick(later)
+	if _, ok := h.retirementNext["c"]; ok {
+		t.Fatal("retry schedule retains removed record")
+	}
+	if err := h.Lifecycle().Volumes.DeleteVolume("a"); err != nil {
+		t.Fatal(err)
+	}
+	tick(later)
+	if _, ok := h.noWork.Load("a"); ok {
+		t.Fatal("terminal cache retains removed record")
+	}
+
+}
+func TestSpecRetirementLocalFailureDoesNotStopOtherVolumesOrProductTick(t *testing.T) {
+	h, root := retirementScanHost(t, "a", "b")
+	h.specDesired = map[string]bool{}
+	reads := map[string]int{}
+	h.cfg.LayoutReadHead = func(_ context.Context, v lifecycle.VolumeSpec) (layout.Head, error) {
+		reads[v.VolumeID]++
+		return layout.Head{State: layout.StateDeleted}, nil
+	}
+	if _, err := h.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "a", DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: "a", ServerID: "node-a", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "lifecycle", "placements", "a.json")
+	backup := path + ".saved"
+	if err := os.Rename(path, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(path, "blocker")
+	if err := os.WriteFile(blocker, []byte("inject nonempty directory removal error"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	restore := func() {
+		t.Helper()
+		if err := os.Remove(blocker); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(backup, path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A local retirement fault must neither abort the full startup sweep nor
+	// become the return value of the unrelated assignment/probe product tick.
+	if err := h.ReconcileDeletedSpecVolumes(t.Context()); err != nil {
+		t.Fatalf("one local fault aborted sweep: %v", err)
+	}
+	if _, ok := h.Lifecycle().Volumes.GetVolume("a"); !ok {
+		t.Fatal("failed removal hid retry record")
+	}
+	if _, ok := h.Lifecycle().Volumes.GetVolume("b"); ok {
+		t.Fatal("one fault prevented unrelated retirement")
+	}
+	if _, err := h.RunLifecycleProductTick(); err != nil {
+		t.Fatalf("one local fault stopped product work: %v", err)
+	}
+	if reads["a"] != 1 {
+		t.Fatal("failed local removal re-read terminal HEAD")
+	}
+	restore()
+	if err := h.reconcileDeletedSpecVolumes(t.Context(), true, time.Now().Add(h.cfg.Freshness.EffectiveFreshnessWindow())); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.Lifecycle().Volumes.GetVolume("a"); ok {
+		t.Fatal("due local retry did not complete")
+	}
+	if reads["a"] != 2 {
+		t.Fatalf("retirement retry must take a new post-lease HEAD proof: %v", reads)
 	}
 }
