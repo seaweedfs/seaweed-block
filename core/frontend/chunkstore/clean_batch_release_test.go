@@ -228,3 +228,113 @@ func TestMaintenanceLongPassReleasesLayoutBetweenBatches(t *testing.T) {
 		}
 	})
 }
+
+// Return the old, valid settlement read, then let the delayed close and a
+// publication land before RunEndClean retries. The retry reads idle and writes
+// nothing: its generation belongs to the publication, not to this clean pass.
+type delayedBatchCloseFiler struct {
+	Filer
+	id                                                             layout.VolumeID
+	deletes, lost, settled, idleRetryReads, writesAfterPublication int
+	pending                                                        func() error
+	publish                                                        func()
+	published                                                      bool
+}
+
+func (f *delayedBatchCloseFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	if e.Name == layout.HeadName {
+		h, err := DecodeLayoutHeadEntry(e, f.id)
+		if err != nil {
+			return err
+		}
+		if h.Activity.Kind == layout.ActIdle && f.deletes == 1 && f.lost == 0 {
+			f.lost++
+			f.pending = func() error { return f.Filer.UpdateEntry(ctx, dir, e, expected) }
+			return context.DeadlineExceeded
+		}
+		if f.published {
+			f.writesAfterPublication++
+		}
+	}
+	return f.Filer.UpdateEntry(ctx, dir, e, expected)
+}
+
+func (f *delayedBatchCloseFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
+	e, err := f.Filer.LookupEntry(ctx, dir, name)
+	if err != nil || name != layout.HeadName {
+		return e, err
+	}
+	h, err := DecodeLayoutHeadEntry(e, f.id)
+	if err != nil {
+		return nil, err
+	}
+	if f.pending != nil {
+		if h.Activity.Kind != layout.ActClean {
+			return nil, fmt.Errorf("settlement did not observe own clean: %+v", h.Activity)
+		}
+		f.settled++
+		apply := f.pending
+		f.pending = nil
+		if err := apply(); err != nil {
+			return nil, err
+		}
+		f.publish()
+		f.published = true
+		// This read linearized before the delayed close and publication.
+		return e, nil
+	}
+	if f.published && h.Activity.Kind == layout.ActIdle && f.writesAfterPublication == 0 {
+		f.idleRetryReads++
+	}
+	return e, nil
+}
+
+func (f *delayedBatchCloseFiler) DeleteEntry(ctx context.Context, dir, name string, expected map[string][]byte) error {
+	if err := f.Filer.DeleteEntry(ctx, dir, name, expected); err != nil {
+		return err
+	}
+	if strings.Contains(dir, "/pool/") {
+		f.deletes++
+	}
+	return nil
+}
+
+func TestMaintenanceDelayedClosePublicationInvalidatesNextPage(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		oldPage := cleanPage
+		cleanPage = 1
+		defer func() { cleanPage = oldPage }()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cat, ref, st, orphans := cleanFixture(t)
+		data := bytes.Repeat([]byte{4}, 4096)
+		reused := layout.NameChunk(4, data)
+		if err := layout.EnsureObject(ctx, st, reused.Path(), data, "ended"); err != nil {
+			t.Fatal(err)
+		}
+		observed := &delayedBatchCloseFiler{Filer: cat.f, id: ref.ID}
+		observed.publish = func() {
+			live := layout.NameChunk(1, bytes.Repeat([]byte{7}, 4096))
+			prev := map[uint64]layout.Ref{1: {Owner: ref.Name, OwnerID: ref.ID, Chunk: live}}
+			next := map[uint64]layout.Ref{1: prev[1], 4: {Owner: ref.Name, OwnerID: ref.ID, Chunk: reused}}
+			commitImage(t, st, ref.Name, "delayed-close-publication", prev, next, map[uint64][]byte{4: data}, 2, "new-snapshot")
+		}
+		cat.f = observed
+		_, _, err := cleanVia(ctx, cat, ref, cleanHolder)
+		if observed.lost != 1 || observed.settled != 1 || observed.idleRetryReads == 0 {
+			t.Fatalf("missing delayed-close/no-op-retry witness: lost=%d settled=%d idleReadsBeforeWrite=%d err=%v", observed.lost, observed.settled, observed.idleRetryReads, err)
+		}
+		t.Logf("lost closes=%d; settlement reads of own clean=%d; idle retry reads before any write=%d", observed.lost, observed.settled, observed.idleRetryReads)
+		if err != nil {
+			t.Fatalf("next page retained pre-publication reachability: %v", err)
+		}
+		if !present(t, st, reused) {
+			t.Fatal("next page removed the re-referenced candidate")
+		}
+		for _, n := range orphans {
+			if present(t, st, n) {
+				t.Fatalf("next-page continuation left orphan %s", n)
+			}
+		}
+	})
+}

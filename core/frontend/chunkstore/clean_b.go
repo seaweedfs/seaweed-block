@@ -283,12 +283,14 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 // endCleanBatch settles an applied-but-unanswered close before any re-entry.
 // Only this pass's activity may be retried; another session is never ended.
 func endCleanBatch(ctx context.Context, st layout.HeadStore, me layout.HolderID, session string) (layout.Head, error) {
+	uncertain := false
 	for {
 		if err := ctx.Err(); err != nil {
 			return layout.Head{}, err
 		}
 		closed, err := layout.RunEndClean(ctx, st, me, session, layout.CauseCleanEnd)
 		if err != nil {
+			uncertain = true
 			h, found, readErr := st.ReadHead(ctx)
 			if readErr != nil || !found {
 				return layout.Head{}, errors.Join(err, readErr)
@@ -312,6 +314,11 @@ func endCleanBatch(ctx context.Context, st layout.HeadStore, me layout.HolderID,
 			default:
 				return layout.Head{}, err
 			}
+		}
+		if uncertain {
+			// A later successful retry may only have read idle after a delayed
+			// close and another publication. Its generation is not our provenance.
+			closed.Gen = 0
 		}
 		return closed, nil
 	}
