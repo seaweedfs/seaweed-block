@@ -99,19 +99,24 @@ func TestThePromotionGateSaysWhyItKeepsOrReplacesThePrimary(t *testing.T) {
 	})
 }
 
-// A tick that ran the gate but dropped its decisions before the controller
-// saw them says why, once per change; a submitted tick re-arms it.
+// A tick that skipped the gate, or ran it and dropped its decisions, says
+// why, once per change; a submitted tick re-arms it. The bound-volume filter
+// is its own kind: it repeating every tick beside a drop logs neither again.
 func TestADroppedGateTickSaysWhyOnce(t *testing.T) {
 	buf := &lockedBuffer{}
 	h := &Host{log: log.New(buf, "", 0)}
-	h.noteGateDrop("the placements changed during the probe")
-	h.noteGateDrop("the placements changed during the probe")
-	if n := strings.Count(buf.String(), "promotion gate decisions not submitted this tick: the placements changed during the probe"); n != 1 {
-		t.Fatalf("logged %d times; want once:\n%s", n, buf.String())
+	const drop = "decisions not submitted: the placements changed during the probe"
+	const bound = "volumes with a workspace binding are left out of this gate: [v2]"
+	for i := 0; i < 3; i++ { // three ticks, each filtering v2 and dropping
+		h.noteGate(gateNoteBound, bound)
+		h.noteGate(gateNoteTick, drop)
 	}
-	h.noteGateDrop("")
-	h.noteGateDrop("the placements changed during the probe")
-	if n := strings.Count(buf.String(), "not submitted this tick"); n != 2 {
+	if n, m := strings.Count(buf.String(), "promotion gate tick: "+drop), strings.Count(buf.String(), "promotion gate tick: "+bound); n != 1 || m != 1 {
+		t.Fatalf("drop logged %d times, filter %d times; want once each:\n%s", n, m, buf.String())
+	}
+	h.noteGate(gateNoteTick, "") // a submitted tick
+	h.noteGate(gateNoteTick, drop)
+	if n := strings.Count(buf.String(), drop); n != 2 {
 		t.Fatalf("after a submitted tick the same drop logged %d times in total; want 2:\n%s", n, buf.String())
 	}
 }

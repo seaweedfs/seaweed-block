@@ -228,6 +228,7 @@ func (h *Host) submitPlacementSnapshots(placements []lifecycle.PlacementIntent) 
 	// Explicit RF1 placements use only the server-and-pair verified direct
 	// path below; generic snapshots may select a different same-replica claim.
 	legacy := make([]lifecycle.PlacementIntent, 0, len(placements))
+	var boundIDs []string
 	for _, p := range placements {
 		_, bound, err := h.lifecycle.WorkspaceBindings.Get(p.VolumeID)
 		if err != nil {
@@ -235,14 +236,23 @@ func (h *Host) submitPlacementSnapshots(placements []lifecycle.PlacementIntent) 
 		}
 		if !bound {
 			legacy = append(legacy, p)
+		} else {
+			boundIDs = append(boundIDs, p.VolumeID)
 		}
+	}
+	if len(boundIDs) > 0 {
+		h.noteGate(gateNoteBound, fmt.Sprintf("volumes with a workspace binding are left out of this gate: %v", boundIDs))
+	} else {
+		h.noteGate(gateNoteBound, "")
 	}
 	placements = legacy
 	if len(placements) == 0 {
+		h.noteGate(gateNoteTick, "gate not run: no ready placement without a workspace binding")
 		return false, 0, 0, nil, nil
 	}
 	topology, ok := acceptedTopologyFromPlacementIntents(placements)
 	if !ok {
+		h.noteGate(gateNoteTick, fmt.Sprintf("gate not run: the %d placements form no accepted topology", len(placements)))
 		return false, 0, 0, nil, nil
 	}
 	build := authority.BuildSnapshot(h.obs.Store().Snapshot(), topology, h.Publisher())
@@ -257,26 +267,26 @@ func (h *Host) submitPlacementSnapshots(placements []lifecycle.PlacementIntent) 
 	h.workspaceMu.Lock()
 	defer h.workspaceMu.Unlock()
 	if !reflect.DeepEqual(captured, h.lifecycle.Placements.ListPlacements()) {
-		h.noteGateDrop("the placements changed during the probe")
+		h.noteGate(gateNoteTick, "decisions not submitted: the placements changed during the probe")
 		return false, probeCount, blockedCount, nil, nil
 	}
 	for _, p := range placements {
 		if _, bound, err := h.lifecycle.WorkspaceBindings.Get(p.VolumeID); err != nil {
 			return false, probeCount, blockedCount, nil, err
 		} else if bound {
-			h.noteGateDrop("volume " + p.VolumeID + " got a workspace binding during the probe")
+			h.noteGate(gateNoteTick, "decisions not submitted: volume "+p.VolumeID+" got a workspace binding during the probe")
 			return false, probeCount, blockedCount, nil, nil
 		}
 	}
 	for _, v := range build.Snapshot.Volumes {
 		for _, slot := range v.Slots {
 			if err := h.lifecycle.WorkspaceBindings.CheckAvailable(lifecycle.WorkspaceBinding{VolumeID: v.VolumeID, DataAddr: slot.DataAddr, CtrlAddr: slot.CtrlAddr}); err != nil {
-				h.noteGateDrop(fmt.Sprintf("volume %s replica %s endpoints are bound elsewhere: %v", v.VolumeID, slot.ReplicaID, err))
+				h.noteGate(gateNoteTick, fmt.Sprintf("decisions not submitted: volume %s replica %s endpoints are bound elsewhere: %v", v.VolumeID, slot.ReplicaID, err))
 				return false, probeCount, blockedCount, nil, nil
 			}
 		}
 	}
-	h.noteGateDrop("")
+	h.noteGate(gateNoteTick, "")
 	return true, probeCount, blockedCount, directAsks, h.ctrl.SubmitObservedState(build.Snapshot, build.Report)
 }
 
@@ -781,16 +791,28 @@ func gateAcceptance(slot authority.ReplicaCandidate, servers map[string]authorit
 		slot.Reachable, slot.ReadyForPrimary, slot.Eligible, slot.Withdrawn, known, server.Reachable, server.Eligible, placementEligible)
 }
 
-// noteGateDrop logs, once per change, why a tick's gate decisions were not
-// submitted (the tick ran the gate, then dropped its result before the
-// controller saw it); "" marks a submitted tick, so the next drop logs again.
-func (h *Host) noteGateDrop(why string) {
-	h.gateDropMu.Lock()
-	changed := why != h.gateDropLast
-	h.gateDropLast = why
-	h.gateDropMu.Unlock()
+// The kinds noteGate keeps apart: what a tick left out of the gate (bound
+// volumes), and how the tick ended when it did not submit (the gate not run,
+// or its decisions dropped).
+const (
+	gateNoteBound = "bound"
+	gateNoteTick  = "tick"
+)
+
+// noteGate logs, once per change of its kind, why a product-loop tick left
+// volumes out of the promotion gate, did not run it, or dropped its decisions
+// before the controller saw them; "" marks the normal case, so the next skip
+// or drop logs again.
+func (h *Host) noteGate(kind, why string) {
+	h.gateNoteMu.Lock()
+	if h.gateNoteLast == nil {
+		h.gateNoteLast = map[string]string{}
+	}
+	changed := why != h.gateNoteLast[kind]
+	h.gateNoteLast[kind] = why
+	h.gateNoteMu.Unlock()
 	if changed && why != "" {
-		h.log.Printf("blockmaster: promotion gate decisions not submitted this tick: %s (logged once until it changes)", why)
+		h.log.Printf("blockmaster: promotion gate tick: %s (logged once until it changes)", why)
 	}
 }
 
