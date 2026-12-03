@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"runtime"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -179,4 +180,33 @@ func TestMaintenanceFenceWithNilSettlementDoesNotCountSuccess(t *testing.T) {
 			t.Fatalf("fenced nil settlement reported success: %+v", got)
 		}
 	})
+}
+
+// Sample live bytes while the observer/context and watchdog are still alive.
+// Allocation counts alone would miss one large preallocated retention array.
+func TestMaintenanceProgressRetainedBytesStayBounded(t *testing.T) {
+	measure := func(objects uint64) int64 {
+		runtime.GC()
+		var before, live runtime.MemStats
+		runtime.ReadMemStats(&before)
+		err := maintenancePass(context.Background(), maintenanceStubLayer{}, func() bool { return true }, time.Minute, func(ctx context.Context) error {
+			for i := uint64(1); i <= objects; i++ {
+				layout.ReportMaintenanceStep(ctx, 1, i)
+			}
+			runtime.GC()
+			runtime.ReadMemStats(&live)
+			runtime.KeepAlive(ctx) // retain the observer, including any bad hidden history
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return int64(live.HeapAlloc) - int64(before.HeapAlloc)
+	}
+	small, cap := measure(32), measure(2_900_000)
+	const noiseAndRuntimeBudget = int64(1 << 20)
+	t.Logf("live watchdog HeapAlloc delta: 32 positions %d B; 2900000 positions %d B", small, cap)
+	if small > noiseAndRuntimeBudget || cap > noiseAndRuntimeBudget || cap-small > noiseAndRuntimeBudget {
+		t.Fatalf("progress retains volume-sized history: small=%d B cap=%d B budget=%d B", small, cap, noiseAndRuntimeBudget)
+	}
 }
