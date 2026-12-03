@@ -257,22 +257,26 @@ func (h *Host) submitPlacementSnapshots(placements []lifecycle.PlacementIntent) 
 	h.workspaceMu.Lock()
 	defer h.workspaceMu.Unlock()
 	if !reflect.DeepEqual(captured, h.lifecycle.Placements.ListPlacements()) {
+		h.noteGateDrop("the placements changed during the probe")
 		return false, probeCount, blockedCount, nil, nil
 	}
 	for _, p := range placements {
 		if _, bound, err := h.lifecycle.WorkspaceBindings.Get(p.VolumeID); err != nil {
 			return false, probeCount, blockedCount, nil, err
 		} else if bound {
+			h.noteGateDrop("volume " + p.VolumeID + " got a workspace binding during the probe")
 			return false, probeCount, blockedCount, nil, nil
 		}
 	}
 	for _, v := range build.Snapshot.Volumes {
 		for _, slot := range v.Slots {
 			if err := h.lifecycle.WorkspaceBindings.CheckAvailable(lifecycle.WorkspaceBinding{VolumeID: v.VolumeID, DataAddr: slot.DataAddr, CtrlAddr: slot.CtrlAddr}); err != nil {
+				h.noteGateDrop(fmt.Sprintf("volume %s replica %s endpoints are bound elsewhere: %v", v.VolumeID, slot.ReplicaID, err))
 				return false, probeCount, blockedCount, nil, nil
 			}
 		}
 	}
+	h.noteGateDrop("")
 	return true, probeCount, blockedCount, directAsks, h.ctrl.SubmitObservedState(build.Snapshot, build.Report)
 }
 
@@ -343,8 +347,18 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 		// a survivor answered can be missing from the target.
 		// A primary in its boot grace is not replaced, so no fencing round
 		// cuts it off from its replicas while it starts.
-		replacing := (!currentAcceptable || (result.CurrentKnown && !result.Current.Ready)) &&
-			!h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
+		replaceWanted := !currentAcceptable || (result.CurrentKnown && !result.Current.Ready)
+		bootGrace := replaceWanted && h.primaryBootGraceHoldsNow(vol.VolumeID, vol.Authority.ReplicaID)
+		replacing := replaceWanted && !bootGrace
+		// decision names, on the gate's line, the branch this tick took, so a
+		// volume that keeps a lost primary says why.
+		decision := ""
+		switch {
+		case !replaceWanted:
+			decision = "keep_current(" + gateAcceptance(vol.Slots[currentIdx], serverIndex, h.placementEligible(vol.Slots[currentIdx].ServerID)) + ")"
+		case bootGrace:
+			decision = "keep_current(boot_grace)"
+		}
 		// A survivor answering above the line was fenced by a round that
 		// published nothing (e.g. before a master restart): heal.
 		if ok && !replacing && floorAboveLine(result, vol.Authority.Epoch) {
@@ -357,12 +371,15 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			holdReason, holdWhy = automaticFailoverHold(result)
 		}
 		if holdReason != "" {
+			decision = "hold(" + holdReason + ")"
 			allowed = map[string]bool{}
 			h.log.Printf("blockmaster: promotion gate volume=%s current=%s %s: no automatic failover", vol.VolumeID, vol.Authority.ReplicaID, holdWhy)
 			h.recordVolumeBlockedEvent(vol.VolumeID, holdReason)
 		} else if (len(allowed) > 0 || emptyVolumeSurvivors(result, ok)) && replacing {
 			result, allowed = h.fencedDecision(vol.VolumeID, vol.Authority, result, len(candidates))
+			decision = fmt.Sprintf("replace(fenced_at=%d)", vol.Authority.Epoch+1)
 			if len(allowed) == 0 {
+				decision = "replace(fencing_round_published_nothing)"
 				h.noteFencePending(vol.VolumeID, vol.Authority.Epoch+1)
 				// The fencing round ended without a publication: survivors may
 				// now refuse the primary at e. Continue that primary at e+1 if
@@ -374,9 +391,12 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 				}
 			}
 		}
+		if decision == "" && replacing {
+			decision = "replace(no_candidate_to_fence)"
+		}
 		if ok {
-			h.log.Printf("blockmaster: promotion gate volume=%s current=%s current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v",
-				vol.VolumeID, vol.Authority.ReplicaID, result.CurrentKnown, result.Current.Ready, result.AckProfile, result.SyncAckLSN, result.Candidates, allowed)
+			h.log.Printf("blockmaster: promotion gate volume=%s current=%s current_known=%t current_ready=%t ack_profile=%s required_lsn=%d candidates=%v allowed=%v decision=%s",
+				vol.VolumeID, vol.Authority.ReplicaID, result.CurrentKnown, result.Current.Ready, result.AckProfile, result.SyncAckLSN, result.Candidates, allowed, decision)
 			h.recordPromotionEvaluationEvents(vol.VolumeID, result, allowed)
 		} else {
 			h.log.Printf("blockmaster: promotion gate volume=%s current=%s probe_unavailable", vol.VolumeID, vol.Authority.ReplicaID)
@@ -751,6 +771,27 @@ func (h *Host) applyUnsupportedPromotionEvidenceGate(placements []lifecycle.Plac
 		}
 	}
 	return probeCount, blockedCount, directAsks
+}
+
+// gateAcceptance names the fields the gate read to keep the current primary
+// (candidateAcceptableForPromotionGate and the format gate's placement check).
+func gateAcceptance(slot authority.ReplicaCandidate, servers map[string]authority.ServerObservation, placementEligible bool) string {
+	server, known := servers[slot.ServerID]
+	return fmt.Sprintf("slot reachable=%t ready_for_primary=%t eligible=%t withdrawn=%t; server known=%t reachable=%t eligible=%t; placement_eligible=%t",
+		slot.Reachable, slot.ReadyForPrimary, slot.Eligible, slot.Withdrawn, known, server.Reachable, server.Eligible, placementEligible)
+}
+
+// noteGateDrop logs, once per change, why a tick's gate decisions were not
+// submitted (the tick ran the gate, then dropped its result before the
+// controller saw it); "" marks a submitted tick, so the next drop logs again.
+func (h *Host) noteGateDrop(why string) {
+	h.gateDropMu.Lock()
+	changed := why != h.gateDropLast
+	h.gateDropLast = why
+	h.gateDropMu.Unlock()
+	if changed && why != "" {
+		h.log.Printf("blockmaster: promotion gate decisions not submitted this tick: %s (logged once until it changes)", why)
+	}
 }
 
 func supportedSnapshotVolumes(snap authority.ClusterSnapshot) map[string]bool {

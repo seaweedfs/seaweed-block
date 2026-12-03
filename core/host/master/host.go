@@ -143,6 +143,8 @@ type Host struct {
 	attest              *storeAttestations // primaries' attested write-ACK stores
 	healthMu            sync.Mutex         // orders replica health events with their accepted heartbeats (#128 rule 6)
 	log                 *log.Logger
+	gateDropMu          sync.Mutex // guards gateDropLast
+	gateDropLast        string     // why the last product-loop tick dropped its gate decisions (noteGateDrop)
 	boot                *bootstrap.DurableAuthorityBootstrap
 	ctrl                *authority.TopologyController
 	obs                 *authority.ObservationHost
