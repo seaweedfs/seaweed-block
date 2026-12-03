@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/authority"
+	"github.com/seaweedfs/seaweed-block/core/host/master"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 )
 
@@ -28,13 +30,21 @@ type fakeLeaseMaster struct {
 	queryErr  error
 	revokes   []string
 	noLease   bool
+	// stall: "query" (every read), "revoke", or "poll" (reads after the
+	// revoke): the call blocks until its context ends.
+	stall string
 }
 
 func newFakeLeaseMaster(t *testing.T) *fakeLeaseMaster {
 	m := &fakeLeaseMaster{epoch: 3, replica: "r3", validNs: int64(time.Second), ack: "renewal"}
-	oldQ, oldR, oldS := releaseQuery, workspaceRevoke, volumeReleaseSlack
-	releaseQuery = func(_ context.Context, _ string, volume string) (*control.WorkspaceStatus, error) {
+	oldQ, oldR, oldS, oldSetup := releaseQuery, workspaceRevoke, volumeReleaseSlack, volumeReleaseSetup
+	releaseQuery = func(ctx context.Context, _ string, volume string) (*control.WorkspaceStatus, error) {
 		m.mu.Lock()
+		if m.stall == "query" || (m.stall == "poll" && len(m.revokes) > 0) {
+			m.mu.Unlock()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
 		defer m.mu.Unlock()
 		if m.queryErr != nil {
 			return nil, m.queryErr
@@ -44,12 +54,19 @@ func newFakeLeaseMaster(t *testing.T) *fakeLeaseMaster {
 		}
 		ws := &control.WorkspaceStatus{Lease: &control.WorkspaceLeaseFact{VolumeId: volume, ReplicaId: m.replica, Epoch: m.epoch, ValidForNs: m.validNs, Revoking: m.revoking}}
 		if m.acked {
-			ws.RevocationAck = &control.WorkspaceRevocationAck{Identity: &control.WorkspaceIdentity{VolumeId: volume, ReplicaId: m.replica, Epoch: m.epoch, ServerId: "s7"}}
+			// The master's own projection of the ACK its holder recorded
+			// (AckWorkspaceRevoked keeps Holder as "<server>/<replica>").
+			ws.RevocationAck = master.RevocationAckFact(volume, &authority.WorkspaceRevokeAck{ReplicaID: m.replica, Epoch: m.epoch, Holder: "s7/" + m.replica})
 		}
 		return ws, nil
 	}
-	workspaceRevoke = func(_ context.Context, _ string, id *control.WorkspaceIdentity) (*control.WorkspaceLeaseFact, error) {
+	workspaceRevoke = func(ctx context.Context, _ string, id *control.WorkspaceIdentity) (*control.WorkspaceLeaseFact, error) {
 		m.mu.Lock()
+		if m.stall == "revoke" {
+			m.mu.Unlock()
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
 		defer m.mu.Unlock()
 		m.revokes = append(m.revokes, id.GetServerId()+"/"+id.GetReplicaId()+"@"+itoa(id.GetEpoch()))
 		if m.revokeErr != nil {
@@ -61,8 +78,10 @@ func newFakeLeaseMaster(t *testing.T) *fakeLeaseMaster {
 		}
 		return &control.WorkspaceLeaseFact{VolumeId: id.GetVolumeId(), ReplicaId: m.replica, Epoch: m.epoch, ValidForNs: m.validNs, Revoking: true}, nil
 	}
-	volumeReleaseSlack = 50 * time.Millisecond
-	t.Cleanup(func() { releaseQuery, workspaceRevoke, volumeReleaseSlack = oldQ, oldR, oldS })
+	volumeReleaseSlack, volumeReleaseSetup = 50*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() {
+		releaseQuery, workspaceRevoke, volumeReleaseSlack, volumeReleaseSetup = oldQ, oldR, oldS, oldSetup
+	})
 	return m
 }
 
@@ -126,7 +145,7 @@ func TestVolumeStopNeverSaysReleasedWithoutTheRecordedAck(t *testing.T) {
 	h, env := startedHost(t, true)
 	h.lease.set(func(m *fakeLeaseMaster) { m.ack, m.validNs = "never", int64(50*time.Millisecond) })
 	code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
-	if code == 0 || saysReleased(out) || !strings.Contains(out, "not released: the master recorded no release of r3@3 within one lease") {
+	if code == 0 || saysReleased(out) || !strings.Contains(out, "release not confirmed: the master showed no recorded release of r3@3 within one lease") {
 		t.Fatalf("an unacknowledged revocation: %d\n%s", code, out)
 	}
 	if h.called("stop sw-blockvolume@vol-a.service") != 1 {
@@ -134,7 +153,7 @@ func TestVolumeStopNeverSaysReleasedWithoutTheRecordedAck(t *testing.T) {
 	}
 	// The holder is gone; the lease is still valid: it ends at its barrier.
 	code, out, _ = runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
-	if code == 0 || !strings.Contains(out, "the holder is not running and did not release vol-a's lease") || strings.Contains(out, "run again") {
+	if code == 0 || !strings.Contains(out, "not released: the unit is stopped and its holder did not release vol-a's lease") || strings.Contains(out, "run again") {
 		t.Fatalf("rerun, lease valid: %d\n%s", code, out)
 	}
 	// The lease ran out while revoking: no release can be recorded at this epoch.
@@ -164,7 +183,7 @@ func TestVolumeStopReleaseRefusalsAndWalstore(t *testing.T) {
 		h, env := startedHost(t, true)
 		h.lease.set(func(m *fakeLeaseMaster) { m.revokeErr = errors.New("workspace revoke: no matching lease") })
 		code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
-		if code == 0 || !strings.Contains(out, "not released: the master refused or did not answer the revoke") || saysReleased(out) {
+		if code == 0 || !strings.Contains(out, "release not confirmed: the revoke was refused or not answered") || saysReleased(out) {
 			t.Fatalf("refused: %d %s", code, out)
 		}
 	})
@@ -172,7 +191,7 @@ func TestVolumeStopReleaseRefusalsAndWalstore(t *testing.T) {
 		h, env := startedHost(t, true)
 		h.lease.set(func(m *fakeLeaseMaster) { m.queryErr = errors.New("connection refused") })
 		code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
-		if code == 0 || !strings.Contains(out, "not released: the master's lease record cannot be read") || len(h.lease.revoked()) != 0 {
+		if code == 0 || !strings.Contains(out, "release not confirmed: the master's lease record could not be read") || len(h.lease.revoked()) != 0 {
 			t.Fatalf("unreadable: %d %s", code, out)
 		}
 	})
@@ -184,4 +203,39 @@ func TestVolumeStopReleaseRefusalsAndWalstore(t *testing.T) {
 			t.Fatalf("walstore: %d %s", code, out)
 		}
 	})
+}
+
+// Every release call is bounded: a master that stalls the first read, the
+// revoke or a later read ends the release unconfirmed within its bound
+// (never released), and the unit still stops.
+func TestVolumeStopReleaseIsBoundedWhenTheMasterStalls(t *testing.T) {
+	for stall, want := range map[string]string{
+		"query":  "release not confirmed: the master's lease record could not be read",
+		"revoke": "release not confirmed: the revoke was refused or not answered",
+		"poll":   "release not confirmed: the master showed no recorded release of r3@3 within one lease",
+	} {
+		t.Run(stall, func(t *testing.T) {
+			h, env := startedHost(t, true)
+			h.lease.set(func(m *fakeLeaseMaster) { m.stall, m.ack, m.validNs = stall, "never", int64(100*time.Millisecond) })
+			start := time.Now()
+			code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
+			if took := time.Since(start); took > 5*time.Second {
+				t.Fatalf("stall %s held the stop %s", stall, took)
+			}
+			if code == 0 || saysReleased(out) || !strings.Contains(out, want) || h.called("stop sw-blockvolume@vol-a.service") != 1 {
+				t.Fatalf("stall %s: %d %s (calls %v)", stall, code, out, h.calls)
+			}
+		})
+	}
+}
+
+// A running unit whose holder's status cannot be read is not reported as an
+// absent holder: the release is unknown, and nothing is revoked.
+func TestVolumeStopUnreadableHolderStatusIsUnknown(t *testing.T) {
+	h, env := startedHost(t, true)
+	h.name = "vol-other" // /status names another volume
+	code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second, NoCut: true})
+	if code == 0 || !strings.Contains(out, "release not confirmed: the running holder's status could not be read") || strings.Contains(out, "is not running") || len(h.lease.revoked()) != 0 {
+		t.Fatalf("unreadable holder status: %d %s (revokes %v)", code, out, h.lease.revoked())
+	}
 }

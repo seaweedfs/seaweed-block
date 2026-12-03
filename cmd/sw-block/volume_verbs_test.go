@@ -690,7 +690,7 @@ func TestVolumeStopKeepsItsChecksForATransitionalUnit(t *testing.T) {
 		}
 		// The unit stops, but with the holder down nothing releases the
 		// lease: the stop says so and does not exit 0.
-		if code, out, errs := runStop(denv, stopOpts{Volume: "vol-a", Force: true, NoCut: true, Timeout: time.Second}); code != 1 || d.called("stop ") != 1 || !strings.Contains(out, "no cut taken") || !strings.Contains(out, "not released: the holder is not running") {
+		if code, out, errs := runStop(denv, stopOpts{Volume: "vol-a", Force: true, NoCut: true, Timeout: time.Second}); code != 1 || d.called("stop ") != 1 || !strings.Contains(out, "no cut taken") || !strings.Contains(out, "release not confirmed: the running holder's status could not be read") {
 			t.Fatalf("%s, holder down, --force --no-cut: %d %s %s", st, code, out, errs)
 		}
 	}
@@ -699,7 +699,7 @@ func TestVolumeStopKeepsItsChecksForATransitionalUnit(t *testing.T) {
 		_, _ = h.systemctl(context.Background(), "set-state", st)
 		// Nothing to cut or stop; the lease record decides the answer, and
 		// the stopped unit's holder is never revoked.
-		if code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 1 || h.called("stop ") != 0 || !strings.Contains(out, "nothing to cut or stop") || !strings.Contains(out, "not released: the holder is not running") || len(h.lease.revoked()) != 0 {
+		if code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 1 || h.called("stop ") != 0 || !strings.Contains(out, "nothing to cut or stop") || !strings.Contains(out, "not released: the unit is stopped") || len(h.lease.revoked()) != 0 {
 			t.Fatalf("%s: %d %s; want nothing to stop, not released", st, code, out)
 		}
 		h.lease.set(func(m *fakeLeaseMaster) { m.revoking, m.acked = true, true })

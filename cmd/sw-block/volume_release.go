@@ -26,6 +26,10 @@ var releaseQuery = func(ctx context.Context, master, volume string) (*control.Wo
 	return workspaceQuery(ctx, master, volume)
 }
 
+// volumeReleaseSetup bounds the reads and the revoke before the release
+// wait (a test shortens it).
+var volumeReleaseSetup = 10 * time.Second
+
 // volumeReleaseSlack is added to one lease validity before a release that
 // has not been recorded is reported not released (a test shortens it).
 var volumeReleaseSlack = 5 * time.Second
@@ -68,46 +72,59 @@ func leaseVerdict(ws *control.WorkspaceStatus, volume, replica, server string, h
 // rerun converges: released, moved, or ended without a release.
 func releaseLease(ctx context.Context, env verbEnv, e map[string]string, holderRunning bool, out io.Writer) releaseResult {
 	master, volume, replica, server := e["SWB_MASTER_ADDR"], e["SWB_VOLUME_ID"], e["SWB_REPLICA_ID"], e["SWB_SERVER_ID"]
-	var h struct {
-		VolumeID, ReplicaID string
-		Epoch               uint64
-	}
+	// Every call is bounded: the reads before the wait by volumeReleaseSetup,
+	// and the whole wait (each call in it) by one lease validity plus slack.
+	// A stalled master ends the release unconfirmed; the unit still stops.
+	setup, cancelSetup := context.WithTimeout(ctx, volumeReleaseSetup)
+	defer cancelSetup()
 	var holderEpoch uint64
-	if holderRunning && getJSON(ctx, env, "http://"+e["SWB_STATUS_ADDR"]+"/status?volume="+volume, &h) == nil && h.VolumeID == volume && h.ReplicaID == replica {
+	if holderRunning {
+		var h struct {
+			VolumeID, ReplicaID string
+			Epoch               uint64
+		}
+		err := getJSON(setup, env, "http://"+e["SWB_STATUS_ADDR"]+"/status?volume="+volume, &h)
+		if err == nil && (h.VolumeID != volume || h.ReplicaID != replica || h.Epoch == 0) {
+			err = fmt.Errorf("its status names %s/%s@%d", h.VolumeID, h.ReplicaID, h.Epoch)
+		}
+		if err != nil {
+			return releaseResult{Message: fmt.Sprintf("release not confirmed: the running holder's status could not be read (%v), so its epoch to revoke is unknown; whether the lease is released is unknown", err)}
+		}
 		holderEpoch = h.Epoch
 	}
-	ws, err := releaseQuery(ctx, master, volume)
+	ws, err := releaseQuery(setup, master, volume)
 	if err != nil {
-		return releaseResult{Message: fmt.Sprintf("not released: the master's lease record cannot be read (%v); the volume keeps reading failing until it is", err)}
+		return releaseResult{Message: fmt.Sprintf("release not confirmed: the master's lease record could not be read (%v); whether it holds a release is unknown", err)}
 	}
 	if r, done := leaseVerdict(ws, volume, replica, server, holderEpoch); done {
 		return r
 	}
-	if holderEpoch == 0 {
-		return releaseResult{Final: true, Message: fmt.Sprintf("not released: the holder is not running and did not release %s's lease; it ends at the lease barrier, and volume start takes over after it", volume)}
+	if !holderRunning {
+		return releaseResult{Final: true, Message: fmt.Sprintf("not released: the unit is stopped and its holder did not release %s's lease; it ends at the lease barrier, and volume start takes over after it", volume)}
 	}
-	fmt.Fprintf(out, "+ release %s/%s@%d's lease (revoke, then wait for the holder's recorded release)\n", server, replica, holderEpoch)
+	fmt.Fprintln(out, fmt.Sprintf("+ release %s/%s@%d's lease (revoke, then wait for the holder's recorded release)", server, replica, holderEpoch))
 	lease := ws.GetLease()
 	if !lease.GetRevoking() {
-		lease, err = workspaceRevoke(ctx, master, &control.WorkspaceIdentity{VolumeId: volume, ReplicaId: replica, Epoch: holderEpoch, ServerId: server})
+		lease, err = workspaceRevoke(setup, master, &control.WorkspaceIdentity{VolumeId: volume, ReplicaId: replica, Epoch: holderEpoch, ServerId: server})
 		if err != nil {
-			return releaseResult{Message: fmt.Sprintf("not released: the master refused or did not answer the revoke (%v); the volume keeps reading failing", err)}
+			return releaseResult{Message: fmt.Sprintf("release not confirmed: the revoke was refused or not answered (%v); a later volume stop reads the master's record", err)}
 		}
 	}
-	until := time.Now().Add(time.Duration(lease.GetValidForNs()) + volumeReleaseSlack)
+	bound := time.Duration(lease.GetValidForNs()) + volumeReleaseSlack
+	wait, cancelWait := context.WithTimeout(ctx, bound)
+	defer cancelWait()
 	for {
-		ws, err = releaseQuery(ctx, master, volume)
+		ws, err = releaseQuery(wait, master, volume)
 		if err == nil {
 			if r, done := leaseVerdict(ws, volume, replica, server, holderEpoch); done {
 				return r
 			}
 		}
-		if !time.Now().Before(until) {
-			return releaseResult{Message: fmt.Sprintf("not released: the master recorded no release of %s@%d within one lease; the volume keeps reading failing (a later volume stop reads the record again)", replica, holderEpoch)}
+		if wait.Err() != nil {
+			return releaseResult{Message: fmt.Sprintf("release not confirmed: the master showed no recorded release of %s@%d within one lease (%s); a later volume stop reads the record again", replica, holderEpoch, bound)}
 		}
 		select {
-		case <-ctx.Done():
-			return releaseResult{Message: "not released: " + ctx.Err().Error()}
+		case <-wait.Done():
 		case <-time.After(env.Poll):
 		}
 	}

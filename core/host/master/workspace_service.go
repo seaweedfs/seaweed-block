@@ -525,12 +525,23 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 		out.Lease = leaseFact(s.host.Publisher(), q.GetVolumeId(), lease) // granted expiry, not the durable horizon
 	}
 	if state.Ack != nil {
-		out.RevocationAck = &control.WorkspaceRevocationAck{Identity: &control.WorkspaceIdentity{VolumeId: q.GetVolumeId(), ReplicaId: state.Ack.ReplicaID, Epoch: state.Ack.Epoch}, HeadGen: state.Ack.HeadGen}
+		out.RevocationAck = RevocationAckFact(q.GetVolumeId(), state.Ack)
 	}
 	for _, r := range state.Moves {
 		out.Moves = append(out.Moves, s.grantWithLostRange(r))
 	}
 	return out, nil
+}
+
+// RevocationAckFact is the recorded clean release as QueryWorkspace answers
+// it: the holder's identity at its epoch, including its server (the ACK was
+// accepted only from that server: Holder is "<server>/<replica>").
+func RevocationAckFact(volume string, a *authority.WorkspaceRevokeAck) *control.WorkspaceRevocationAck {
+	server, ok := strings.CutSuffix(a.Holder, "/"+a.ReplicaID)
+	if !ok {
+		server = "" // not this replica's holder form: no server is claimed
+	}
+	return &control.WorkspaceRevocationAck{Identity: &control.WorkspaceIdentity{VolumeId: volume, ReplicaId: a.ReplicaID, Epoch: a.Epoch, ServerId: server}, HeadGen: a.HeadGen}
 }
 
 // QueryWorkspaceLostRange returns the stored lost ranges of the volume's

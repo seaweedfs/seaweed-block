@@ -55,7 +55,8 @@ can create one: add it to blockmaster's cluster spec and restart blockmaster
 stop: refuses while a guest is connected (unless --force), takes a cut,
 refuses when the cut failed or its outcome is unknown (unless --no-cut),
 releases a walstore-chunk volume's lease (released only when blockmaster
-recorded it; otherwise "not released" and exit 1), stops the unit, and
+recorded it; otherwise "not released" or "release not confirmed" and exit
+1), stops the unit, and
 ends with: "` + stopRecoveryPoint + `".
 
 backup: a named snapshot of a running walstore-chunk volume (--name is
