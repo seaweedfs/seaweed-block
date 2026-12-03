@@ -24,6 +24,10 @@ func catalog() {
 	newBCommand("usage", time.Minute, nil, nil)
 }
 
+func verify(ctx context.Context, cancel context.CancelCauseFunc) {
+	_ = watchVerifyProgress(ctx, time.Minute, cancel)
+}
+
 func timeouts(ctx context.Context) {
 	_, c1 := context.WithTimeout(ctx, time.Second)
 	_, c2 := context.WithDeadline(ctx, time.Now().Add(time.Second))

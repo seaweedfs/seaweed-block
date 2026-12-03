@@ -90,7 +90,7 @@ func TestTheScannerFindsEveryKindOfBound(t *testing.T) {
 		"httpBounds http.Client.Timeout": 1, "httpBounds http.Server.ReadHeaderTimeout": 1,
 		"httpBounds set.Timeout": 1, "passes boundedPass": 2, "S.sized context.WithTimeout": 1,
 		"var defaultClient http.Client.Timeout": 1, "var initCtx context.WithTimeout": 1, "catalog newBCommand": 1,
-		"var load context.WithTimeout": 1,
+		"var load context.WithTimeout": 1, "verify watchVerifyProgress": 1,
 	}
 	for k, n := range want {
 		if got[k] != n {
@@ -149,6 +149,9 @@ func TestTheRegistryCheckRefusesEachDrift(t *testing.T) {
 			s = append(s, site{Path: "core/a.go", Func: "var load", Kind: "context.WithTimeout", Ordinal: 1, Line: 6, Loops: []string{"8: objects"}})
 			return s, append(r, row{site: s[len(s)-1], Class: "per-call", Model: "NONE: no model row maps this file yet", Note: "one step"})
 		}, "loops over chunks or objects"},
+		{"a verify window with no row", func(s []site, r []row) ([]site, []row) {
+			return append(s, site{Path: "cmd/v.go", Func: "chunkVerify", Kind: "watchVerifyProgress", Ordinal: 1, Line: 9}), r
+		}, "is not in"},
 		{"a row for a vanished bound", func(s []site, r []row) ([]site, []row) { return s[1:], r }, "no such bound"},
 		{"a moved bound with a stale line", func(s []site, r []row) ([]site, []row) {
 			s = append([]site(nil), s...)

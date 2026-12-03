@@ -50,10 +50,11 @@ var httpTimeoutFields = map[string]map[string]bool{
 // Field names whose assignment is an http time bound (client.Timeout = d).
 var assignedTimeoutFields = map[string]bool{"Timeout": true, "ReadTimeout": true, "ReadHeaderTimeout": true, "WriteTimeout": true, "IdleTimeout": true}
 
-// The product's own budget helpers: boundedPass bounds a whole pass, and
+// The product's own budget helpers: boundedPass bounds a whole pass,
 // newBCommand gives each catalog CLI command its budget (which bCommand.run
-// applies).
-var budgetCalls = map[string]bool{"boundedPass": true, "newBCommand": true}
+// applies), and watchVerifyProgress enforces verify's no-progress window (its
+// ticker only polls; the window is its argument).
+var budgetCalls = map[string]bool{"boundedPass": true, "newBCommand": true, "watchVerifyProgress": true}
 
 // sizedLoop names a loop over chunks or objects: its header mentions one.
 var sizedLoop = regexp.MustCompile(`(?i)chunk|object|segment|manifest|\brefs?\b|references`)

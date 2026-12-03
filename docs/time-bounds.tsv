@@ -45,7 +45,8 @@ cmd/sw-block/chunk_b.go	chunkRelease	newBCommand	1	415	per-call	NONE: no model r
 cmd/sw-block/chunk_b.go	chunkRetain	newBCommand	1	472	pending-fix	NONE: no model row maps this file yet	unmeasured: retain retires expired snapshots under 5 min; a measurement at the cap or a window is owed
 cmd/sw-block/chunk_diag.go	diagWriter.close	time.NewTimer	1	68	per-call	NONE: no model row maps this file yet	drain of one diagnostics writer on close
 cmd/sw-block/chunk_loop.go	chunkStats	context.WithDeadline	1	184	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
-cmd/sw-block/chunk_verify.go	chunkVerify	context.WithTimeoutCause	1	94	availability-contract	NONE: no model row maps this file yet	the operator's optional --deadline (off by default); the pass itself ends only after --timeout with no object read completed (a no-progress window timed by a ticker)
+cmd/sw-block/chunk_verify.go	chunkVerify	context.WithTimeoutCause	1	94	availability-contract	NONE: no model row maps this file yet	the operator's optional --deadline (off by default), an absolute total the operator chooses
+cmd/sw-block/chunk_verify.go	chunkVerify	watchVerifyProgress	1	97	no-progress-window	NONE: no model row maps this file yet	verify's --timeout: the pass ends only after that long with no object read completed (each read renews it)
 cmd/sw-block/chunk_volume_delete.go	chunkVolumeDelete	newBCommand	1	35	no-progress-window	NONE: no model row maps this file yet	growing command: no total; the budget is one sweep and the no-progress window
 cmd/sw-block/chunk_volume_delete.go	deleteVolumeWithProgress	context.WithDeadline	1	150	no-progress-window	NONE: no model row maps this file yet	batch deadline min(now+bound, last progress+bound): renewed by sweep progress
 cmd/sw-block/chunk_volume_delete.go	deleteVolumeWithProgress	time.NewTimer	1	203	control-timer	NONE: no model row maps this file yet	poll or delay timer
