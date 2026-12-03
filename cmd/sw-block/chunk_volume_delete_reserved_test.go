@@ -60,10 +60,8 @@ func TestOpsChunkVolumeDeleteRefusedByDependentsLeavesTheVolumeReserved(t *testi
 			before := head()
 			code, out, stderr := runChunk(cliArgs("volume-delete", volArgs("volume", v), []string{"--master", h.Addr(), "--request-id", "del-vol-f"})...)
 			wantExit := chunkExitFailed
-			if c.liveLease {
-				wantExit = 75
-			}
-			if body := chunkErrorOut(t, out); code != wantExit || body.Code != c.wantCode || body.Retryable != c.liveLease {
+
+			if body := chunkErrorOut(t, out); code != wantExit || body.Code != c.wantCode || body.Retryable {
 				t.Fatalf("volume-delete: exit %d answer %+v stderr %s; want %s", code, body, stderr, c.wantCode)
 			}
 			if got := h.Lifecycle().Deletions.Reserved("vol-f"); got != c.reserved {

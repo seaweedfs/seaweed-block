@@ -11,7 +11,7 @@ import (
 )
 
 func TestVolumeDeleteAdmissionRetryAnswer(t *testing.T) {
-	lease := authorityErr(status.Error(codes.FailedPrecondition, "workspace delete: live until 2026-12-03T13:00:00Z: lease expiry plus clock-skew margin has not elapsed"))
+	lease := finalLeaseBarrierErr(status.Error(codes.FailedPrecondition, "workspace delete: live until 2026-12-03T13:00:00Z: lease expiry plus clock-skew margin has not elapsed"))
 	for _, tc := range []struct {
 		name  string
 		err   error
@@ -19,7 +19,7 @@ func TestVolumeDeleteAdmissionRetryAnswer(t *testing.T) {
 		code  string
 		retry bool
 	}{
-		{"reservation horizon", lease, 75, "not_admitted", true},
+		{"Reserve live-holder horizon", authorityErr(status.Error(codes.FailedPrecondition, "workspace delete: live until 2026-12-03T13:00:00Z: lease expiry plus clock-skew margin has not elapsed")), 1, "not_admitted", false},
 		{"HEAD boundary horizon", fmt.Errorf("%w: %w", layout.ErrHolderActive, lease), 75, "not_admitted", true},
 		{"invalid admission", authorityErr(status.Error(codes.InvalidArgument, "invalid token")), 1, "not_admitted", false},
 		{"dependents", layout.ErrHasDependents, 1, "snapshot_has_dependents", false},

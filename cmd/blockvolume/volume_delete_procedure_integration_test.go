@@ -78,14 +78,15 @@ func (env *handoffEnv) deletePastPrintedHorizon(t *testing.T, volume, request st
 // deleteLeaseHorizon accepts only the documented typed CLI refusal, never
 // a matching stderr fragment or a successful exit with an error-shaped body.
 // A signal stop does not retire the master lease: step 4 still returns the
-// temporary exit 75 until its printed expiry plus clock-skew margin.
+// Reserve refusal still requires keeping the holder stopped (exit 1); after
+// reservation commits, the final horizon refusal is temporary (exit 75).
 func deleteLeaseHorizon(out string, code int) (time.Time, error) {
 	var body struct {
 		Code      string `json:"code"`
 		Message   string `json:"message"`
 		Retryable bool   `json:"retryable"`
 	}
-	if code != 75 {
+	if code != 75 && code != 1 {
 		return time.Time{}, fmt.Errorf("exit %d is not temporary refusal", code)
 	}
 	if err := json.Unmarshal([]byte(out), &body); err != nil {
@@ -94,8 +95,11 @@ func deleteLeaseHorizon(out string, code int) (time.Time, error) {
 	if body.Code != "not_admitted" {
 		return time.Time{}, fmt.Errorf("code %q is not not_admitted", body.Code)
 	}
-	if !body.Retryable {
-		return time.Time{}, fmt.Errorf("lease refusal is not retryable")
+	if code == 75 && !body.Retryable {
+		return time.Time{}, fmt.Errorf("final lease refusal is not retryable")
+	}
+	if code == 1 && (body.Retryable || !strings.HasPrefix(body.Message, "stop the volume first: ")) {
+		return time.Time{}, fmt.Errorf("Reserve refusal must require stopping the volume first")
 	}
 	_, rest, ok := strings.Cut(body.Message, "live until ")
 	if !ok {
@@ -118,6 +122,8 @@ func TestDeleteLeaseHorizonRequiresTypedRefusal(t *testing.T) {
 		ok        bool
 	}{
 		{"typed retryable horizon", valid, 75, true},
+		{"Reserve horizon after holder already stopped", strings.Replace(strings.Replace(valid, `"retryable":true`, `"retryable":false`, 1), `"message":"`, `"message":"stop the volume first: `, 1), 1, true},
+		{"Reserve without stop cure", strings.Replace(valid, `"retryable":true`, `"retryable":false`, 1), 1, false},
 		{"old refusal exit", valid, 1, false},
 		{"non-retryable refusal", strings.Replace(valid, `"retryable":true`, `"retryable":false`, 1), 75, false},
 		{"missing retryable", strings.Replace(valid, `"retryable":true,`, "", 1), 75, false},
