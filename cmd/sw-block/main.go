@@ -1692,7 +1692,10 @@ type helmValuesImage struct {
 }
 
 type helmValuesBlockmaster struct {
-	StateHostPath string `yaml:"stateHostPath,omitempty"`
+	// StateHostPath is written even when empty (ephemeral), so the chart's
+	// hostpath default is never inherited silently.
+	StateHostPath *string           `yaml:"stateHostPath,omitempty"`
+	NodeSelector  map[string]string `yaml:"nodeSelector,omitempty"`
 }
 
 type helmValuesRestart struct {
@@ -1929,8 +1932,12 @@ func runOpsGenerateHelmValues(args []string, stdout, stderr io.Writer) int {
 	}
 	values.Restart = &helmValuesRestart{Mode: restartPersistence}
 	if restartPersistence == "hostpath" {
-		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: stateHostPath}
+		// blockmaster's stores live on one node: pin it to the first selected one.
+		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: &stateHostPath, NodeSelector: map[string]string{"kubernetes.io/hostname": selected[0].Name}}
 		values.Restart.StateHostPath = stateHostPath
+	} else {
+		ephemeral := ""
+		values.Blockmaster = &helmValuesBlockmaster{StateHostPath: &ephemeral}
 	}
 	for i, node := range selected {
 		ip := node.InternalIP

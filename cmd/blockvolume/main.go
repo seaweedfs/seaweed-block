@@ -5,7 +5,6 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -53,9 +52,6 @@ type flags struct {
 	serverID       string
 	volumeID       string
 	layoutID       string
-	// expectStoreID: the store the master recorded for this replica once the
-	// volume's creation ended (zero: none recorded; the volume may create).
-	expectStoreID  storage.StoreID
 	replicaID      string
 	dataAddr       string
 	ctrlAddr       string
@@ -210,8 +206,6 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 	fs.StringVar(&f.masterTLS.CA, "master-ca", "", "CA (PEM) blockmaster's certificate must verify against")
 	fs.StringVar(&f.volumeID, "volume-id", "", "served volume (required)")
 	fs.StringVar(&f.layoutID, "layout-id", "", "master-minted layout identity; when set, durable-root is the base for <volume>-<id8>")
-	var expectStoreHex string
-	fs.StringVar(&expectStoreHex, "expect-store-id", "", "the store id (32 hex digits) the master recorded for this replica once the volume's creation ended: a missing or other store refuses (exit 78 store_lost), never a fresh empty one")
 	fs.StringVar(&f.replicaID, "replica-id", "", "served replica (required)")
 	fs.StringVar(&f.dataAddr, "data-addr", "", "data-path address (required)")
 	fs.StringVar(&f.ctrlAddr, "ctrl-addr", "", "control-path address (required)")
@@ -357,16 +351,6 @@ func parseFlagsWithCgroup(args []string, readFile func(string) ([]byte, error)) 
 	}
 	if f.workspaceLease && (f.durableRoot == "" || f.durableImpl != "walstore-chunk") {
 		return flags{}, fmt.Errorf("--workspace-lease requires --durable-root and --durable-impl=walstore-chunk")
-	}
-	if expectStoreHex != "" {
-		b, err := hex.DecodeString(expectStoreHex)
-		if err != nil || len(b) != len(f.expectStoreID) || storage.StoreIDFromBytes(b).IsZero() {
-			return flags{}, fmt.Errorf("--expect-store-id=%q invalid; want the 32 hex digits of a recorded store id", expectStoreHex)
-		}
-		if f.durableRoot == "" {
-			return flags{}, fmt.Errorf("--expect-store-id requires --durable-root")
-		}
-		f.expectStoreID = storage.StoreIDFromBytes(b)
 	}
 	if err := validateChunkFlags(f); err != nil {
 		return flags{}, err
@@ -771,7 +755,6 @@ func runVolume(f flags, exits *processExit) int {
 			// Host-lock rule: one live process per volume per host.
 			HostVolumeLock:        true,
 			VolumeLockDirTestOnly: f.volumeLockDirTestOnly,
-			ExpectStoreID:         f.expectStoreID,
 		}
 		if f.volumeLockDirTestOnly != "" {
 			fmt.Fprintf(os.Stderr, "blockvolume: volume lock directory %s is a test override: the one-process-per-host guarantee does not hold\n", f.volumeLockDirTestOnly)
@@ -940,18 +923,25 @@ func runVolume(f flags, exits *processExit) int {
 		// an existing volume is never mistaken for a fresh one. A crash
 		// between the two keeps the record; the volume is created next time.
 		exists, xErr := dp.VolumeExists(f.volumeID)
-		if xErr == nil && !exists && !f.expectStoreID.IsZero() {
-			// The volume's creation ended with a store that is not here: write
-			// nothing (not even the replica floor) and serve nothing.
-			fmt.Fprintln(os.Stderr, fmt.Sprintf("blockvolume: durable storage open: %v: no store under %s, but the master recorded store %x for %s", durable.ErrLostStore, f.durableRoot, f.expectStoreID[:], f.volumeID))
-			_ = closeProviderAfterSnapshotOperations(status, dp.Close)
-			if status != nil {
-				shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
-				_ = status.Close(shutCtx)
-				shutCancel()
+		if xErr == nil && f.durableImpl != "walstore-chunk" {
+			// A plain walstore store is the volume's only copy: ask the master
+			// before anything is created or written (GetReplicaStore).
+			qctx, qcancel := context.WithTimeout(context.Background(), replicaStoreQueryTimeout)
+			rec, qerr := h.ReplicaStoreRecord(qctx)
+			qcancel()
+			expect, refuse := decideStoreAdmission(rec, qerr, exists)
+			if refuse != nil {
+				fmt.Fprintln(os.Stderr, "blockvolume: durable storage open refused:", refuse.reason, refuse.detail)
+				_ = closeProviderAfterSnapshotOperations(status, dp.Close)
+				if status != nil {
+					shutCtx, shutCancel := context.WithTimeout(context.Background(), 2*time.Second)
+					_ = status.Close(shutCtx)
+					shutCancel()
+				}
+				_ = h.Close()
+				return reportWorkspaceExit(*refuse)
 			}
-			_ = h.Close()
-			return reportWorkspaceExit(workspaceExit{code: exitWorkspaceSuperseded, reason: "store_lost", detail: lostStoreDetail})
+			dp.ExpectStore(expect)
 		}
 		if xErr == nil && !exists {
 			xErr = transport.InitReplicaFloor(replicaFloorPath(f), f.volumeID)

@@ -283,10 +283,6 @@ func blockVolumeArgs(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.B
 	if plan.LayoutID != "" {
 		args = append(args, "--layout-id="+plan.LayoutID)
 	}
-	if replica.ExpectStoreID != "" {
-		// The volume's creation ended with this store: never a fresh one.
-		args = append(args, "--expect-store-id="+replica.ExpectStoreID)
-	}
 	if cfg.WALMultiBlockRecords {
 		args = append(args, "--durable-wal-multiblock-records")
 	}

@@ -2,6 +2,7 @@ package master
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -11,8 +12,11 @@ import (
 	"runtime"
 	"sync"
 
+	"github.com/seaweedfs/seaweed-block/core/auth"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/storage"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 // storeAttestationFile holds every volume's last primary attestation, in
@@ -579,6 +583,30 @@ func (h *Host) openStoreRecord(volumeID string) error {
 		return nil
 	}
 	return h.attest.open(volumeID, h.replicaSlotsFor(volumeID))
+}
+
+// GetReplicaStore answers a holder before it opens its local store: whether
+// the volume is listed and, once its creation ended, the store recorded for
+// the replica (read-only). Node-only, for the caller's own server id.
+func (s *services) GetReplicaStore(ctx context.Context, q *control.GetReplicaStoreRequest) (*control.GetReplicaStoreResponse, error) {
+	if err := auth.RequireNode(ctx, q.GetServerId()); err != nil {
+		return nil, err
+	}
+	if q.GetVolumeId() == "" || q.GetReplicaId() == "" {
+		return nil, status.Error(codes.InvalidArgument, "volume_id and replica_id are required")
+	}
+	stores := s.host.Lifecycle()
+	if stores == nil {
+		return nil, status.Error(codes.FailedPrecondition, "lifecycle store is not configured")
+	}
+	_, listed := stores.Volumes.GetVolumeSnapshot(q.GetVolumeId())
+	out := &control.GetReplicaStoreResponse{Listed: listed}
+	if listed {
+		if id, ok := s.host.EndedStore(q.GetVolumeId(), q.GetReplicaId()); ok {
+			out.CreationEnded, out.StoreId = true, append([]byte(nil), id[:]...)
+		}
+	}
+	return out, nil
 }
 
 // EndedStore is replicaID's recorded store once volumeID's creation has

@@ -77,6 +77,14 @@ var ErrImplKindMismatch = errors.New("durable: impl kind mismatch between select
 // created and nothing is served.
 var ErrLostStore = errors.New("durable: the volume's local store is missing or replaced")
 
+// ExpectStore sets the store the master recorded for the replica once the
+// volume's creation ended (ProviderConfig.ExpectStoreID), before the open.
+func (p *DurableProvider) ExpectStore(id storage.StoreID) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.cfg.ExpectStoreID = id
+}
+
 // RemovedEngineAdvice is what an operator is told about a volume created by an
 // experimental engine that this release no longer carries (smartwal,
 // parallel-walstore): it does not open, and nothing converts it in place.
