@@ -25,16 +25,32 @@ def terminate(processes):
             elif process.poll() is None: process.terminate()
         except ProcessLookupError:
             pass
+    if os.name == "posix":
+        # The leader may exit on TERM while its descendants remain in the group.
+        # Bound the grace period by group lifetime, never by leader lifetime.
+        deadline = time.monotonic() + 5
+        remaining = list(processes)
+        while remaining and time.monotonic() < deadline:
+            alive = []
+            for process in remaining:
+                process.poll()  # Reap an exited leader without forgetting its PGID.
+                try:
+                    os.killpg(process.pid, 0)
+                    alive.append(process)
+                except ProcessLookupError:
+                    pass
+            remaining = alive
+            if remaining: time.sleep(.05)
+        for process in remaining:
+            try: os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError: pass
     for process in processes:
         try:
             process.wait(timeout=5)
         except subprocess.TimeoutExpired:
-            try:
-                if os.name == "posix": os.killpg(process.pid, signal.SIGKILL)
-                else: process.kill()
-            except ProcessLookupError:
-                pass
+            process.kill()
             process.wait(timeout=5)
+
 
 
 def run(plan, evidence, temp, recorder):

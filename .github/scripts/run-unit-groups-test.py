@@ -7,6 +7,9 @@ import time
 import sys
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
+import importlib.util
+import signal
 
 SCRIPT = Path(__file__).with_name("run-unit-groups.py")
 FAKE = r'''import json, os, sys, time
@@ -52,6 +55,51 @@ class GroupRunnerTests(unittest.TestCase):
     def test_failure_fails_job_after_every_group_finishes(self): self.run_groups(fail="g2")
     def test_scope_empty_groups_launch_no_recorder(self): self.run_groups(empty=True)
 
+
+    def test_cancel_escalates_even_after_group_leader_exits(self):
+        spec = importlib.util.spec_from_file_location("unit_groups", SCRIPT)
+        module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+        leader = Mock(pid=12345)
+        leader.wait.return_value = 0
+        with patch.object(module.signal, "SIGKILL", 9, create=True), patch.object(module.os, "name", "posix"), patch.object(module.os, "killpg", create=True) as killpg, patch.object(module.time, "monotonic", side_effect=[0, 6]):
+            module.terminate([leader])
+        self.assertIn(unittest.mock.call(12345, signal.SIGTERM), killpg.call_args_list)
+        self.assertIn(unittest.mock.call(12345, 9), killpg.call_args_list)
+        leader.wait.assert_called()
+
+    @unittest.skipUnless(os.name == "posix", "process-group cancellation is a Linux runner control")
+    def test_cancel_kills_resistant_child_after_recorder_exits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); plan = root / "plan"; plan.mkdir()
+            for group in ("g1", "g2", "g3"):
+                (plan / (group + ".txt")).write_text("example/g1\n" if group == "g1" else "")
+            child = root / "child.py"
+            child.write_text("import os,signal,sys,time\nfrom pathlib import Path\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\np=Path(sys.argv[1])\np.with_suffix('.tmp').write_text(str(os.getpid()))\np.with_suffix('.tmp').replace(p)\nwhile True: time.sleep(.1)\n")
+            fake = root / "recorder.py"
+            fake.write_text("import subprocess,sys,time\nsubprocess.Popen([sys.executable,sys.argv[1],sys.argv[2]])\nwhile True: time.sleep(.1)\n")
+            marker = root / "child"
+            runner = subprocess.Popen([sys.executable, str(SCRIPT), str(plan), str(root / "evidence"), str(root / "tmp"), sys.executable, str(fake), str(child), str(marker)], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            pid = None
+            try:
+                deadline = time.monotonic() + 5
+                while not marker.exists():
+                    if time.monotonic() >= deadline: self.fail("resistant child did not start")
+                    time.sleep(.01)
+                pid = int(marker.read_text())
+                runner.terminate()
+                self.assertEqual(runner.wait(timeout=12), 130)
+                deadline = time.monotonic() + 2
+                while True:
+                    stat = Path(f"/proc/{pid}/stat")
+                    if not stat.exists() or stat.read_text().split(") ", 1)[1].startswith("Z"): break
+                    if time.monotonic() >= deadline: self.fail("resistant child survived cancellation")
+                    time.sleep(.01)
+            finally:
+                if pid is not None:
+                    try: os.kill(pid, signal.SIGKILL)
+                    except ProcessLookupError: pass
+                if runner.poll() is None: runner.kill()
+                runner.communicate(timeout=5)
 
     @unittest.skipUnless(os.name == "posix", "process-group cancellation is a Linux runner control")
     def test_cancel_joins_every_started_group(self):
