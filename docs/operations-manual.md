@@ -101,19 +101,14 @@ systemd and root access.
    `/var/lib/sw-block-volume/<volume>`. That is on the root disk by default; `--durable-root` moves it. To size the
    host, see [size a host](operator-guide.md#size-a-host).
 
-4. **Several hosts only.** Open these ports in the firewall (for example
-   `sudo firewall-cmd --permanent --add-port=9180/tcp && sudo firewall-cmd --reload`):
-   - **blockmaster host:** 9180, for the holders and the CLI.
-   - **SeaweedFS host(s):** 9333 and 19333 (master), 8888 and 18888 (filer), 8080 and 18080 (volume servers), for
-     the holders.
-   - **Each volume host:** the guest port (4420 NVMe/TCP, or 3260 iSCSI) for its guests.
-
-   blockmaster must also listen on an address the other hosts reach: set `SWB_MASTER_LISTEN=<blockmaster host
-   address>:9180` in `/etc/sw-block/blockmaster.env` (section 2; the shipped value is loopback), and give that
-   address to every `--master`/`-master` in this manual instead of `127.0.0.1:9180`. The guest listeners
-   (`--nvme-listen`, `--iscsi-listen`) likewise need the volume host's address instead of loopback.
-
-   A single host needs none of this: everything is on loopback.
+4. **This manual is for one host.** Everything listens on loopback, and nothing needs a firewall port. Two limits
+   apply to any layout:
+   - **Guests attach on the volume's own host.** A standalone volume's NVMe/TCP and iSCSI targets bind loopback only;
+     a non-loopback `--nvme-listen` is refused. Do not change the guest listeners to a host address.
+   - **blockmaster on another host needs mutual TLS.** blockmaster refuses a non-loopback `SWB_MASTER_LISTEN`
+     without it. Set up the certificates and roles first, following
+     [authenticate the control API](operator-guide.md#authenticate-the-control-api); changing the address alone does
+     not work. The holders then also reach SeaweedFS (its master, filer and volume servers) over the network.
 
 ## 1. Install the binaries and units
 
@@ -798,17 +793,21 @@ already running before this manual (skip step 3's SeaweedFS lines then; that Sea
    #   iSCSI guests: sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -o delete
    ```
 
-2. **Stop blockmaster, and check that nothing of it runs.** The last command must print nothing:
+2. **Stop blockmaster, and check that nothing of it runs.** The check must exit 0 and print `nothing runs`. If
+   `systemctl` itself fails, or any unit is listed, do not go on:
 
    ```sh
    sudo systemctl disable --now sw-blockmaster
-   systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend
+   units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
+     { test -z "$units" && echo "nothing runs" || echo "still running: $units"; }
    ```
 
-3. **Remove sw-block**, only if step 2 printed nothing:
+3. **Remove sw-block.** The removal runs only after the same check succeeds in the same command. A failed query
+   removes nothing:
 
    ```sh
-   test -z "$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend)" &&
+   units=$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend) &&
+     test -z "$units" &&
      sudo rm -rf /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block &&
      sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blockvolume.service \
        /etc/systemd/system/sw-blockvolume@.service /etc/systemd/system/sw-blockvolume-ublk.service \
@@ -819,7 +818,8 @@ already running before this manual (skip step 3's SeaweedFS lines then; that Sea
    The SeaweedFS that section 0 created for this installation, and only that one:
 
    ```sh
-   sudo systemctl disable --now seaweedfs && ! systemctl is-active --quiet seaweedfs &&
+   sudo systemctl disable --now seaweedfs &&
+     state=$(systemctl show -p ActiveState --value seaweedfs) && test "$state" = inactive &&
      sudo rm -rf /data/weed && sudo rm -f /etc/systemd/system/seaweedfs.service /usr/local/bin/weed &&
      sudo systemctl daemon-reload
    ```
