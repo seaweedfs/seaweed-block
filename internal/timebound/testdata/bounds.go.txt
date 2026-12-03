@@ -8,6 +8,14 @@ import (
 	"time"
 )
 
+var defaultClient = &http.Client{Timeout: time.Second}
+
+var initCtx, initCancel = context.WithTimeout(context.Background(), time.Second)
+
+func catalog() {
+	newBCommand("usage", time.Minute, nil, nil)
+}
+
 func timeouts(ctx context.Context) {
 	_, c1 := context.WithTimeout(ctx, time.Second)
 	_, c2 := context.WithDeadline(ctx, time.Now().Add(time.Second))

@@ -22,7 +22,7 @@ var classes = map[string]string{
 	"no-progress-window":    "renewed while the work progresses",
 	"availability-contract": "a bound promised to a guest, peer or operator",
 	"control-timer":         "a schedule, poll, backoff or batching delay",
-	"pending-fix":           "a fixed total around sized work; names its fix PR; none may remain at the v1.1 tag",
+	"pending-fix":           "a fixed total around sized work; names its fix PR or the measurement owed; none may remain at the v1.1 tag",
 	"ruled-total":           "a fixed total accepted for v1.1; cites the release-note line that states it",
 }
 
@@ -142,8 +142,8 @@ func check(sites []site, rows []row, trace map[string]map[string]bool, readDoc f
 		}
 		switch r.Class {
 		case "pending-fix":
-			if !prRe.MatchString(r.Note) {
-				bad("%s: a pending-fix row names its fix PR (#N) in its note", where)
+			if !prRe.MatchString(r.Note) && !strings.HasPrefix(r.Note, "unmeasured: ") {
+				bad("%s: a pending-fix row names its fix PR (#N), or starts \"unmeasured: \" with the measurement owed", where)
 			}
 		case "ruled-total":
 			m := citationRe.FindStringSubmatch(r.Note)

@@ -20,7 +20,7 @@ import (
 // A site is one fixed time bound in the source.
 type site struct {
 	Path    string // repository-relative, forward slashes
-	Func    string // enclosing top-level function: Name or Recv.Name
+	Func    string // enclosing top-level function (Name or Recv.Name), or "var Name" for a package-level initializer
 	Kind    string // what sets the bound (see kinds)
 	Ordinal int    // 1-based, among the same Path, Func and Kind in source order
 	Line    int
@@ -50,8 +50,10 @@ var httpTimeoutFields = map[string]map[string]bool{
 // Field names whose assignment is an http time bound (client.Timeout = d).
 var assignedTimeoutFields = map[string]bool{"Timeout": true, "ReadTimeout": true, "ReadHeaderTimeout": true, "WriteTimeout": true, "IdleTimeout": true}
 
-// boundedPass is the product's own whole-pass bound helper.
-const boundedPassName = "boundedPass"
+// The product's own budget helpers: boundedPass bounds a whole pass, and
+// newBCommand gives each catalog CLI command its budget (which bCommand.run
+// applies).
+var budgetCalls = map[string]bool{"boundedPass": true, "newBCommand": true}
 
 // sizedLoop names a loop over chunks or objects: its header mentions one.
 var sizedLoop = regexp.MustCompile(`(?i)chunk|object|segment|manifest|\brefs?\b|references`)
@@ -151,23 +153,15 @@ func scanFile(path, rel string) ([]site, error) {
 		}
 		out = append(out, s)
 	}
-	for _, decl := range f.Decls {
-		fd, ok := decl.(*ast.FuncDecl)
-		if !ok || fd.Body == nil {
-			continue
-		}
-		fn := fd.Name.Name
-		if fd.Recv != nil && len(fd.Recv.List) == 1 {
-			fn = recvName(fd.Recv.List[0].Type) + "." + fn
-		}
-		ast.Inspect(fd.Body, func(n ast.Node) bool {
+	visit := func(fn string, root ast.Node, body *ast.BlockStmt) {
+		ast.Inspect(root, func(n ast.Node) bool {
 			switch x := n.(type) {
 			case *ast.CallExpr:
 				switch fun := x.Fun.(type) {
 				case *ast.SelectorExpr:
 					if id, ok := fun.X.(*ast.Ident); ok {
 						if names := pkgCalls[imports[id.Name]]; names[fun.Sel.Name] {
-							add(fn, imports[id.Name]+"."+fun.Sel.Name, x, fd.Body)
+							add(fn, imports[id.Name]+"."+fun.Sel.Name, x, body)
 							return true
 						}
 					}
@@ -175,13 +169,13 @@ func scanFile(path, rel string) ([]site, error) {
 						if len(x.Args) == 1 && isZeroTime(x.Args[0], imports) {
 							return true // clears the deadline: no bound
 						}
-						add(fn, fun.Sel.Name, x, fd.Body)
-					} else if fun.Sel.Name == boundedPassName {
-						add(fn, boundedPassName, x, fd.Body)
+						add(fn, fun.Sel.Name, x, body)
+					} else if budgetCalls[fun.Sel.Name] {
+						add(fn, fun.Sel.Name, x, body)
 					}
 				case *ast.Ident:
-					if fun.Name == boundedPassName {
-						add(fn, boundedPassName, x, fd.Body)
+					if budgetCalls[fun.Name] {
+						add(fn, fun.Name, x, body)
 					}
 				}
 			case *ast.AssignStmt:
@@ -212,6 +206,32 @@ func scanFile(path, rel string) ([]site, error) {
 			}
 			return true
 		})
+	}
+	for _, decl := range f.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Body == nil {
+				continue
+			}
+			fn := d.Name.Name
+			if d.Recv != nil && len(d.Recv.List) == 1 {
+				fn = recvName(d.Recv.List[0].Type) + "." + fn
+			}
+			visit(fn, d.Body, d.Body)
+		case *ast.GenDecl: // package-level var initializers (and any func literal in them)
+			if d.Tok != token.VAR {
+				continue
+			}
+			for _, spec := range d.Specs {
+				vs, ok := spec.(*ast.ValueSpec)
+				if !ok || len(vs.Values) == 0 || len(vs.Names) == 0 {
+					continue
+				}
+				for _, v := range vs.Values {
+					visit("var "+vs.Names[0].Name, v, nil)
+				}
+			}
+		}
 	}
 	return out, nil
 }

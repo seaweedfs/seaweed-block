@@ -68,8 +68,10 @@ func TestTheTimeBoundRegistryNamesEveryBound(t *testing.T) {
 	}
 }
 
-// The scanner finds every kind of bound the registry covers, skips a deadline
-// clear, and sees a loop over chunks after a bound in the same function.
+// The scanner finds every kind of bound the registry covers, in functions and
+// in package-level var initializers, including a catalog command's budget;
+// it skips a deadline clear and sees a loop over chunks after a bound in the
+// same function.
 func TestTheScannerFindsEveryKindOfBound(t *testing.T) {
 	sites, err := scanFile(filepath.Join("testdata", "bounds.go.txt"), "testdata/bounds.go")
 	if err != nil {
@@ -87,6 +89,7 @@ func TestTheScannerFindsEveryKindOfBound(t *testing.T) {
 		"deadlines SetDeadline": 1, "deadlines SetReadDeadline": 1, "deadlines SetWriteDeadline": 1,
 		"httpBounds http.Client.Timeout": 1, "httpBounds http.Server.ReadHeaderTimeout": 1,
 		"httpBounds set.Timeout": 1, "passes boundedPass": 2, "S.sized context.WithTimeout": 1,
+		"var defaultClient http.Client.Timeout": 1, "var initCtx context.WithTimeout": 1, "catalog newBCommand": 1,
 	}
 	for k, n := range want {
 		if got[k] != n {
@@ -138,6 +141,9 @@ func TestTheRegistryCheckRefusesEachDrift(t *testing.T) {
 		{"a new bound with no row", func(s []site, r []row) ([]site, []row) {
 			return append(s, site{Path: "core/a.go", Func: "n", Kind: "time.AfterFunc", Ordinal: 1, Line: 50}), r
 		}, "is not in"},
+		{"a package-level initializer bound with no row", func(s []site, r []row) ([]site, []row) {
+			return append(s, site{Path: "core/a.go", Func: "var client", Kind: "http.Client.Timeout", Ordinal: 1, Line: 5}), r
+		}, "is not in"},
 		{"a row for a vanished bound", func(s []site, r []row) ([]site, []row) { return s[1:], r }, "no such bound"},
 		{"a moved bound with a stale line", func(s []site, r []row) ([]site, []row) {
 			s = append([]site(nil), s...)
@@ -151,7 +157,7 @@ func TestTheRegistryCheckRefusesEachDrift(t *testing.T) {
 		}, "loops over chunks or objects"},
 		{"an unknown class", func(s []site, r []row) ([]site, []row) { r[0].Class = "fast"; return s, r }, "class \"fast\""},
 		{"an unclassified new row", func(s []site, r []row) ([]site, []row) { r[0].Class = unclassified; return s, r }, "class \"unclassified\""},
-		{"pending-fix without a PR", func(s []site, r []row) ([]site, []row) { r[2].Note = "fix soon"; return s, r }, "names its fix PR"},
+		{"pending-fix without a PR or the measurement owed", func(s []site, r []row) ([]site, []row) { r[2].Note = "fix soon"; return s, r }, "names its fix PR"},
 		{"ruled-total without a citation", func(s []site, r []row) ([]site, []row) { r[3].Note = "measured"; return s, r }, "cites the line"},
 		{"ruled-total citing words the doc lacks", func(s []site, r []row) ([]site, []row) {
 			r[3].Note = `docs/notes.md: "the total took 9 s"`
