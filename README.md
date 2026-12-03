@@ -5,19 +5,33 @@
 [![Go](https://img.shields.io/github/go-mod/go-version/seaweedfs/seaweed-block)](go.mod)
 [![License](https://img.shields.io/github/license/seaweedfs/seaweed-block)](LICENSE)
 
-**Block storage for AI agent workspaces at local-disk speed, with snapshots, restore and moves backed by your own
-[SeaweedFS](https://github.com/seaweedfs/seaweedfs).** Each sandbox or microVM gets a plain virtio block disk. Writes
-and `fsync` complete on the host's local disk; cuts copy the changed data to SeaweedFS in the background. Losing the
-host loses what was written since the last successful cut: normally about a day with the default schedule (one
-snapshot a day), not a guaranteed bound; `--chunk-capture-interval` (5 minutes or more) cuts more often. The same core serves Kubernetes block volumes (alpha).
+*Local-speed execution. Portable workspace state.*
+
+**Block storage for AI agent workspaces, with checkpoints, restore and moves in your own
+[SeaweedFS](https://github.com/seaweedfs/seaweedfs).** Each sandbox or microVM gets a plain virtio block disk: writes
+and `fsync` complete on the host's local disk, at local-disk speed. A checkpoint copies the changed data to SeaweedFS,
+from where the workspace restores, or moves to another host.
+
+- **Checkpoint on demand** with `sw-block ops chunk snapshot` (a named restore point), or **on a schedule** with
+  `--chunk-capture-interval` (5 minutes or more).
+- **A checkpoint is confirmed only once it is in SeaweedFS:** the command answers ok after the upload, not before.
+- **Losing the host returns the workspace to its last confirmed checkpoint.** The default schedule, one snapshot a
+  day (attempted, not guaranteed), suits sandboxes you can rebuild; a persistent agent should checkpoint at its task
+  boundaries.
+
+The same core serves Kubernetes block volumes (alpha).
 
 <p align="center">
   <img src="docs/assets/seaweed-block-hero.svg" alt="Seaweed Block. Write path: an agent sandbox or microVM writes over NVMe/TCP or iSCSI to blockvolume, which completes the write and fsync on its local WAL and acknowledges; a write does not wait on SeaweedFS, except that a restored volume fetches each chunk from its snapshot once, on its first read or write. Background path: a cut (by default one scheduled snapshot a day; periodic cuts are optional) uploads only the changed 4 MiB chunks to your SeaweedFS, then updates the HEAD root with a conditional update on generation and epoch. blockmaster issues epochs and leases. Snapshots name a root and share chunks; a restore reads the snapshot's chunks on first use; a move hands the volume to another host at a higher epoch, and a stale holder's update is refused." width="100%">
 </p>
 
-**Branches.** v1.1.0 was tagged on the `release-1.1` branch and the v1.0.x releases on `release-1.0`. `main`
-carries the next v1.1.x fixes ([v1.1.1, unreleased](docs/releases/v1.1.1.md)) and later work: it is not a release.
-Do not run it for data you keep.
+**Measured** (lab runs, median of 3; not SLOs; these pre-release numbers are replaced by the v1.1.1 launch numbers):
+
+| Measurement | Seaweed Block | Local disk | Source and version |
+|---|---|---|---|
+| `npm ci` (617 packages, offline) | 2.14 s | 2.14 s | pre-release build `f7a6305`, Firecracker microVM over NVMe/TCP loopback ([measurements](docs/workspace-measurements.md)) |
+| Guest `fsync` median (fio 4 KiB random write, one at a time) | 3.59 ms | 2.74 ms | pre-release `walstore-chunk` after the group-commit fix ([#173](https://github.com/seaweedfs/seaweed-block/pull/173)), same host ([measurements](docs/workspace-measurements.md)) |
+| Guest write pause during a checkpoint | not yet published | | measured in the v1.1.1 launch run |
 
 ## Install
 
@@ -29,9 +43,12 @@ below with the release, for example `v1.1.0`.
 ```bash
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/TAG/sw-block-TAG-linux-amd64.tar.gz
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/TAG/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-TAG-linux-amd64.tar.gz --strip-components=1
-./blockvolume --version
+sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-TAG-linux-amd64.tar.gz   # v1.1.0: add --strip-components=1
+./blockvolume --version      # must print the tag's commit
 ```
+
+From v1.1.1 the archive holds the three binaries at its top and `SHA256SUMS` lists the archive; v1.1.0's archive keeps
+them in a directory, hence `--strip-components=1` for it ([operations manual](docs/operations-manual.md#1-install-the-binaries-and-units)).
 
 **Option 1b:** copy them from the release image `ghcr.io/seaweedfs/seaweed-block:TAG` (the release page gives its
 index digest):
@@ -50,6 +67,10 @@ for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
 
 **Option 3:** Helm, see the [Kubernetes quick start](#quick-start-kubernetes-alpha).
 Services: [standalone deployment](docs/standalone-deployment.md). Operations manual (install, upgrade and finalize, isolation, monitoring, typed errors): [operations manual](docs/operations-manual.md). Operator guide (supported setup, sizing, recovery point, host loss, limits): [operator guide](docs/operator-guide.md).
+
+**Branches.** v1.1.0 was tagged on the `release-1.1` branch and the v1.0.x releases on `release-1.0`. `main`
+carries the next v1.1.x fixes ([v1.1.1, unreleased](docs/releases/v1.1.1.md)) and later work: it is not a release.
+Do not run it for data you keep.
 
 ## Try it
 
