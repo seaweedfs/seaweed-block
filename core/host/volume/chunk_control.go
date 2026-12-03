@@ -778,6 +778,11 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "plain detach window is too large")
 		return
 	}
+	if req.Plain {
+		// A plain detach runs on a cut handle: its answers speak the
+		// versioned cut API, as its polls on /chunk/cut do.
+		w = cutAPIResponseWriter{w}
+	}
 	ctl := s.chunkTarget(w, req.VolumeID)
 	if ctl == nil {
 		return

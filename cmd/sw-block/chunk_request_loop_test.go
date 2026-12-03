@@ -388,16 +388,18 @@ func TestChunkCutUnknownAndPlainDetachRefusalAreNotReposted(t *testing.T) {
 	if strings.Contains(errs, "stopped guest I/O") {
 		t.Fatalf("cut stderr %q: an outcome_unknown cut does not stop guest I/O", errs)
 	}
-	s2 := &scripted{replies: []scriptedReply{{503, timedOut}, {200, sealed}}}
+	// A plain detach's answers speak the versioned cut API.
+	versioned := func(body string) string { return `{"apiVersion":1,` + body[1:] }
+	s2 := &scripted{replies: []scriptedReply{{503, versioned(timedOut)}, {200, versioned(sealed)}}}
 	srv2 := s2.start(t)
 	code, out, errs = runChunk("detach", "--plain", "--volume", "v1", "--status-addr", srv2.URL, "--timeout", "5s")
-	if code != chunkExitFailed || out != timedOut || len(s2.recorded()) != 1 {
+	if code != chunkExitFailed || out != versioned(timedOut) || len(s2.recorded()) != 1 {
 		t.Fatalf("refused plain detach: exit %d stdout %q stderr %q, %d requests, want the refusal and one request", code, out, errs, len(s2.recorded()))
 	}
-	s3 := &scripted{replies: []scriptedReply{{200, sealed}}}
+	s3 := &scripted{replies: []scriptedReply{{200, versioned(sealed)}}}
 	srv3 := s3.start(t)
 	code, out, errs = runChunk("detach", "--plain", "--volume", "v1", "--status-addr", srv3.URL, "--timeout", "5s")
-	if code != 0 || out != sealed || len(s3.recorded()) != 1 {
+	if code != 0 || out != versioned(sealed) || len(s3.recorded()) != 1 {
 		t.Fatalf("plain detach: exit %d stdout %q stderr %q, %d requests", code, out, errs, len(s3.recorded()))
 	}
 	if n := strings.Count(errs, "sealed HEAD generation: 5"); n != 1 {

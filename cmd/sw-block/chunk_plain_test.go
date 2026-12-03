@@ -11,7 +11,7 @@ import (
 // M5 PlainStop -> Quiesce, INV-CUT-PLAIN-DETACH-001: encode the existing
 // idle seal request; preserve JSON stdout for existing operator tooling.
 func TestOpsChunkPlainDetachSendsTheExistingRequest(t *testing.T) {
-	const reply = `{"volumeID":"vol","headGen":11}`
+	const reply = `{"apiVersion":1,"volumeID":"vol","headGen":11}`
 	srv, got := chunkServer(t, http.StatusOK, reply)
 	code, out, errOut := runChunk("detach", "--plain", "--volume", "vol", "--status-addr", srv.URL, "--timeout", "2s")
 	if code != 0 || out != reply || !strings.Contains(errOut, "sealed HEAD generation: 11\n") {
@@ -43,7 +43,7 @@ func TestOpsChunkPlainDetachRefusesInvalidMixBeforeHTTP(t *testing.T) {
 func TestOpsChunkPlainDetachPreservesTypedFailure(t *testing.T) {
 	for _, reason := range []string{"busy", "fenced", "outcome_unknown"} {
 		t.Run(reason, func(t *testing.T) {
-			reply := `{"code":"` + reason + `","message":"seal refused","retryable":true}`
+			reply := `{"apiVersion":1,"code":"` + reason + `","message":"seal refused","retryable":true}`
 			srv, got := chunkServer(t, http.StatusConflict, reply)
 			code, out, errOut := runChunk("detach", "--plain", "--volume", "vol", "--status-addr", srv.URL)
 			if code != 1 || out != reply || len(*got) != 1 || strings.Contains(errOut, "sealed HEAD generation:") {
@@ -61,10 +61,10 @@ func TestOpsChunkPlainDetachHandleEndedUnknownIsReportedAtOnce(t *testing.T) {
 		installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
 			if r.Method == http.MethodPost {
 				posts++
-				return cutPollReply(202, `{"code":"in_progress","cutID":"d1","sequence":1}`), nil
+				return cutPollReply(202, `{"apiVersion":1,"code":"in_progress","cutID":"d1","sequence":1}`), nil
 			}
 			polls++
-			return cutPollReply(503, `{"code":"outcome_unknown","cutID":"d1","message":"publish answer lost","retryable":true}`), nil
+			return cutPollReply(503, `{"apiVersion":1,"code":"outcome_unknown","cutID":"d1","message":"publish answer lost","retryable":true}`), nil
 		})
 		code, out, _ := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", "http://holder", "--timeout", "1m")
 		if code != 3 || posts != 1 || polls != 1 || !strings.Contains(out, `"code":"outcome_unknown"`) || time.Since(start) >= time.Minute {
@@ -83,7 +83,7 @@ func TestOpsChunkPlainDetachFirstAnswerUnknownWithItsIDIsUnknown(t *testing.T) {
 			if r.Method == http.MethodPost {
 				posts++
 			}
-			return cutPollReply(503, `{"code":"outcome_unknown","cutID":"d1","message":"publish answer lost","retryable":true}`), nil
+			return cutPollReply(503, `{"apiVersion":1,"code":"outcome_unknown","cutID":"d1","message":"publish answer lost","retryable":true}`), nil
 		})
 		code, out, _ := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", "http://holder", "--timeout", "1m")
 		if code != 3 || posts != 1 || !strings.Contains(out, `"code":"outcome_unknown"`) {

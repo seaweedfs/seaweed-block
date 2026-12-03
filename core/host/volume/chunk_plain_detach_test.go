@@ -98,3 +98,16 @@ func TestChunkPlainDetachWindowOutOfRangeIsRefusedBeforeWork(t *testing.T) {
 		t.Fatalf("largest window: %d %s, %d calls; want admitted", w.Code, w.Body, p.plainCalls)
 	}
 }
+
+// A plain detach answers in the versioned cut API, as its handle's polls do.
+func TestChunkPlainDetachAnswersCarryTheCutAPIVersion(t *testing.T) {
+	p := &plainDetachProvider{fakeChunkProvider: &fakeChunkProvider{detach: storage.ChunkCutResult{H: 9, Head: storage.ChunkHead{Gen: 3, Epoch: 2, State: storage.ChunkHeadDetached}}, last: 9}}
+	s := chunkServer(t, NewChunkControl(p, nil, chunkstore.VolumeRef{}), true)
+	w := serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"timeoutMs":60000}`, "")
+	var body struct {
+		Version *int `json:"apiVersion"`
+	}
+	if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &body) != nil || body.Version == nil || *body.Version != chunkstore.CutAPIVersion {
+		t.Fatalf("plain detach answer: %d %s, want apiVersion %d", w.Code, w.Body, chunkstore.CutAPIVersion)
+	}
+}
