@@ -2322,6 +2322,7 @@ func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach boo
 
 func (l *chunkLayerImpl) Detach(ctx context.Context) (chunkCutResult, error) {
 	l.capMu.Lock()
+	CutCaptureAdmitted(ctx) // a held (queued) owner's window starts at its admission
 	defer l.unlockCap()
 	if r, ok := l.storedDetach(); ok {
 		return r, nil
@@ -2343,6 +2344,7 @@ func (l *chunkLayerImpl) Detach(ctx context.Context) (chunkCutResult, error) {
 // successful cancel. resolvePending would re-propose the detach instead.
 func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettlement, result chunkCutResult, err error) {
 	l.capMu.Lock()
+	CutCaptureAdmitted(ctx) // a held (queued) owner's window starts at its admission
 	defer l.unlockCap()
 	defer func() { err = l.latchIdentityMoved(err) }()
 	if r, ok := l.storedDetach(); ok {

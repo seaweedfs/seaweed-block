@@ -1,6 +1,7 @@
 package volume
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -410,5 +411,59 @@ func TestAManualCutIsRefusedWhileAStopIsLive(t *testing.T) {
 				t.Fatalf("the stop: %+v %v, want completed", stop.detach, stop.err)
 			}
 		})
+	}
+}
+
+// Through the real provider: a stop queued behind a manual cut, whose own
+// final cut then gets no store answers, ends cut_stalled within its window
+// plus slack. Its hold ends at its capture admission inside the detach
+// (NoSilentStall), not never.
+func TestAStopQueuedBehindAManualCutStallsOnASilentFinalCut(t *testing.T) {
+	ctx := context.Background()
+	dp, fixture, st, _ := limitVolume(t)
+	var silent atomic.Bool
+	entered, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	fixture.Blobs.PutHook = func(ctx context.Context) error {
+		if !silent.Load() {
+			once.Do(func() { close(entered) })
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		<-ctx.Done() // the store does not answer the stop's final cut
+		return ctx.Err()
+	}
+	if _, err := st.Write(0, make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	c := NewChunkControl(dp, fixture.Catalog, fixture.Ref).(*chunkControl)
+	defer c.closeSnapshotOperations(ctx)
+	m1, err := c.startManualCut(ctx, "v1", 0, 10*time.Second, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-entered // the manual cut is uploading
+	if _, err := st.Write(32, bytes.Repeat([]byte{9}, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	const stopWindow = 300 * time.Millisecond
+	stop, err := c.startPlainDetach("v1", stopWindow, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	silent.Store(true)
+	close(release)
+	<-m1.done
+	select {
+	case <-stop.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the stop never ended over a silent final cut: its window stayed held")
+	}
+	if _, code, _ := chunkErrorCode(stop.err); code != "cut_stalled" {
+		t.Fatalf("the stop over a silent final cut: %v (code %q), want cut_stalled", stop.err, code)
 	}
 }

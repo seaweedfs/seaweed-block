@@ -103,11 +103,28 @@ func TestALinkMadeDuringAStepIsNotCreditedWithIt(t *testing.T) {
 	defer stopSrc()
 	dst, stopDst := WithCutProgressWindow(context.Background(), time.Minute)
 	defer stopDst()
-	attempted, linked := make(chan struct{}), make(chan func(), 1)
+	attempted, linked, workerDone := make(chan struct{}), make(chan func(), 1), make(chan struct{})
 	var once sync.Once
+	var started atomic.Bool
+	// Registered before the hooks are installed: on any exit the competing
+	// worker is joined (bounded) and only then are the hooks restored.
+	t.Cleanup(func() {
+		if started.Load() {
+			select {
+			case <-workerDone:
+			case <-time.After(5 * time.Second):
+				t.Error("the competing link worker did not finish")
+			}
+		}
+		cutStepDeliveryHook, cutLinkAttemptHook = nil, nil
+	})
 	cutLinkAttemptHook = func() { once.Do(func() { close(attempted) }) }
 	cutStepDeliveryHook = func() {
-		go func() { linked <- LinkCutProgress(dst, src) }()
+		started.Store(true)
+		go func() {
+			defer close(workerDone)
+			linked <- LinkCutProgress(dst, src)
+		}()
 		// The link has reached the link set before delivery continues; an
 		// unlinearized link would complete here and be credited.
 		select {
@@ -128,6 +145,7 @@ func TestALinkMadeDuringAStepIsNotCreditedWithIt(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("the competing link never completed")
 	}
+	<-workerDone
 	cutStepDeliveryHook, cutLinkAttemptHook = nil, nil
 	defer unlink()
 	if got := CutProgressSequence(dst); got != 0 {
