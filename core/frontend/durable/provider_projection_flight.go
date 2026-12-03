@@ -40,6 +40,12 @@ type projectionFlight struct {
 // blocked on the replica adapter's lock (a var for tests).
 var projectionReaderCloseWait = 5 * time.Second
 
+// testProjectionWait, when set, runs as a caller starts waiting on read r,
+// having arrived after `arrived` reads had started (tests only: a handshake
+// that the caller is waiting, and a point to end its context while r
+// completes).
+var testProjectionWait func(r *projectionRead, arrived uint64)
+
 type projectionRead struct {
 	seq  uint64
 	done chan struct{} // closed once p is set
@@ -66,15 +72,22 @@ func (p *DurableProvider) projectionWithin(ctx context.Context) (frontend.Projec
 			}
 		}
 		f.mu.Unlock()
+		if hook := testProjectionWait; hook != nil {
+			hook(r, arrived)
+		}
 		select {
 		case <-r.done:
-			if r.seq > arrived {
-				return r.p, nil
-			}
-			// That read began before this call: wait for one that began after.
 		case <-ctx.Done():
+		}
+		// The cut's end wins over a read that completed at the same time: an
+		// admission whose context ended is refused, never accepted.
+		if err := ctx.Err(); err != nil {
 			return frontend.Projection{}, fmt.Errorf("durable: capture admission: the volume's projection did not answer before the cut ended: %w", context.Cause(ctx))
 		}
+		if r.seq > arrived {
+			return r.p, nil
+		}
+		// That read began before this call: wait for one that began after.
 		f.mu.Lock()
 	}
 }
