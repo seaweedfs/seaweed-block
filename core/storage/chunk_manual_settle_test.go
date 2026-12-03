@@ -64,15 +64,19 @@ func TestManualCutInheritedPublicationCannotReplaceItsOwnBarrier(t *testing.T) {
 	writes.write(t, s, 2, 0x77)
 	want := s.NextLSN() - 1
 	barriers := 0
-	l.testBeforeBarrierLockHook = func() { barriers++ }
+	var barrierSequence uint64
+	ctx, cancel := WithCutProgressWindow(ctTimeout(t), time.Second)
+	defer cancel()
+	l.testBeforeBarrierLockHook = func() {
+		barriers++
+		barrierSequence = CutProgressSequence(ctx)
+	}
 	f.mu.Lock()
 	f.onGetHead = func(f *fakeChunkRemote) {
 		// Recovery inside capture fails once; the wrapper's read then lands.
 		f.onGetHead = func(f *fakeChunkRemote) { f.failGet = nil }
 	}
 	f.mu.Unlock()
-	ctx, cancel := WithCutProgressWindow(ctTimeout(t), time.Second)
-	defer cancel()
 	work, err := AdmitManualChunkCut(ctx, l, "new-cut")
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +85,48 @@ func TestManualCutInheritedPublicationCannotReplaceItsOwnBarrier(t *testing.T) {
 	if err != nil || r.H != want || barriers != 1 {
 		t.Fatalf("inherited proposal substituted for new cut: H=%d want=%d barriers=%d err=%v", r.H, want, barriers, err)
 	}
+	if barrierSequence != 1 {
+		t.Fatalf("inherited settlement must complete before the own barrier: sequence=%d", barrierSequence)
+	}
 	assertEveryHeadIsPrefixImage(t, f, writes)
+}
+
+func TestManualCutPendingProposalsHaveDistinctInvocationTags(t *testing.T) {
+	s, f, l, writes := precopyLayer(t, 1024, 1)
+	f.mu.Lock()
+	f.casModes = []fakeCASMode{casAppliedLost}
+	f.afterCAS = func(f *fakeChunkRemote) { f.failGet = errors.New("lost old answer") }
+	f.mu.Unlock()
+	if _, err := l.Cut(ctTimeout(t)); !errors.Is(err, ErrChunkCASOutcomeUnknown) {
+		t.Fatal(err)
+	}
+	l.stMu.Lock()
+	inherited := l.pendingInvocation
+	l.stMu.Unlock()
+	if inherited == nil {
+		t.Fatal("inherited proposal has no invocation tag")
+	}
+	writes.write(t, s, 2, 0x77)
+	f.mu.Lock()
+	f.failGet = nil
+	f.casModes = []fakeCASMode{casAppliedLost}
+	f.afterCAS = func(f *fakeChunkRemote) { f.failGet = errors.New("lost own answer") }
+	f.mu.Unlock()
+	ctx, cancel := WithCutProgressWindow(ctTimeout(t), time.Second)
+	defer cancel()
+	work, err := AdmitManualChunkCut(ctx, l, "new-pending")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := work(ctx); !errors.Is(err, ErrChunkCASOutcomeUnknown) {
+		t.Fatalf("own pending: %v", err)
+	}
+	l.stMu.Lock()
+	own, pending := l.pendingInvocation, l.pending
+	l.stMu.Unlock()
+	if pending == nil || own == nil || own == inherited {
+		t.Fatal("new pending proposal retained the inherited invocation tag")
+	}
 }
 
 func TestManualCutSettlesLostPublicationWithoutUploadingAgain(t *testing.T) {

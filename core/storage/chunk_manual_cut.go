@@ -109,12 +109,22 @@ func (l *chunkLayerImpl) captureManualCut(ctx context.Context) (ChunkCutResult, 
 	ctx, cancel := l.opCtx(ctx)
 	defer cancel()
 	l.stMu.Lock()
-	inherited := l.pending
+	inherited := l.pending != nil
 	l.stMu.Unlock()
 	definiteFence := func(err error) bool {
 		return errors.Is(err, errChunkLayerFenced) && !errors.Is(err, errChunkCASOutcomeUnknown)
 	}
-	r, err := l.captureLocked(ctx, false)
+	invocation := new(cutInvocation)
+	var r ChunkCutResult
+	if inherited {
+		err = l.resolvePending(ctx)
+		if err == nil {
+			reportCompletedCutStep(ctx) // SettleInherited is one completed step.
+		}
+	}
+	if err == nil {
+		r, err = l.captureInvocationLocked(ctx, false, invocation)
+	}
 	for err != nil {
 		if definiteFence(err) {
 			return r, err
@@ -125,7 +135,7 @@ func (l *chunkLayerImpl) captureManualCut(ctx context.Context) (ChunkCutResult, 
 			return r, CutWindowError(ctx, err)
 		}
 		proposal, base := copyHead(*l.pending), l.pendingBase
-		own := l.pending != inherited
+		own := l.pendingInvocation == invocation
 		changes, marked, result := l.pendingChanges, l.pendingMarked, l.pendingCut
 		l.stMu.Unlock()
 		if ctx.Err() != nil {
@@ -138,6 +148,9 @@ func (l *chunkLayerImpl) captureManualCut(ctx context.Context) (ChunkCutResult, 
 		}
 		err = l.resolvePendingWithProgress(ctx, completedRead)
 		if err == nil {
+			if !own {
+				reportCompletedCutStep(ctx) // settled inherited work, not our result
+			}
 			l.stMu.Lock()
 			head := l.wholeHeadLocked()
 			landed := proposalLanded(head, proposal, base.Gen, changes, marked)
@@ -148,7 +161,7 @@ func (l *chunkLayerImpl) captureManualCut(ctx context.Context) (ChunkCutResult, 
 			}
 			// Recovery of an inherited proposal is not this invocation's cut.
 			// Take our own barrier even when that earlier publication landed.
-			r, err = l.captureLocked(ctx, false)
+			r, err = l.captureInvocationLocked(ctx, false, invocation)
 			continue
 		}
 		if definiteFence(err) {

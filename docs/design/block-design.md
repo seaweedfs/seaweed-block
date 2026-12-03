@@ -402,7 +402,7 @@ stateDiagram-v2
 
 ### Cut progress window
 
-The cut's transfer work follows CutWindow r1 and CutTime r8b. The provider and
+The cut's transfer work follows CutWindow r1 and CutTime r8c. The provider and
 HTTP control use an inactivity window, not a total duration limit. Completed
 payload uploads and successful ownership/adoption checks of own-plan objects
 renew it. A per-call deadline cancels an unanswered upload or verification
@@ -411,15 +411,18 @@ cut returns `cut_stalled` and retains completed immutable work for retry,
 provided no publication is uncertain. An observed manual worker settles a
 lost publish answer by reading HEAD within the same window. A completed
 read of its own proposal renews W and raises its sequence only while authority
-is retained or that proposal is proved landed. A definite foreign-holder fence
-ends the worker without renewal. Inherited publication recovery precedes this
-invocation's own barrier and cannot supply its result. A landed
-proposal succeeds; an unapplied proposal is retried with its uploads kept.
+is retained. A foreign-holder read is terminal without renewal: a proved landed
+proposal returns its result, otherwise it is definite fenced. Every pending
+proposal records its creating invocation's tag. Inherited recovery completes
+before this invocation's own barrier, raises one progress step, and never supplies
+its result. A landed proposal succeeds; an unapplied proposal is retried with its uploads kept.
 Unanswered settlement exhausts W as `outcome_unknown`, never `cut_stalled`.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> Uploading
+    [*] --> RecoverInherited
+    RecoverInherited --> Uploading: no inherited proposal, or settled / own barrier
+    RecoverInherited --> Fenced: inherited settlement proves foreign owner
     Uploading --> Uploading: completed upload / keep payload, renew W
     Uploading --> Verifying: last upload completed
     Verifying --> Verifying: own-plan object verified or adopted / renew W
@@ -429,7 +432,8 @@ stateDiagram-v2
     Stalled --> Uploading: retry / keep completed payloads
     Verifying --> Published: all objects proved, HEAD publication confirmed
     Verifying --> Settling: publish answer lost
-    Settling --> Published: read-back proves landed / renew W and sequence
+    Settling --> Published: read-back proves own proposal landed
+    Settling --> Settling: same-owner completed read / renew W and sequence
     Settling --> Settling: read-back and same-proposal retry / keep uploads
     Settling --> Unknown: W without completed settlement read
     Settling --> Fenced: authoritative foreign-holder proof / no renewal

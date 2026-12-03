@@ -1,5 +1,12 @@
 ------------------------------ MODULE CutTime ------------------------------
 (***************************************************************************)
+(* CutTime r8c (claude06, 2026-12-03; codex01's #964 questions): (1) a    *)
+(* settlement read that sees a FOREIGN HEAD (owner changed) is terminal    *)
+(* and not progress: landed -> published, else typed fenced (a definite    *)
+(* failure); never renew and retry (NoRetryAfterFence). (2) an INHERITED   *)
+(* pending proposal is settled before this call's own work and is never    *)
+(* this call's result (OwnResult). Mutants "fence_renews",                 *)
+(* "inherited_as_own".                                                     *)
 (* CutTime r8 (claude06, 2026-12-02; r2.942): the publish (HEAD write)     *)
 (* answer can be lost; it may or may not have landed. The worker settles   *)
 (* it itself (read-back) inside the window: landed -> published; not       *)
@@ -101,27 +108,28 @@ VARIABLES phase, done, ever, inflight, hung, age, since, real, total, attempts, 
           cli, link, pollOut, pollAge, lastSeq, cliSince, realCli,
           early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn,
           handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail,
-          settleSteps
+          settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished
 vars == <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
           cli, link, pollOut, pollAge, lastSeq, cliSince, realCli,
           early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn,
-          handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+          handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
 \* restarted ... queuedOnce sit in both groups: every action that does not name them keeps them
 cliVars  == <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn, handle, hAge, lostOnce,
-              otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+              otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
 restVars == <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
               early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, handle, hAge, lostOnce,
-              otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
-Ended    == phase \in {"published", "failed", "unknownOutcome"}
+              otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
+Ended    == phase \in {"published", "failed", "unknownOutcome", "fenced"}
 Min2(a, b) == IF a < b THEN a ELSE b
 Waiting  == cli = "waiting"
 \* the request's sequence: its own cut's completed steps; for a queued detach also the blocking cut's (r7)
 Seq      == Cardinality(done) + (IF Break = "queued_no_renew" THEN 0 ELSE otherSteps)
             + (IF Break = "settle_no_rise" THEN 0 ELSE settleSteps)   \* (r8 BFS) a completed read-back renews AND rises
+            + (IF inhSettled THEN 1 ELSE 0)                            \* (r8c) settling an inherited proposal is a step too
 DetachQ  == Kind = "detach" /\ phase = "admitting" /\ other = "manual"    \* a detach waiting behind a running MANUAL cut (r2.939)
 OtherDue == DetachQ /\ osince >= W                                         \* the blocking cut's own window ran out
 CliWin   == IF Break = "cli_no_slack" THEN W ELSE Wc
-Terminal == phase \in {"published", "failed", "busy", "lost", "unknownOutcome"}
+Terminal == phase \in {"published", "failed", "busy", "lost", "unknownOutcome", "fenced"}
 Queued   == phase = "admitting" /\ Break = "queued_stalls"
 
 Init == /\ phase = "admitting" /\ done = {} /\ ever = {} /\ inflight = 0 /\ hung = FALSE /\ age = 0
@@ -129,6 +137,9 @@ Init == /\ phase = "admitting" /\ done = {} /\ ever = {} /\ inflight = 0 /\ hung
         \* a running scheduled cut may already have completed some uploads (staged, reusable)
         /\ otherDone \in (IF Kind = "detach" /\ other = "scheduled" THEN SUBSET Ups ELSE {{}}) /\ manualPreempted = FALSE
         /\ landed = FALSE /\ landedEver = FALSE /\ settleStalled = FALSE /\ falseFail = FALSE /\ settleSteps = 0
+        \* (r8c) an earlier cut may have left an uncertain proposal pending; whether it landed is unknown to this call
+        /\ foreign = FALSE /\ fencedSeen = FALSE /\ inherited \in {"none", "pending"} /\ inheritedLanded \in BOOLEAN
+        /\ inhSettled = FALSE /\ ownPublished = FALSE
         /\ cli = "waiting" /\ link = "up" /\ pollOut = TRUE /\ pollAge = 0 /\ lastSeq = 0 /\ cliSince = 0 /\ realCli = 0
         /\ early = FALSE /\ cliEarly = FALSE /\ linkLost = FALSE /\ timedOutOnce = FALSE /\ failedOnce = FALSE
         /\ stallQueued = FALSE /\ busyFalse = FALSE /\ restarted = FALSE /\ busyOwn = FALSE
@@ -141,13 +152,13 @@ Admit == /\ phase = "admitting" /\ other = "none" /\ phase' = "uploading" /\ han
          /\ UNCHANGED <<done, ever, inflight, hung, age, total, attempts, other,
                         early, timedOutOnce, failedOnce, stallQueued, busyFalse>>
          /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn, hAge, lostOnce,
-                        otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                        otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
 \* (r7) the cut a queued detach waits on completes a step: its own window renews, and the detach's sequence rises
 OtherStep == /\ DetachQ /\ otherSteps < K
              /\ otherSteps' = otherSteps + 1 /\ osince' = 0
              /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
                             early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, handle, hAge, lostOnce, queuedOnce,
-                            otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                            otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
              /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
 \* another cut holds it: a manual cut is refused at once, typed cut_busy {running cut id}, retryable (a detach queues)
 Busy == /\ phase = "admitting" /\ Break # "queued_stalls" /\ Kind = "cut"
@@ -163,7 +174,7 @@ Preempt == /\ Kind = "detach" /\ phase = "admitting"
            /\ done' = (IF Break = "preempt_loses_uploads" THEN done ELSE done \cup otherDone)
            /\ ever' = ever \cup otherDone
            /\ UNCHANGED <<phase, inflight, hung, age, since, real, total, attempts,
-                          early, timedOutOnce, failedOnce, stallQueued, busyFalse, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                          early, timedOutOnce, failedOnce, stallQueued, busyFalse, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
            /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn,
                           handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone>>
 \* the other cut ends (published or failed) and releases the lock; for a detach waiting on it, that end is
@@ -174,7 +185,7 @@ OtherEnd == /\ other # "none" /\ other' = "none"
             /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts,
                            early, timedOutOnce, failedOnce, stallQueued, busyFalse>>
             /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn,
-                           handle, hAge, lostOnce, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                           handle, hAge, lostOnce, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
 
 \* ---- the cut ----
 \* a request for step u is sent; it may hang (no answer)
@@ -199,31 +210,55 @@ CallTimeout == /\ phase = "uploading" /\ inflight # 0 /\ age >= P /\ Break # "no
                /\ UNCHANGED <<phase, done, ever, real, total, attempts, other,
                               early, failedOnce, stallQueued, busyFalse>> /\ UNCHANGED cliVars
 
-\* every step done: the HEAD write publishes the cut, and its answer arrives
-Publish == /\ phase = "uploading" /\ inflight = 0 /\ done = Ups /\ phase' = "published"
+\* (r8c) an inherited pending proposal is settled BEFORE this call's own work; its outcome is never this call's result
+\* (mutant inherited_as_own: a landed inherited proposal is returned as this call's published cut)
+SettleInherited == /\ phase = "uploading" /\ inherited = "pending" /\ inflight = 0
+                   /\ inherited' = "none" /\ inhSettled' = TRUE /\ since' = 0 /\ real' = 0
+                   /\ phase' = (IF Break = "inherited_as_own" /\ inheritedLanded THEN "published" ELSE "uploading")
+                   /\ UNCHANGED <<done, ever, inflight, hung, age, total, attempts, other,
+                                  early, timedOutOnce, failedOnce, stallQueued, busyFalse>>
+                   /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn,
+                                  handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted,
+                                  landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inheritedLanded, ownPublished>>
+
+\* every step done: the HEAD write publishes the cut, and its answer arrives (only after any inherited proposal is settled)
+Publish == /\ phase = "uploading" /\ inflight = 0 /\ done = Ups /\ inherited = "none" /\ phase' = "published"
+           /\ ownPublished' = TRUE
            /\ UNCHANGED <<done, ever, inflight, hung, age, since, real, total, attempts, other,
-                          early, timedOutOnce, failedOnce, stallQueued, busyFalse>> /\ UNCHANGED cliVars
+                          early, timedOutOnce, failedOnce, stallQueued, busyFalse>>
+           /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn,
+                          handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted,
+                          landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled>>
 
 \* (r8, r2.942) the HEAD write's answer is lost: it may or may not have landed. The worker settles it itself
 \* (mutants: report it failed at once; report unknown without settling)
 PublishLost == /\ phase = "uploading" /\ inflight = 0 /\ done = Ups /\ settleSteps < 2   \* bounded: at most 2 lost answers
+               /\ inherited = "none"
                /\ landed' \in BOOLEAN /\ landedEver' = (landedEver \/ landed')
+               /\ foreign' \in BOOLEAN   \* (r8c) the owner may have changed meanwhile (a fencing takeover)
                /\ phase' = (IF Break = "settle_as_failed" THEN "failed"
                             ELSE IF Break = "settle_skip" THEN "unknownOutcome" ELSE "settling")
                /\ UNCHANGED <<done, ever, inflight, hung, age, since, real, total, attempts, other,
                               early, timedOutOnce, failedOnce, stallQueued, busyFalse>>
                /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn,
-                              handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted, settleStalled, falseFail, settleSteps>>
+                              handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted, settleStalled, falseFail, settleSteps, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
 \* the settlement's read-back answers (a completed step: the window renews): landed -> published; not landed ->
-\* the publish is retried, the uploads kept
+\* the publish is retried, the uploads kept. (r8c) A FOREIGN HEAD (the owner changed) is terminal and no progress:
+\* landed -> published; not landed -> typed fenced, a definite failure (it can never land). Mutant fence_renews:
+\* a foreign not-landed read renews and retries.
 Settle == /\ phase = "settling"
-          /\ phase' = (IF landed THEN "published" ELSE "uploading") /\ since' = 0 /\ real' = 0
-          /\ settleSteps' = settleSteps + 1   \* the same step report renews the window and raises the sequence
+          /\ phase' = (IF landed THEN "published"
+                       ELSE IF foreign /\ Break # "fence_renews" THEN "fenced" ELSE "uploading")
+          /\ fencedSeen' = (fencedSeen \/ foreign)
+          /\ ownPublished' = (ownPublished \/ landed)
+          /\ IF foreign /\ Break # "fence_renews"
+                THEN UNCHANGED <<since, real, settleSteps>>
+                ELSE since' = 0 /\ real' = 0 /\ settleSteps' = settleSteps + 1   \* the same step report renews and rises
           /\ UNCHANGED <<done, ever, inflight, hung, age, total, attempts, other,
                          early, timedOutOnce, failedOnce, stallQueued, busyFalse>>
           /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn,
                          handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted,
-                         landed, landedEver, settleStalled, falseFail>>
+                         landed, landedEver, settleStalled, falseFail, foreign, inherited, inheritedLanded, inhSettled>>
 \* the settlement makes no progress for W (the store does not answer): the outcome stays typed unknown
 SettleStall == /\ phase = "settling" /\ since >= W
                /\ phase' = "unknownOutcome" /\ settleStalled' = TRUE
@@ -231,7 +266,7 @@ SettleStall == /\ phase = "settling" /\ since >= W
                               early, timedOutOnce, failedOnce, stallQueued, busyFalse>>
                /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost, restarted, busyOwn,
                               handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, falseFail,
-                              settleSteps>>
+                              settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
 
 \* W steps with no completed step (or, in the mutant, the total bound): cut_stalled
 CapDue == Break = "total_cap" /\ total >= CapT
@@ -248,7 +283,7 @@ HolderRestart == /\ phase \in {"uploading", "settling"} /\ ~restarted
                  /\ inflight' = 0 /\ age' = 0 /\ hung' = FALSE /\ restarted' = TRUE
                  /\ UNCHANGED <<done, ever, since, real, total, attempts, other,
                                 early, timedOutOnce, failedOnce, stallQueued, busyFalse, busyOwn, handle, hAge, lostOnce,
-                                otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                                otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
                  /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
 
 \* after the CLI answered, the background schedule retries with the steps already done (adopted from the store)
@@ -292,7 +327,7 @@ RepostBusy == /\ Break = "repost" /\ Waiting /\ pollOut /\ link = "up" /\ phase 
               /\ cli' = "busy" /\ busyOwn' = TRUE
               /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
                              early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, handle, hAge, lostOnce,
-                             otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                             otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
               /\ UNCHANGED <<link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
 \* ---- the handle a poll reads (r6) ----
 \* a terminal answer is sent but lost on the way (the link stays up); the CLI polls again
@@ -301,19 +336,19 @@ ReplyLost == /\ Waiting /\ pollOut /\ link = "up" /\ Ended /\ handle = "held"
              /\ handle' = (IF Break = "forget_on_send" THEN "gone" ELSE "held")
              /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
                             early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, hAge,
-                            otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                            otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
              /\ UNCHANGED <<cli, link, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
 \* the ended cut's handle is retired once it aged Wc, the request's own CLI window (mutant: any time)
 Retire == /\ handle = "held" /\ Ended /\ (hAge >= Wc \/ Break = "retire_early") /\ handle' = "gone"
           /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
                          early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, hAge, lostOnce,
-                         otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                         otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
           /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
 \* (mutant) a later manual cut takes the slot and overwrites the ended cut's handle
 OtherManual == /\ Break = "overwrite_next" /\ handle = "held" /\ Ended /\ handle' = "gone"
                /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
                               early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, hAge, lostOnce,
-                              otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                              otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
                /\ UNCHANGED <<cli, link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
 \* the poll finds no handle for the id: "unknown cut id"; the CLI exits unknown
 CliGone == /\ Waiting /\ pollOut /\ link = "up" /\ Ended /\ handle = "gone" /\ cli' = "unknown"
@@ -321,12 +356,20 @@ CliGone == /\ Waiting /\ pollOut /\ link = "up" /\ Ended /\ handle = "gone" /\ c
 \* (r8) the settlement stalled: the server's typed outcome-unknown answer; the CLI exits unknown
 CliServerUnknown == /\ Waiting /\ pollOut /\ link = "up" /\ phase = "unknownOutcome" /\ handle = "held" /\ cli' = "unknown"
                     /\ UNCHANGED restVars /\ UNCHANGED <<link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
+\* (r8c) the typed fenced answer: a definite failure (the proposal can never land); judged like cut_stalled
+CliFenced  == /\ Waiting /\ pollOut /\ link = "up" /\ phase = "fenced" /\ handle = "held" /\ cli' = "fenced"
+              /\ falseFail' = (falseFail \/ landedEver)
+              /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
+                             early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, handle, hAge, lostOnce,
+                             otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, settleSteps,
+                             foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
+              /\ UNCHANGED <<link, pollOut, pollAge, lastSeq, cliSince, realCli, cliEarly, linkLost>>
 CliStalled == /\ Waiting /\ pollOut /\ link = "up" /\ phase = "failed" /\ handle = "held" /\ cli' = "stalled"
               /\ cliEarly' = (cliEarly \/ ~Justified)
               /\ falseFail' = (falseFail \/ landedEver)   \* judged when the CLI answers: its own attempt (Retry needs ~Waiting)
               /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, total, attempts, other,
                              early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, handle, hAge, lostOnce,
-                             otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, settleSteps>>
+                             otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
               /\ UNCHANGED <<link, pollOut, pollAge, lastSeq, cliSince, realCli, linkLost>>
 
 \* no rise of this cut's sequence (or no answer) for the CLI's window: exit typed unknown; the cut is not touched
@@ -345,7 +388,7 @@ CliGiveUp  == /\ CliDue
                     ELSE UNCHANGED <<phase, inflight, age, hung>>
               /\ UNCHANGED <<done, ever, since, real, total, attempts, other,
                              early, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn, handle, hAge, lostOnce,
-                             otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                             otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
               /\ UNCHANGED <<link, pollOut, pollAge, lastSeq, cliSince, realCli, linkLost>>
 
 \* ---- time ----
@@ -372,7 +415,7 @@ Tick == /\ phase \in {"uploading", "settling"} \/ Queued \/ DetachQ
         /\ CliClocks
         /\ UNCHANGED <<phase, done, ever, inflight, hung, attempts, other, cli, link, pollOut, lastSeq,
                        early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn,
-                       handle, hAge, lostOnce, otherSteps, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                       handle, hAge, lostOnce, otherSteps, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
 
 \* time passes for a CLI whose answer is lost after the cut ended (over a live link the answer comes first)
 CliTick == /\ phase \notin {"uploading", "admitting", "settling"} /\ Waiting /\ TimeOK
@@ -380,13 +423,14 @@ CliTick == /\ phase \notin {"uploading", "admitting", "settling"} /\ Waiting /\ 
            /\ hAge' = (IF handle = "held" /\ Ended THEN Min2(hAge + 1, Wc) ELSE hAge)
            /\ UNCHANGED <<phase, done, ever, inflight, hung, age, since, real, attempts, other, cli, link, pollOut, lastSeq,
                           early, cliEarly, linkLost, timedOutOnce, failedOnce, stallQueued, busyFalse, restarted, busyOwn,
-                          handle, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps>>
+                          handle, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted, landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled, ownPublished>>
 
 Next == \/ Admit \/ Busy \/ OtherEnd \/ OtherStep \/ Preempt
         \/ \E u \in Ups : Start(u)
         \/ Complete \/ CallTimeout \/ Publish \/ PublishLost \/ Settle \/ SettleStall \/ Fail \/ HolderRestart \/ Retry
         \/ Poll \/ InProgress \/ LinkDrop \/ OtherUpload
         \/ CliOk \/ CliBusy \/ CliUnknownId \/ RepostBusy \/ CliStalled \/ CliServerUnknown \/ CliSilent \/ CliGiveUp
+        \/ SettleInherited \/ CliFenced
         \/ ReplyLost \/ Retire \/ OtherManual \/ CliGone
         \/ Tick \/ CliTick
 Spec == Init /\ [][Next]_vars
@@ -408,6 +452,10 @@ CliNoSilentWait      == Waiting => realCli <= Wc
 CliUnknownOnlySilent == cli = "unknown" => (linkLost \/ restarted \/ settleStalled)
 \* (r8) the CLI never reports a failure once a publish may have landed
 NoFalseFailure       == ~falseFail
+\* (r8c) the CLI's success answer is this call's OWN proposal published, never an inherited one
+OwnResult            == cli = "ok" => ownPublished
+\* (r8c) a settlement that saw a foreign HEAD never retries the publish (fence is terminal, not progress)
+NoRetryAfterFence    == fencedSeen => phase # "uploading"
 \* the CLI never answers cut_busy because of its own running cut (it polls, never re-POSTs)
 CliBusyNotOwn        == ~busyOwn
 \* (r7) a detach never preempts a running MANUAL cut (it waits behind it)
@@ -431,4 +479,6 @@ WitDetachAfterQueue == ~(cli = "ok" /\ queuedOnce /\ otherSteps >= 2)     \* a d
 WitPreemptReuse     == ~(cli = "ok" /\ otherDone # {} /\ Kind = "detach")  \* a detach preempted a scheduled cut and reused its staged uploads
 WitSettleThenOk     == ~(cli = "ok" /\ landedEver)                        \* a lost publish answer that landed, settled by read-back: CLI exit 0
 WitSettleUnknown    == ~(cli = "unknown" /\ settleStalled /\ ~linkLost /\ ~restarted) \* the settlement stalled for W: typed unknown over a live link
+WitFenced           == ~(cli = "fenced")                                  \* a lost answer, a foreign HEAD, not landed: typed fenced
+WitInheritedThenOwn == ~(cli = "ok" /\ inhSettled /\ inheritedLanded)     \* an inherited proposal had landed; this call still published its own
 =============================================================================

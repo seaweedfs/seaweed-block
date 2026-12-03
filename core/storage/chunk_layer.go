@@ -148,10 +148,13 @@ type chunkLayerImpl struct {
 	head       chunkHead
 	// refs is the ref table of head on the v1.1 format (nil on v1.0): headRef
 	// reads it; setHeadLocked and setHeadChangedLocked keep it head's.
-	refs     *refTable
-	pending  *chunkHead // a proposal whose CAS outcome is unresolved
-	fenced   bool
-	detached *chunkCutResult // set by a successful Detach
+	refs    *refTable
+	pending *chunkHead // a proposal whose CAS outcome is unresolved
+	// pendingInvocation tags the call that made the unresolved proposal.
+	// It is process-local and cannot make an inherited result this call's.
+	pendingInvocation *cutInvocation
+	fenced            bool
+	detached          *chunkCutResult // set by a successful Detach
 	// pendingDetach says the unresolved proposal in pending is a Detach;
 	// pendingCut is its cut result, installed as the detach result if the
 	// re-read shows it applied.
@@ -1550,7 +1553,13 @@ var barrierHoldTry = 5 * time.Millisecond
 
 const preSyncMaxRounds = 6
 
-func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res chunkCutResult, err error) {
+type cutInvocation struct{ identity byte } // nonzero size: distinct live calls have distinct tags
+
+func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (chunkCutResult, error) {
+	return l.captureInvocationLocked(ctx, detach, new(cutInvocation))
+}
+
+func (l *chunkLayerImpl) captureInvocationLocked(ctx context.Context, detach bool, invocation *cutInvocation) (res chunkCutResult, err error) {
 	ctx, stopWindow := WithCutProgressWindow(ctx, DefaultCutProgressWindow)
 	defer stopWindow()
 	defer func() { err = l.latchIdentityMoved(err) }()
@@ -2234,6 +2243,7 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 		l.stMu.Lock()
 		p := copyHead(next)
 		l.pending = &p
+		l.pendingInvocation = invocation
 		l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = detach, chunkCutResult{H: h, FullHash: all}, expected, false
 		l.pendingCaptured = pendingCapture(captured, capturedVersions)
 		l.pendingChanges, l.pendingMarked = changes, marked
@@ -2387,6 +2397,7 @@ func (l *chunkLayerImpl) SettleDetach(ctx context.Context) (settled detachSettle
 	defer l.stMu.Unlock()
 	cut := l.pendingCut
 	l.pending = nil
+	l.pendingInvocation = nil
 	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	landed := l.pendingCaptured
 	l.pendingCaptured, l.pendingChanges, l.pendingMarked = nil, nil, nil
@@ -2755,9 +2766,9 @@ func (l *chunkLayerImpl) resolvePendingWithProgress(ctx context.Context, complet
 	reproposed := false
 	read := func() (chunkHead, error) {
 		head, err := readChunkHead(ctx, l.remote)
-		// A foreign owner that disproves our proposal is an authoritative
-		// fence, not progress of this cut's settlement.
-		if err == nil && completedRead != nil && (proposalLanded(head, *pending, base.Gen, changes, marked) || !l.publicationOwnerChanged(head)) {
+		// A foreign owner ends settlement, whether the proposal is proved
+		// landed or definitively fenced. Neither terminal read renews W.
+		if err == nil && completedRead != nil && !l.publicationOwnerChanged(head) {
 			completedRead()
 		}
 		return head, err
@@ -2806,6 +2817,7 @@ func (l *chunkLayerImpl) resolvePendingWithProgress(ctx context.Context, complet
 	l.stMu.Lock()
 	defer l.stMu.Unlock()
 	l.pending = nil
+	l.pendingInvocation = nil
 	wasDetach, cut := l.pendingDetach, l.pendingCut
 	l.pendingDetach, l.pendingCut, l.pendingBase, l.pendingAborted = false, chunkCutResult{}, chunkHeadVersion{}, false
 	landed := l.pendingCaptured
@@ -3189,6 +3201,7 @@ func (l *chunkLayerImpl) finishCut(head chunkHead, h uint64, changed []uint64, n
 		l.setHeadLocked(copyHead(head))
 	}
 	l.remoteLSN, l.pending = h, nil
+	l.pendingInvocation = nil
 	l.pendingCaptured, l.pendingChanges, l.pendingMarked = nil, nil, nil
 	l.reusable = nil
 	l.inflight = map[uint64]bool{}

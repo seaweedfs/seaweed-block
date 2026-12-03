@@ -1,33 +1,29 @@
-# CutTime r8b
+# CutTime r8c
 
-The supplied r8b refinement adds PublishLost, Settle, SettleStall and
-CliServerUnknown. A completed own-proposal settlement read with retained authority or landed proof
-renews the worker's window and raises its CLI sequence. The lost publication either succeeds
-from HEAD or re-proposes with immutable uploads kept; unanswered settlement
-is typed unknown, never a false cut_stalled failure. `recorded-r8b/RESULT.txt`
-preserves the supplied exhaustive 42/42 result: four safe configurations,
-all mutants and all witnesses, no bound. No new local model run is claimed.
-The model also contains the separate detach waiter refinement; this change
-projects its manual-cut settlement path only.
+The supplied r8c refinement makes foreign-HEAD settlement terminal (NoRetryAfterFence)
+and separates inherited recovery from the current invocation's result (OwnResult).
+Its exhaustive BFS verdicts are preserved in `recorded-r8c/RESULT.txt`: 46/46,
+four safe configurations, all expected mutant violations and witnesses, no bound.
+No new local model run is claimed. The earlier r8b evidence remains recorded.
 
-Projection: `captureManualCut` keeps capture and the original pending
-proposal while `resolvePendingWithProgress` reads/re-proposes it. A successful read of this invocation's own proposal reports the shared progress
-step only if it proves publication or retains publication authority. A definite
-foreign-holder fence terminates without renewing the window or sequence.
-An inherited pending proposal is recovered before this invocation takes its own
-barrier; its old result cannot satisfy the new invocation. The registered worker follows layer
-and control cancellation and is joined before close. The CLI handles the
-same ID's terminal settlement unknown without another POST or another Wc.
-`TestManualCutSettlesLostPublicationWithoutUploadingAgain` covers landed and
-unapplied lost answers, one upload and own-sequence renewal;
-`TestManualCutUnansweredSettlementIsUnknownNeverStalled` covers silence;
-`TestCutCLISettlementUnknownEndsWithoutRepostingOrWaitingAnotherWindow`
-covers terminal observation. `TestManualCutForeignHeadFenceTerminatesSettlement`
-proves an authoritative fence ends settlement and releases capture without a
-foreign-read sequence rise. `TestManualCutInheritedPublicationCannotReplaceItsOwnBarrier`
-proves recovery of an earlier publication cannot skip the current barrier. These
-are projection corrections to own-proposal settlement and the existing holder
-fence, not new model transitions. Native/race qualification remains owed.
+Projection: `captureManualCut` settles an inherited proposal before calling
+`captureInvocationLocked` for its own barrier. Each proposal records its creating
+invocation's process-local tag; only that tag's landed proposal can answer this
+call. A completed inherited settlement is one sequence/window step, never this
+call's result. Failed inherited reads do not renew either. Own-proposal settlement
+reads renew and rise only while publication authority is retained. A foreign HEAD
+is terminal without renewal: a proved landed proposal returns its result;
+otherwise the answer is definite `fenced`, without another publish attempt.
+Unanswered settlement ends `outcome_unknown`, never `cut_stalled`.
+
+`TestManualCutForeignHeadFenceTerminatesSettlement` proves authoritative fencing
+ends the worker and releases capture without foreign-read sequence renewal.
+`TestManualCutInheritedPublicationCannotReplaceItsOwnBarrier` proves the completed
+inherited step precedes the new barrier and cannot replace its result.
+`TestManualCutPendingProposalsHaveDistinctInvocationTags` distinguishes inherited
+and newly uncertain proposals. Landed/unapplied lost-answer, silence and CLI
+terminal-unknown controls remain in place. The registered worker follows control
+and layer cancellation and joins before close. Native/race qualification is owed.
 
 ## Earlier r6 handle projection
 
@@ -68,4 +64,4 @@ Server boundary witnesses: `TestManualCutBusyNamesTheRunningCaptureWithoutQueuei
 
 Default-route controls: `TestManualCutDefaultPostUsesHandleAndPromptProgress` proves a field-free POST allocates a handle and returns progress. `TestManualCutExplicitDeadlineCancelsTheHandleWorker` proves only the selected absolute deadline ends its owned work. `TestCutCLILegacyTerminalAnswerNeedsNoPolling` proves a terminal answer completes without polling or an opt-in field.
 
-The v1.1 cut responses carry `apiVersion: "v1.1"`, including POST progress/terminal/refusal and GET status/unknown-ID answers. This is protocol metadata, not an opt-in or persisted format. The CLI accepts this version, treats an unsupported version as an unknown outcome, and still accepts an immediate unversioned terminal answer from a v1.0 holder. `TestManualCutAPIVersionCoversEveryCutAnswer` and `TestCutCLIUsesTheAnswerAPIVersion` cover the boundary. CutTime remains r8b.
+The v1.1 cut responses carry `apiVersion: "v1.1"`, including POST progress/terminal/refusal and GET status/unknown-ID answers. This is protocol metadata, not an opt-in or persisted format. The CLI accepts this version, treats an unsupported version as an unknown outcome, and still accepts an immediate unversioned terminal answer from a v1.0 holder. `TestManualCutAPIVersionCoversEveryCutAnswer` and `TestCutCLIUsesTheAnswerAPIVersion` cover the boundary. CutTime is r8c.
