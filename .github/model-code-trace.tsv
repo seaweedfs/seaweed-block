@@ -339,6 +339,7 @@ core/host/master/workspace_service.go	FormatGate.Renew
 core/host/volume/workspace_lease.go	FormatGate.Renew
 core/host/volume/workspace_startup.go	FormatGate.Renew
 core/host/volume/workspace_runtime.go	FormatGate.Renew
+core/host/volume/host.go	FormatGate.Renew
 core/frontend/chunkstore/layout_remote.go	FormatGate.CutPublish
 core/frontend/durable/provider_chunk.go	FormatGate.CutPublish
 core/storage/recovery_progress.go	RecoveryProgress.Replay

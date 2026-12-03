@@ -58,3 +58,73 @@ func TestARunningHolderAdoptsTheFinalizedLevelAtItsNextRenewal(t *testing.T) {
 		t.Fatalf("adopted level %d, which this binary does not read", got)
 	}
 }
+
+// The master re-delivers the serving assignment fact, which still carries the
+// grant's level 0 after a finalize. Once a renewal adopted level 1, that
+// same-epoch fact leaves the level at 1: /status and the level the provider's
+// snapshot and cut writes read stay at 1. Racing re-deliveries against the
+// renewal never lower it once it is 1. (A fact that stored its level undid the
+// adoption about 2 s later, at the next re-delivery.)
+func TestAReDeliveredFactDoesNotUndoTheAdoptedLevel(t *testing.T) {
+	h, _, _ := newStubbedHost(t, "vol1", "rB", &orderingRecorder{})
+	view := &AdapterProjectionView{probe: h}
+	h.applyFact(selfFact(2)) // the grant, at level 0
+	renew := func(_ context.Context, id *control.WorkspaceIdentity, _ ...grpc.CallOption) (*control.WorkspaceLeaseFact, error) {
+		return &control.WorkspaceLeaseFact{VolumeId: id.VolumeId, ReplicaId: id.ReplicaId, Epoch: id.Epoch, ValidForNs: int64(20 * time.Second), FormatLevel: 1}, nil
+	}
+	g, err := NewWorkspaceLeaseGuard(workspaceTestView{}, funcLeaseClient(renew), &control.WorkspaceIdentity{VolumeId: "v", ReplicaId: "r", Epoch: 1}, func(context.Context) (uint64, error) { return 7, nil }, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.adoptLevel = h.adoptFormatLevel
+	if err := g.Refresh(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := view.formatLevel(); got != 1 {
+		t.Fatalf("after the renewal: format level %d, want 1", got)
+	}
+	h.applyFact(selfFact(2)) // the serving fact re-delivered: same epoch, the grant's level 0
+	if got := view.formatLevel(); got != 1 || h.FormatLevel() != 1 {
+		t.Fatalf("a re-delivered level-0 fact lowered the adopted level to %d (host %d)", got, h.FormatLevel())
+	}
+
+	// The interleaving: re-deliveries race the adoption; once 1, never lower.
+	h2, _, _ := newStubbedHost(t, "vol1", "rB", &orderingRecorder{})
+	h2.applyFact(selfFact(2))
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				h2.applyFact(selfFact(2))
+			}
+		}
+	}()
+	seenOne := false
+	for i := 0; i < 2000; i++ {
+		if i == 100 {
+			h2.adoptFormatLevel(1)
+		}
+		lvl := h2.FormatLevel()
+		if lvl == 1 {
+			seenOne = true
+		} else if seenOne {
+			close(stop)
+			<-done
+			t.Fatalf("iteration %d: format level fell to %d after it was 1", i, lvl)
+		}
+	}
+	close(stop)
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the re-delivery goroutine did not stop")
+	}
+	if !seenOne || h2.FormatLevel() != 1 {
+		t.Fatalf("racing re-deliveries: final level %d (seen 1: %v), want 1", h2.FormatLevel(), seenOne)
+	}
+}
