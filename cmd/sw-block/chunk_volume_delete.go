@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -89,7 +90,7 @@ func (m *masterAuthority) NoLiveLease(ctx context.Context) error {
 }
 
 // authorityErr: FailedPrecondition and InvalidArgument are definite
-// refusals; FailedPrecondition can be retried after the lease horizon.
+// refusals. Only the authority's dated lease barrier permits timed retry.
 // Anything else (unavailable, deadline, a lost response) leaves
 // the outcome unknown and a rerun decides.
 func authorityErr(err error) error {
@@ -97,7 +98,16 @@ func authorityErr(err error) error {
 	case codes.OK:
 		return nil
 	case codes.FailedPrecondition:
-		return &chunkstore.CatalogError{Code: "not_admitted", Message: "retry the same --request-id after the authority barrier clears", Retryable: true, Err: fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, err)}
+		// The authority emits this exact horizon clause for its lease barrier.
+		// Other refusals need their own cure, not an automatic timed retry.
+		if _, rest, ok := strings.Cut(status.Convert(err).Message(), "workspace delete: live until "); ok {
+			if stamp, reason, ok := strings.Cut(rest, ": "); ok && reason != "" {
+				if until, parseErr := time.Parse(time.RFC3339Nano, stamp); parseErr == nil {
+					return &chunkstore.CatalogError{Code: "not_admitted", Message: "retry the same --request-id after " + until.UTC().Format(time.RFC3339Nano), Retryable: true, Err: fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, err)}
+				}
+			}
+		}
+		return fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, err)
 	case codes.InvalidArgument:
 		return fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, err)
 	}

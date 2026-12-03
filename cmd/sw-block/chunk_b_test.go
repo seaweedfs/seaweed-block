@@ -274,13 +274,13 @@ func TestOpsChunk_VolumeDeleteOnTheLayout(t *testing.T) {
 		return u.OwnChunks + u.ForeignChunks
 	}
 	held := &fakeLifecycle{held: true}
-	if code, out := del(held, tgt); code != 75 || chunkErrorOut(t, out).Code != "not_admitted" || !chunkErrorOut(t, out).Retryable || strings.Join(held.calls, ",") != "reserve" {
+	if code, out := del(held, tgt); code != 1 || chunkErrorOut(t, out).Code != "not_admitted" || chunkErrorOut(t, out).Retryable || strings.Join(held.calls, ",") != "reserve" {
 		t.Fatalf("delete of a held volume: %d %q calls %v", code, out, held.calls)
 	}
 	// A grant racing the reservation: the master's check between the HEAD
 	// read and the update refuses, and nothing is deleted.
 	race := &fakeLifecycle{leaseAfterReserve: true}
-	if code, out := del(race, tgt); code != 75 || chunkErrorOut(t, out).Code != "not_admitted" || !chunkErrorOut(t, out).Retryable || strings.Join(race.calls, ",") != "reserve,check" || objects(tgt) != 1 {
+	if code, out := del(race, tgt); code != 1 || chunkErrorOut(t, out).Code != "not_admitted" || chunkErrorOut(t, out).Retryable || strings.Join(race.calls, ",") != "reserve,check" || objects(tgt) != 1 {
 		t.Fatalf("delete with a lease granted after the reservation: %d %q calls %v objects %d; want refused by the check, nothing deleted", code, out, race.calls, objects(tgt))
 	}
 	if h, _, _ := func() (layout.Head, bool, error) {

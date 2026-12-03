@@ -11,7 +11,7 @@ import (
 )
 
 func TestVolumeDeleteAdmissionRetryAnswer(t *testing.T) {
-	lease := authorityErr(status.Error(codes.FailedPrecondition, "live until T; repeat later with the same request id"))
+	lease := authorityErr(status.Error(codes.FailedPrecondition, "workspace delete: live until 2026-12-03T13:00:00Z: lease expiry plus clock-skew margin has not elapsed"))
 	for _, tc := range []struct {
 		name  string
 		err   error

@@ -26,7 +26,10 @@ cancellation is `canceled`, not a remote outage.
 | Answer | Retryable | Exit | Action |
 |---|---|---|---|
 | `remote_unavailable` | true | 75 | Restore connectivity, then repeat the same operation/request ID. |
-| volume-delete `not_admitted` at the lease barrier | true | 75 | Wait for the authority barrier/lease horizon, then repeat the same request ID. |
+| volume-delete `not_admitted` with a valid lease-barrier horizon | true | 75 | Retry the same `--request-id` after the printed horizon. |
+| volume-delete `not_admitted`: restart required | false | 1 | Restart the authority to settle uncertain persistence; preserve the request ID when resuming. |
+| volume-delete `not_admitted`: authority records skipped | false | 1 | Recover the skipped authority records before resuming; lease absence is unknown. |
+| volume-delete `not_admitted`: live holder without a horizon | false | 1 | Stop the holder using the stated procedure before resuming. |
 | snapshot-delete `snapshot_has_dependents` | false | 1 | Remove dependent volumes or release their dependency before resuming the same request ID. |
 | caller `deadline_exceeded` | true | 1 | Inspect progress and the chosen bound; preserve the request ID before resuming. |
 | caller `canceled` | false | 1 | The caller interrupted this attempt. |
