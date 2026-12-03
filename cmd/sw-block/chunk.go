@@ -366,7 +366,11 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 		var ce *chunkstore.CatalogError
 		switch {
 		case errors.As(err, &ce):
-			return chunkFail(name, stdout, stderr, chunkExitFailed, ce.Code, ce.Detail(), ce.Retryable)
+			exit := chunkExitFailed
+			if name == "volume-delete" && ce.Code == "not_admitted" && ce.Retryable {
+				exit = 75 // temporary admission refusal; retry the same request ID
+			}
+			return chunkFail(name, stdout, stderr, exit, ce.Code, ce.Detail(), ce.Retryable)
 		case chunkCanceled(err):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, codeCanceledCLI, "operation interrupted by its caller", false)
 		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled):

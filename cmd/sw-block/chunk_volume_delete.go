@@ -89,13 +89,16 @@ func (m *masterAuthority) NoLiveLease(ctx context.Context) error {
 }
 
 // authorityErr: FailedPrecondition and InvalidArgument are definite
-// refusals; anything else (unavailable, deadline, a lost response) leaves
+// refusals; FailedPrecondition can be retried after the lease horizon.
+// Anything else (unavailable, deadline, a lost response) leaves
 // the outcome unknown and a rerun decides.
 func authorityErr(err error) error {
 	switch status.Code(err) {
 	case codes.OK:
 		return nil
-	case codes.FailedPrecondition, codes.InvalidArgument:
+	case codes.FailedPrecondition:
+		return &chunkstore.CatalogError{Code: "not_admitted", Message: "retry the same --request-id after the authority barrier clears", Retryable: true, Err: fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, err)}
+	case codes.InvalidArgument:
 		return fmt.Errorf("%w: %v", chunkstore.ErrNotAdmitted, err)
 	}
 	return err
