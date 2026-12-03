@@ -31,6 +31,8 @@ Contents:
 11. [Known limitations](#11-known-limitations)
 12. [Remove everything](#12-remove-everything)
 
+Appendix A. [Build from source](#appendix-a-build-from-source)
+
 ## 0. Prerequisites
 
 This manual has been run end to end on Ubuntu 24.04 and on AlmaLinux 9 with SELinux enforcing. You need Linux with
@@ -42,6 +44,8 @@ systemd and root access.
    # Ubuntu / Debian
    sudo apt-get update && sudo apt-get install -y nvme-cli chrony git curl
    sudo apt-get install -y open-iscsi                       # iSCSI guests only
+   # Ubuntu cloud kernels (azure, aws, gcp) ship nvme_tcp in a separate package:
+   sudo apt-get install -y linux-modules-extra-$(uname -r)  # if modprobe says "Module nvme_tcp not found"
    # RHEL 9 / AlmaLinux 9 / Rocky 9
    sudo dnf install -y nvme-cli chrony git curl tar
    sudo dnf install -y iscsi-initiator-utils                # iSCSI guests only
@@ -115,17 +119,16 @@ systemd and root access.
    git rev-parse HEAD           # the same commit (v1.1.0 is ff6b0b1bb481d22ee2abc9206bf1ef19938787f5)
    ```
 
-   There are two alternatives to the tarball:
-   - **The release image.** It needs Docker or Podman (`docker.io` on Ubuntu; `podman podman-docker` on RHEL):
+   Releases without a tarball (v1.0.x) take the binaries from the **release image**, which needs Docker or Podman
+   (`docker.io` on Ubuntu; `podman podman-docker` on RHEL):
 
-     ```sh
-     sudo docker create --name swb-extract ghcr.io/seaweedfs/seaweed-block:$TAG
-     for b in blockmaster blockvolume sw-block; do sudo docker cp swb-extract:/usr/local/bin/$b .; done
-     sudo docker rm swb-extract
-     ```
+   ```sh
+   sudo docker create --name swb-extract ghcr.io/seaweedfs/seaweed-block:$TAG
+   for b in blockmaster blockvolume sw-block; do sudo docker cp swb-extract:/usr/local/bin/$b .; done
+   sudo docker rm swb-extract
+   ```
 
-   - **A build.** Use the Go version named in `go.mod` (1.25):
-     `for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done`.
+   To build the binaries from source instead, see [appendix A](#appendix-a-build-from-source).
 
 2. **Install them with the shipped units**, from the same directory:
 
@@ -485,7 +488,7 @@ This section starts from a v1.0.2 cluster installed as in sections 1 and 2 with 
 to v1.0.x:
 
 - **No tarball.** v1.0.x releases have no tarball and no `SHA256SUMS`, so take the binaries from the release image
-  (or build them), as in section 1's alternatives. The image needs Docker: `sudo apt-get install -y docker.io`
+  (or build them, appendix A), as in section 1. The image needs Docker: `sudo apt-get install -y docker.io`
   (Ubuntu) or `sudo dnf install -y podman podman-docker` (RHEL). To check them, `./blockvolume --version` must print the same commit
   as `git rev-parse HEAD` in the tag's clone (v1.0.2 is `2a91bfee...`).
 - **No format-level checks.** Section 2's format-level checks do not exist on v1.0.x: skip the `journalctl` line and
@@ -529,7 +532,8 @@ writing the v1.0 format until you finalize. Until then you can go back.
    sudo systemctl restart sw-blockvolume@<volume>
    ```
 
-   A connected guest can stay connected: the volume is back in about a second, with its data.
+   A connected guest can stay connected: the volume serves again in about a second, and guest I/O resumes about 2-3 s
+   after the restart (the connect's `--reconnect-delay=2`), with its data.
 
    **Going back** before the finalize: reinstall the v1.0.x binaries in reverse order (each holder, then
    blockmaster), restarting each the same way. The v1.1 CLI can stay.
@@ -781,3 +785,21 @@ sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blo
 sudo systemctl daemon-reload
 sudo userdel sw-block
 ```
+
+## Appendix A. Build from source
+
+Build in the clone from section 1, step 1. Use the Go version that `go.mod` names (`go 1.25` for v1.1.x): take the
+newest 1.25.x Linux archive from https://go.dev/dl/ and check its sha256 against the one that page lists.
+
+```sh
+grep '^go ' go.mod                                   # go 1.25
+GOVER=1.25.X                                         # the newest 1.25 patch listed on https://go.dev/dl/
+curl -fsSLO https://go.dev/dl/go$GOVER.linux-amd64.tar.gz
+sha256sum go$GOVER.linux-amd64.tar.gz                # must equal the sha256 shown on https://go.dev/dl/
+sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf go$GOVER.linux-amd64.tar.gz
+export PATH=$PATH:/usr/local/go/bin
+for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
+./blockvolume --version                              # revision=<the tag's commit>
+```
+
+Then install them as in section 1, step 2.
