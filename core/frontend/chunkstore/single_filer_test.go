@@ -799,6 +799,13 @@ func TestCheckSingleFilerValidatesAllMasterAddressesBeforeCensus(t *testing.T) {
 	valid := startMaster(t, m)
 	f := &configFiler{masters: []string{valid, "m1:9333.notaport"}}
 	c, _ := startConfigFiler(t, f)
+	// Keep the cold gRPC handshake outside the check's short window.
+	setup, cancelSetup := context.WithTimeout(context.Background(), 5*time.Second)
+	_, setupErr := c.fc.GetFilerConfiguration(setup, &filerpb.GetFilerConfigurationRequest{}, grpc.WaitForReady(true))
+	cancelSetup()
+	if setupErr != nil {
+		t.Fatalf("warm filer configuration: %v", setupErr)
+	}
 	oldWait, oldAttempt := singleFilerWait, singleFilerAttempt
 	singleFilerWait, singleFilerAttempt = 100*time.Millisecond, 50*time.Millisecond
 	defer func() { singleFilerWait, singleFilerAttempt = oldWait, oldAttempt }()
