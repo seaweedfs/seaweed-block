@@ -601,12 +601,32 @@ func (s *services) GetReplicaStore(ctx context.Context, q *control.GetReplicaSto
 	}
 	_, listed := stores.Volumes.GetVolumeSnapshot(q.GetVolumeId())
 	out := &control.GetReplicaStoreResponse{Listed: listed}
-	if listed {
-		if id, ok := s.host.EndedStore(q.GetVolumeId(), q.GetReplicaId()); ok {
-			out.CreationEnded, out.StoreId = true, append([]byte(nil), id[:]...)
+	if listed && s.host.CreationEnded(q.GetVolumeId()) {
+		out.CreationEnded = true
+		if id, ok := s.host.AttestedStore(q.GetVolumeId(), q.GetReplicaId()); ok {
+			out.StoreId = append([]byte(nil), id[:]...)
 		}
 	}
 	return out, nil
+}
+
+// CreationEnded reports volumeID's durable creation fact: its attestation
+// record says creation ended (no initial replica still waiting, the first
+// ready answer or a survivor's data seen), or, with no record at all, the
+// volume has an authority line: the record is opened at the first bind, so a
+// bound volume without one predates store attestation and is established.
+func (h *Host) CreationEnded(volumeID string) bool {
+	if h == nil || h.attest == nil {
+		return false
+	}
+	h.attest.mu.Lock()
+	v, recorded := h.attest.vols[volumeID]
+	h.attest.mu.Unlock()
+	if recorded {
+		return len(v.Initial) == 0 && !v.AwaitingFirstReady
+	}
+	_, bound := h.Publisher().VolumeAuthorityLine(volumeID)
+	return bound
 }
 
 // EndedStore is replicaID's recorded store once volumeID's creation has

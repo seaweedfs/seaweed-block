@@ -33,15 +33,13 @@ func decideStoreAdmission(rec *control.GetReplicaStoreResponse, err error, local
 	}
 	switch {
 	case rec.GetListed() && rec.GetCreationEnded():
+		// Creation ended: the local store is this replica's data, recorded id
+		// or not. Without it the data is not here.
 		id := storage.StoreIDFromBytes(rec.GetStoreId())
-		if id.IsZero() {
-			return storage.StoreID{}, &workspaceExit{code: exitWorkspaceRetry, reason: "store_record_unreadable",
-				detail: "the master answered creation ended without a valid store id; nothing was written, and the start is retried"}
-		}
 		if !localExists {
 			return id, &workspaceExit{code: exitWorkspaceSuperseded, reason: "store_lost", detail: lostStoreDetail}
 		}
-		return id, nil
+		return id, nil // a zero id (none recorded) opens the present store as is
 	case rec.GetListed():
 		return storage.StoreID{}, nil // creating: the store may be created
 	case localExists:

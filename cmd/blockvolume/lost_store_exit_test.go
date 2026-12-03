@@ -37,6 +37,8 @@ func (m *storeRecordMaster) GetReplicaStore(_ context.Context, q *control.GetRep
 		return &control.GetReplicaStoreResponse{Listed: true}, nil
 	case "ended": // a recorded store that is never the one on disk here
 		return &control.GetReplicaStoreResponse{Listed: true, CreationEnded: true, StoreId: bytes.Repeat([]byte{0xab}, 16)}, nil
+	case "ended-unrecorded": // creation ended, no store recorded for this replica
+		return &control.GetReplicaStoreResponse{Listed: true, CreationEnded: true}, nil
 	case "older":
 		return nil, status.Error(codes.Unimplemented, "unknown method GetReplicaStore")
 	}
@@ -138,6 +140,11 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	}
 	if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceSuperseded || !strings.Contains(out, "store_lost") {
 		t.Fatalf("a wiped state directory after creation ended: exit %d\n%s", code, out)
+	}
+	empty(t)
+	m.set("ended-unrecorded") // no attestation for this replica: creation ended is what counts
+	if code, _, out := runHolder(t, bin, ln.Addr().String(), root, locks, nil, 60*time.Second); code != exitWorkspaceSuperseded || !strings.Contains(out, "store_lost") {
+		t.Fatalf("a wiped state directory, creation ended with no recorded store: exit %d\n%s", code, out)
 	}
 	empty(t)
 

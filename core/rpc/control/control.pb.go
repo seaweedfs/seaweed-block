@@ -4185,10 +4185,11 @@ type GetReplicaStoreResponse struct {
 
 	// listed: the master has a volume record for volume_id.
 	Listed bool `protobuf:"varint,1,opt,name=listed,proto3" json:"listed,omitempty"`
-	// creation_ended: the volume's creation has ended with store_id recorded
-	// for this replica (never set without store_id).
+	// creation_ended: the volume's creation has ended (its durable creation
+	// fact). A holder then never creates a store.
 	CreationEnded bool `protobuf:"varint,2,opt,name=creation_ended,json=creationEnded,proto3" json:"creation_ended,omitempty"`
-	// store_id: the recorded store (16 bytes) when creation_ended.
+	// store_id: the store recorded for this replica (16 bytes), when one is;
+	// empty for a volume or replica without a recorded store.
 	StoreId []byte `protobuf:"bytes,3,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
 }
 

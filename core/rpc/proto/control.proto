@@ -729,9 +729,10 @@ message GetReplicaStoreRequest {
 message GetReplicaStoreResponse {
     // listed: the master has a volume record for volume_id.
     bool listed = 1;
-    // creation_ended: the volume's creation has ended with store_id recorded
-    // for this replica (never set without store_id).
+    // creation_ended: the volume's creation has ended (its durable creation
+    // fact). A holder then never creates a store.
     bool creation_ended = 2;
-    // store_id: the recorded store (16 bytes) when creation_ended.
+    // store_id: the store recorded for this replica (16 bytes), when one is;
+    // empty for a volume or replica without a recorded store.
     bytes store_id = 3;
 }
