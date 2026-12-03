@@ -67,9 +67,6 @@ func TestVolumeStartPreparedTargetNeverBecomesTheLineOwner(t *testing.T) {
 	if e != nil || len(ws.GetBindings()) != 1 || len(ws.GetMoves()) != 0 || ws.GetRevocationAck() != nil {
 		t.Fatalf("history=%v err=%v", ws, e)
 	}
-	if ws.GetCurrentHolder().GetServerId() != "s7" || ws.GetCurrentHolder().GetEpoch() != 1 || ws.GetCurrentHolder().GetReplicaId() != "r3" {
-		t.Fatalf("prepared target replaced authority projection: %v", ws)
-	}
 	for _, host := range []string{"s7", "host-b"} {
 		t.Run(host, func(t *testing.T) {
 			h := newFakeHost(t)
@@ -89,12 +86,8 @@ func TestVolumeStartPreparedTargetNeverBecomesTheLineOwner(t *testing.T) {
 				v.CtrlAddr = "127.0.0.1:29100"
 			}
 			code, _, errs := runStart(env, v, startOpts{Wait: time.Second})
-			if host == "s7" {
-				if strings.Contains(errs, "served by host-b") {
-					t.Fatalf("prepared B stole A's ownership: code=%d %s", code, errs)
-				}
-			} else if code != 2 || h.called("enable") != 0 || strings.Contains(errs, "force-move") {
-				t.Fatalf("prepared B: code=%d enables=%d %s", code, h.called("enable"), errs)
+			if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") || strings.Contains(errs, "force-move") || strings.Contains(errs, "served by host-b") {
+				t.Fatalf("%s: code=%d enables=%d %s", host, code, h.called("enable"), errs)
 			}
 			after, e := rpc.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: "vol-a"})
 			if e != nil || len(after.GetMoves()) != 0 {

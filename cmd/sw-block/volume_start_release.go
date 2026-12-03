@@ -24,7 +24,7 @@ func prepareVolumeStart(ctx context.Context, v volumeSpec, stdout, stderr io.Wri
 		fmt.Fprintln(stderr, "sw-block volume start: volume_start_owner_unknown: the current authority holder is unknown or inconsistent; the unit was not started")
 		return wsExitRefusedLocally
 	}
-	if owner != v.ServerID || ws.GetCurrentHolder().GetReplicaId() != v.ReplicaID {
+	if owner != v.ServerID || ws.GetLease().GetReplicaId() != v.ReplicaID {
 		fmt.Fprintf(stderr, "sw-block volume start: volume_start_served_elsewhere: served by %s; the unit was not started\n", owner)
 		return wsExitRefusedLocally
 	}
@@ -79,21 +79,29 @@ func volumeStartMoveID(volume string, epoch uint64) string {
 	return fmt.Sprintf("volume-start:%s@%d", volume, epoch)
 }
 
-// Only the master's authority-line/placement projection identifies an owner.
-// Prepared targets never prove current membership. Conflicting epoch facts
-// cannot authorize a unit start or a forced-move recommendation.
+// Existing current-epoch issued moves and recorded ACKs can prove the
+// holder. A prepared target cannot. Conflicting or absent proof is unknown.
 func startLineOwner(ws *control.WorkspaceStatus, v volumeSpec) string {
-	h := ws.GetCurrentHolder()
-	if h.GetVolumeId() != v.VolumeID || h.GetServerId() == "" || h.GetReplicaId() == "" || h.GetEpoch() == 0 {
+	l := ws.GetLease()
+	if l == nil || l.GetVolumeId() != v.VolumeID || l.GetReplicaId() == "" || l.GetEpoch() == 0 {
 		return ""
 	}
-	if l := ws.GetLease(); l != nil && (l.GetEpoch() != h.GetEpoch() || l.GetReplicaId() != h.GetReplicaId()) {
-		return ""
-	}
+	owner := ""
 	for _, g := range ws.GetMoves() {
-		if g.GetIssued() && g.GetVolumeId() == v.VolumeID && g.GetNewEpoch() == h.GetEpoch() && (g.GetNewHost() != h.GetServerId() || g.GetNewReplicaId() != h.GetReplicaId()) {
+		if !g.GetIssued() || g.GetVolumeId() != v.VolumeID || g.GetNewEpoch() != l.GetEpoch() || g.GetNewReplicaId() != l.GetReplicaId() {
+			continue
+		}
+		if g.GetNewHost() == "" || (owner != "" && owner != g.GetNewHost()) {
 			return ""
 		}
+		owner = g.GetNewHost()
 	}
-	return h.GetServerId()
+	a := ws.GetRevocationAck().GetIdentity()
+	if a.GetVolumeId() == v.VolumeID && a.GetReplicaId() == l.GetReplicaId() && a.GetEpoch() == l.GetEpoch() {
+		if a.GetServerId() == "" || (owner != "" && owner != a.GetServerId()) {
+			return ""
+		}
+		owner = a.GetServerId()
+	}
+	return owner
 }

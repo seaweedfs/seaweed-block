@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -98,8 +99,13 @@ func TestVolumeStartReleaseAgainstRealMaster(t *testing.T) {
 			v := h.spec(true)
 			v.Master, v.VolumeID, v.ServerID, v.ReplicaID = mh.Addr(), "vol-f", "node-a", "r1"
 			v.DataAddr, v.CtrlAddr, v.StatusAddr = "127.0.0.1:19200", "127.0.0.1:19100", strings.TrimPrefix(srv.URL, "http://")
-			if code, _, errs := runStart(env, v, startOpts{Wait: time.Second}); code != 0 {
-				t.Fatal(errs)
+			// The fixture begins with the already-running seeded holder.
+			// No current move/ACK exists yet, so the CLI must not invent its owner.
+			if err := writeFileAtomic(filepath.Join(env.EtcDir, v.VolumeID+".env"), []byte(renderEnv("# sw-block volume start "+v.VolumeID+": settings of "+volumeUnit(v.VolumeID)+"\n", v.env())), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := env.Systemctl(ctx, "enable", "--now", volumeUnit(v.VolumeID)); err != nil {
+				t.Fatal(err)
 			}
 			if code, out, errs := runStop(env, stopOpts{Volume: "vol-f", NoCut: true, Timeout: time.Second}); code != 0 {
 				t.Fatalf("stop=%d %s %s", code, out, errs)

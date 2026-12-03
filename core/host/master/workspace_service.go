@@ -510,11 +510,6 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 		return nil, err
 	}
 	out := &control.WorkspaceStatus{}
-	if line, ok := s.host.Publisher().PublishedAuthorityLine(q.GetVolumeId()); ok {
-		if owner := s.host.workspaceLineOwner(line, q.GetVolumeId(), line.ReplicaID, line.Epoch); owner != "" {
-			out.CurrentHolder = &control.WorkspaceIdentity{VolumeId: q.GetVolumeId(), ReplicaId: line.ReplicaID, Epoch: line.Epoch, ServerId: owner}
-		}
-	}
 	bindings, _, err := s.host.lifecycle.WorkspaceBindings.Get(q.GetVolumeId())
 	if err != nil {
 		return nil, workspaceError(err)

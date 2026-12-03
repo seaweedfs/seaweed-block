@@ -16,7 +16,6 @@ cmd/sw-block/volume_start_release.go	StopAndRestart.ReadClean
 cmd/sw-block/volume_start_release.go	StopAndRestart.SameEpochReopen
 cmd/sw-block/volume_verbs.go	CutTime.CliGiveUp
 cmd/sw-block/volume_verbs.go	CutTime.Poll
-cmd/sw-block/workspace_show.go	MoveAdmission.ReadForMove
 core/authority/workspace.go	HolderInterface.ForcedMove
 core/authority/workspace.go	HolderInterface.PlannedMove
 core/authority/workspace.go	MoveAdmission.Ack

@@ -193,11 +193,10 @@ func TestVolumeStartMovedAwayNeverPrintsAForceCommand(t *testing.T) {
 			old := releaseQuery
 			releaseQuery = func(ctx context.Context, a, b string) (*control.WorkspaceStatus, error) {
 				ws, e := old(ctx, a, b)
-				ws.CurrentHolder = nil
+				ws.Moves = nil
 				ws.Bindings = []*control.WorkspaceBinding{{VolumeId: "vol-a", ServerId: "host-b"}}
 				if fromMove {
 					ws.Bindings = append(ws.Bindings, &control.WorkspaceBinding{VolumeId: "vol-a", ServerId: "s7"})
-					ws.CurrentHolder = &control.WorkspaceIdentity{VolumeId: "vol-a", ServerId: "host-b", ReplicaId: "r3", Epoch: 3}
 					ws.Moves = []*control.WorkspaceGrant{{VolumeId: "vol-a", NewReplicaId: "r3", NewEpoch: 3, OldEpoch: 2, Issued: true, NewHost: "host-b"}}
 				}
 				return ws, e
@@ -216,7 +215,7 @@ func TestVolumeStartConflictingOwnerFactsNeverSuggestForce(t *testing.T) {
 	h := newFakeHost(t)
 	env := h.env(t)
 	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
-	h.lease.set(func(m *fakeLeaseMaster) { m.revoking = true })
+	h.lease.set(func(m *fakeLeaseMaster) { m.revoking, m.acked = true, true })
 	old := releaseQuery
 	releaseQuery = func(ctx context.Context, a, b string) (*control.WorkspaceStatus, error) {
 		ws, e := old(ctx, a, b)

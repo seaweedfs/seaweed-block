@@ -15,7 +15,7 @@ import (
 )
 
 // fakeLeaseMaster is the master's lease record for vol-a (replica r3 of
-// server s7 at epoch 3) and a holder behind it. ack: "renewal" records the
+// server s7 at epoch 3, with an already-issued same-host move) and a holder behind it. ack: "renewal" records the
 // holder's clean release when the revoke lands (its next renewal); "never"
 // leaves the revocation unanswered.
 type fakeLeaseMaster struct {
@@ -54,7 +54,7 @@ func newFakeLeaseMaster(t *testing.T) *fakeLeaseMaster {
 			return &control.WorkspaceStatus{}, nil
 		}
 		ws := &control.WorkspaceStatus{Lease: &control.WorkspaceLeaseFact{VolumeId: volume, ReplicaId: m.replica, Epoch: m.epoch, ValidForNs: m.validNs, Revoking: m.revoking}}
-		ws.CurrentHolder = &control.WorkspaceIdentity{VolumeId: volume, ServerId: "s7", ReplicaId: m.replica, Epoch: m.epoch}
+		ws.Moves = []*control.WorkspaceGrant{{Issued: true, VolumeId: volume, NewReplicaId: m.replica, NewEpoch: m.epoch, OldEpoch: m.epoch - 1, NewHost: "s7", OldHost: "s7", Kind: "clean"}}
 		ws.Bindings = []*control.WorkspaceBinding{{VolumeId: volume, ServerId: "s7", DataAddr: "10.0.0.7:9201", CtrlAddr: "10.0.0.7:9202"}}
 		if m.noBinding {
 			ws.Bindings = nil
