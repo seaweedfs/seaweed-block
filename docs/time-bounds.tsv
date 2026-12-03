@@ -182,7 +182,7 @@ core/host/master/host.go	New	http.Server.ReadTimeout	1	418	per-call	NONE: no mod
 core/host/master/host.go	New	http.Server.WriteTimeout	1	419	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/host.go	New	http.Server.IdleTimeout	1	419	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/master/probe_round.go	roundEvidenceProvider.round	time.NewTimer	1	213	per-call	FencingRound.Deliver; FencingRound.Open	one probe round's evidence wait
-core/host/master/services.go	services.deleteHolderEvidence	context.WithTimeout	1	1311	per-call	FormatGate.Report	one RPC or request
+core/host/master/services.go	services.deleteHolderEvidence	context.WithTimeout	1	1321	per-call	FormatGate.Report	one RPC or request
 core/host/master/workspace_service.go	services.AckWorkspaceRevoked	context.WithTimeout	1	235	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
 core/host/master/workspace_service.go	services.MoveWorkspace	context.WithTimeout	1	354	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
 core/host/master/workspace_service.go	services.PreviewWorkspaceMove	context.WithTimeout	1	622	per-call	FormatGate.Place; MoveAdmission.ReadForMove; StopAndRestart.ReadClean	one RPC or request
