@@ -983,8 +983,12 @@ of v1; do not copy A's WAL or settings file to B. Do not use `volume stop` betwe
      --size 4GiB --nvme-listen 127.0.0.1:4420 --chunk-filer <A-IP>:18888
    ```
 
-   If that lease has already expired, the holder waits for the re-grant barrier (65 seconds after the move);
-   follow [after a crash](volume-lifecycle.md#after-a-crash), rather than issuing another move.
+   If that lease has already expired, the holder waits for the re-grant barrier. For this new format-level-1
+   cluster, the barrier is the master's grant deadline plus configured clock skew: with defaults and no renewal
+   or master restart, 30 + 20 = 50 seconds after the move. A later renewal or master restart changes the relevant
+   deadline or restart floor. Follow the holder's typed re-grant retry/barrier answer; keep the same move request
+   id and target holder instead of issuing another move. The older format-level-0 horizon calculation in the
+   lifecycle page is not the rule for this level-1 cluster.
 6. **On B**, require Healthy and check `ops workspace show --master <A-IP>:9180 --volume v1`: holder `r1` at
    the new epoch and the issued `move-v1-1`. Connect NVMe using section 3's **loopback** command, discover B's
    device and mount the existing filesystem at `/mnt/v1`. **Do not run mkfs again.** Check the copied SHA-256
