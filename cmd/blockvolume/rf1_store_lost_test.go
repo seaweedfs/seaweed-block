@@ -5,6 +5,7 @@ package main_test
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,12 +23,28 @@ import (
 //  4. It exits 78 store_lost and writes nothing into its state directory: it
 //     never comes up on a fresh empty store, which would read A as zeros.
 //
-// Every child is started by the harness, which kills and joins it on every
-// exit path (a join that does not finish stops the test binary before the
-// fixtures are removed).
+// The binaries are built with a bound (an overrun stops the test binary),
+// and every child is killed and joined on every exit path: a child whose
+// join does not finish stops the test binary before the fixtures are
+// removed.
 func TestRF1HolderOnAWipedStateDirectoryRefusesStoreLost(t *testing.T) {
-	bins := buildG54Binaries(t)
+	bins := buildRF1Binaries(t)
 	h := &plannedHandoffHarness{dir: t.TempDir(), t: t}
+	var children []*daemon
+	// Registered after the fixture directory and before any child, so it runs
+	// after every child's own cleanup and before the fixtures are removed. A
+	// child whose join did not finish (the harness's reap ceiling only skips)
+	// stops the test binary here.
+	t.Cleanup(func() {
+		for _, d := range children {
+			select {
+			case <-d.done:
+			default:
+				fmt.Fprintln(os.Stderr, "FAIL:", d.name, "was not joined; stopping the test binary before its fixtures are removed")
+				os.Exit(1)
+			}
+		}
+	})
 	h.masterAddr = handoffAddress(t)
 	data, ctrl, status, nvme := handoffAddress(t), handoffAddress(t), handoffAddress(t), handoffAddress(t)
 	root := filepath.Join(h.dir, "vol-s1")
@@ -39,6 +56,7 @@ func TestRF1HolderOnAWipedStateDirectoryRefusesStoreLost(t *testing.T) {
 	master := h.start(t, "blockmaster", bins.master,
 		"--authority-store", filepath.Join(h.dir, "master", "authority"), "--lifecycle-store", filepath.Join(h.dir, "master", "lifecycle"),
 		"--cluster-spec", spec, "--expected-slots-per-volume", "1", "--lifecycle-product-loop-interval", "200ms", "--listen", h.masterAddr)
+	children = append(children, master)
 	master.waitLog(t, 30*time.Second, "blockmaster: lock acquired")
 	lockDir := root + ".locks"
 	if err := os.MkdirAll(lockDir, 0o700); err != nil {
@@ -49,6 +67,7 @@ func TestRF1HolderOnAWipedStateDirectoryRefusesStoreLost(t *testing.T) {
 		"--durable-root", root, "--durable-impl", "walstore", "--durable-blocks", "65536", "--durable-blocksize", "4096",
 		"--heartbeat-interval", "200ms", "--t1-readiness", "--nvme-listen", nvme, "--nvme-subsysnqn", plannedHandoffNQN}
 	first := h.start(t, "blockvolume-s1", bins.volume, args...)
+	children = append(children, first)
 
 	// 1-2. It serves (only once the master recorded its store) and A is
 	// acknowledged.
@@ -71,6 +90,7 @@ func TestRF1HolderOnAWipedStateDirectoryRefusesStoreLost(t *testing.T) {
 		t.Fatal(err)
 	}
 	wiped := h.start(t, "blockvolume-s1-wiped", bins.volume, args...)
+	children = append(children, wiped)
 
 	// 4. It refuses and writes nothing.
 	err := wiped.wait(60 * time.Second)
@@ -81,4 +101,47 @@ func TestRF1HolderOnAWipedStateDirectoryRefusesStoreLost(t *testing.T) {
 	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
 		t.Fatalf("the refused holder wrote into its state directory: %v %v", entries, err)
 	}
+}
+
+// buildRF1Binaries builds blockmaster and blockvolume like buildG54Binaries,
+// bounded: each build writes to a file (its exit is its whole join), and one
+// that does not finish in 5 minutes stops the test binary before the output
+// directory is removed (go build's own children may still write there).
+func buildRF1Binaries(t *testing.T) l2bins {
+	t.Helper()
+	dir := t.TempDir()
+	suf := ""
+	if isWindows() {
+		suf = ".exe"
+	}
+	bins := l2bins{master: filepath.Join(dir, "blockmaster"+suf), volume: filepath.Join(dir, "blockvolume"+suf)}
+	for _, b := range []struct{ pkg, out string }{
+		{"github.com/seaweedfs/seaweed-block/cmd/blockmaster", bins.master},
+		{"github.com/seaweedfs/seaweed-block/cmd/blockvolume", bins.volume},
+	} {
+		log, err := os.Create(b.out + ".build.log")
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.Command("go", "build", "-o", b.out, b.pkg)
+		cmd.Stdout, cmd.Stderr = log, log
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		built := make(chan error, 1)
+		go func() { built <- cmd.Wait() }()
+		select {
+		case err := <-built:
+			_ = log.Close()
+			if err != nil {
+				out, _ := os.ReadFile(log.Name())
+				t.Fatalf("build %s: %v: %s", b.pkg, err, out)
+			}
+		case <-time.After(5 * time.Minute):
+			_ = cmd.Process.Kill()
+			fmt.Fprintln(os.Stderr, "FAIL: go build", b.pkg, "did not finish within 5 min; stopping the test binary before its output is removed")
+			os.Exit(1)
+		}
+	}
+	return bins
 }
