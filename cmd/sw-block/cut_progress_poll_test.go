@@ -115,7 +115,7 @@ func TestCutCLIAdmissionRedirectCannotReplayThePost(t *testing.T) {
 			return resp, nil
 		})
 		code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
-		if calls != 1 || code != chunkExitFailed || !strings.Contains(out, `"code":"unsupported_api_version"`) {
+		if calls != 1 || code != chunkExitUnknown || !strings.Contains(out, `"code":"unsupported_api_version"`) {
 			t.Fatalf("admission replayed across redirect: code=%d calls=%d out=%s", code, calls, out)
 		}
 	})
@@ -451,9 +451,6 @@ func TestCutCLIUnsupportedVersionNeverStartsAnotherCut(t *testing.T) {
 				wantCalls = 2
 			}
 			wantExit := chunkExitUnknown
-			if !tc.admitted && tc.status >= 400 {
-				wantExit = chunkExitFailed
-			}
 			if code != wantExit || posts != 1 || calls != wantCalls || answer.Code != "unsupported_api_version" || !strings.Contains(answer.Message, "CLI version 1") || !strings.Contains(answer.Message, "cut outcome not established") {
 				t.Fatalf("code=%d posts=%d calls=%d out=%s", code, posts, calls, out)
 			}
@@ -483,5 +480,46 @@ func TestCutCLIInvalidUnversionedInitialTerminalAnswerIsUnknown(t *testing.T) {
 				t.Fatalf("code=%d calls=%d posts=%d out=%s", code, calls, posts, out)
 			}
 		})
+	}
+}
+
+func TestCutCLIUnsupportedInitialErrorNeverProvesNonAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name, raw string
+		status    int
+	}{
+		{"missing version terminal", `{"code":"outcome_unknown","cutID":"finished-before-reply","retryable":true}`, 503},
+		{"future version terminal", `{"apiVersion":99,"code":"outcome_unknown","cutID":"finished-before-reply","retryable":true}`, 503},
+		{"forwarded gateway error", `{"code":"bad_gateway"}`, 502},
+		{"untrusted admission refusal", `{"apiVersion":99,"code":"not_primary"}`, 409},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			posts, calls := 0, 0
+			installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method == http.MethodPost {
+					posts++
+				}
+				return cutPollReply(tc.status, tc.raw), nil
+			})
+			code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
+			answer := chunkErrorOut(t, out)
+			if code != chunkExitUnknown || calls != 1 || posts != 1 || answer.Code != "unsupported_api_version" || !strings.Contains(answer.Message, "cut outcome not established") {
+				t.Fatalf("code=%d calls=%d posts=%d out=%s", code, calls, posts, out)
+			}
+		})
+	}
+}
+
+func TestCutCLISupportedAdmissionRefusalStillFails(t *testing.T) {
+	calls := 0
+	installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+		calls++
+		return cutPollReply(409, `{"apiVersion":1,"code":"not_primary","message":"not admitted","retryable":false}`), nil
+	})
+	code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
+	answer := chunkErrorOut(t, out)
+	if code != chunkExitFailed || calls != 1 || answer.Code != "not_primary" {
+		t.Fatalf("code=%d calls=%d out=%s", code, calls, out)
 	}
 }

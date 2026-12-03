@@ -107,13 +107,9 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 			// A polling answer must always identify its response protocol.
 			legacy := protocolErr == nil && len(protocol.Version) == 0 && id == "" && resp.StatusCode == http.StatusOK
 			unsupported := func() int {
-				// A success-class answer or a previously admitted handle may
-				// represent a cut that publishes; protocol refusal cannot fail it.
-				exit := chunkExitFailed
-				if id != "" || (resp.StatusCode >= 200 && resp.StatusCode < 300) {
-					exit = chunkExitUnknown
-				}
-				return chunkFail("cut", stdout, stderr, exit, "unsupported_api_version", fmt.Sprintf("server cut API version %s is unsupported by CLI version %d (supports %d and %d); cut outcome not established", versionText, chunkstore.CutAPIVersion, chunkstore.CutAPIVersion, max(0, chunkstore.CutAPIVersion-1)), false)
+				// An unsupported protocol cannot prove non-admission, even on
+				// an initial error: the worker may have finished before its reply.
+				return chunkFail("cut", stdout, stderr, chunkExitUnknown, "unsupported_api_version", fmt.Sprintf("server cut API version %s is unsupported by CLI version %d (supports %d and %d); cut outcome not established", versionText, chunkstore.CutAPIVersion, chunkstore.CutAPIVersion, max(0, chunkstore.CutAPIVersion-1)), false)
 			}
 			if !supported && !legacy {
 				return unsupported()
