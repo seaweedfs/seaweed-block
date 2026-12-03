@@ -70,13 +70,13 @@ func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunks
 	err := checkSingleFiler(ctx, f)
 	if err != nil && parent.Err() != nil {
 		if c := context.Cause(parent); c != nil && !errors.Is(err, c) {
-			err = fmt.Errorf("%w (%v)", err, c)
+			err = fmt.Errorf("%w (%w)", err, c)
 		}
 	}
 	switch {
 	case err == nil:
 		return -1
-	case chunkCanceled(err) || chunkTransportFailure(err):
+	case chunkCanceled(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled) || chunkTransportFailure(err):
 		return chunkResult(name, nil, err, stdout, stderr)
 	case errors.Is(err, chunkstore.ErrNotSingleFiler):
 		return chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
@@ -355,7 +355,7 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 			return chunkFail(name, stdout, stderr, chunkExitFailed, ce.Code, ce.Detail(), ce.Retryable)
 		case chunkCanceled(err):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, codeCanceledCLI, "operation interrupted by its caller", false)
-		case errors.Is(err, context.DeadlineExceeded):
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, chunkstore.CodeDeadlineExceeded, err.Error(), true)
 		case chunkTransportFailure(err):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, err.Error(), true)

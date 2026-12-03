@@ -8,6 +8,7 @@ import (
 	"net"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
@@ -128,7 +129,16 @@ func TestOpsChunkVerifyUnreachableCensusPreservesTransport(t *testing.T) {
 	if err := listener.Close(); err != nil {
 		t.Fatal(err)
 	}
-	code, out, _ := runChunk("verify", "--volume", "v1", "--chunk-filer", addr, "--timeout", "50ms")
+	// Bound the real census call separately from the pass inactivity window,
+	// so the test observes the unreachable remote, not a racing pass cancel.
+	previousCheck := checkSingleFiler
+	t.Cleanup(func() { checkSingleFiler = previousCheck })
+	checkSingleFiler = func(ctx context.Context, f chunkstore.Filer) error {
+		call, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		return previousCheck(call, f)
+	}
+	code, out, _ := runChunk("verify", "--volume", "v1", "--chunk-filer", addr, "--timeout", "5s")
 	e := chunkErrorOut(t, out)
 	if code != 1 || e.Code != "remote_unavailable" || !e.Retryable {
 		t.Fatalf("exit=%d answer=%+v", code, e)

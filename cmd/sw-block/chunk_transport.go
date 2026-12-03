@@ -46,6 +46,9 @@ func chunkTransportFailure(err error) bool {
 // unavailable remote, including when a boundary has wrapped the status.
 func chunkCanceled(err error) bool {
 	var catalog *chunkstore.CatalogError
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled) {
+		return false
+	}
 	if errors.As(err, &catalog) || (layoutCode(err) != "" && !errors.Is(err, layout.ErrHolderActive)) {
 		return false
 	}

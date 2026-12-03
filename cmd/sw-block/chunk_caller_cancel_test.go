@@ -3,7 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"testing"
+	"time"
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
@@ -31,5 +36,34 @@ func TestChunkCallerCancelIsNotTransport(t *testing.T) {
 	answer := chunkErrorOut(t, out.String())
 	if answer.Code != "canceled" || answer.Retryable {
 		t.Fatalf("canceled call: %+v", answer)
+	}
+}
+
+func TestChunkCensusKeepsItsParentCancellationCause(t *testing.T) {
+	previous := checkSingleFiler
+	t.Cleanup(func() { checkSingleFiler = previous })
+	checkSingleFiler = func(context.Context, chunkstore.Filer) error { return status.Error(codes.Canceled, "context canceled") }
+	for _, tc := range []struct {
+		name  string
+		cause error
+		code  string
+		retry bool
+	}{
+		{"caller", context.Canceled, "canceled", false},
+		{"deadline", context.DeadlineExceeded, "deadline_exceeded", true},
+		{"pass silence", errVerifyStalled, "deadline_exceeded", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancelCause(context.Background())
+			cancel(tc.cause)
+			var out, diag bytes.Buffer
+			if exit := refuseUnlessSingleFilerWithin(ctx, "verify", nil, time.Second, &out, &diag); exit != chunkExitFailed {
+				t.Fatalf("exit=%d", exit)
+			}
+			var answer chunkErrBody
+			if err := json.Unmarshal(out.Bytes(), &answer); err != nil || answer.Code != tc.code || answer.Retryable != tc.retry {
+				t.Fatalf("answer=%+v error=%v", answer, err)
+			}
+		})
 	}
 }
