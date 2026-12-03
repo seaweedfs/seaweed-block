@@ -112,10 +112,32 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
-	bctx, bcancel := context.WithTimeout(context.Background(), 5*time.Minute)
-	defer bcancel()
-	if out, err := exec.CommandContext(bctx, "go", "build", "-o", bin, "github.com/seaweedfs/seaweed-block/cmd/blockvolume").CombinedOutput(); err != nil {
-		t.Fatalf("build: %v\n%s", err, out)
+	// The build writes to a file, so its exit is its whole join (no pipe
+	// copy outlives it). A build that does not finish in time stops the test
+	// binary before the temporary output is removed: go build's own children
+	// may still be writing there.
+	buildLog, err := os.Create(filepath.Join(dir, "build.log"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	build := exec.Command("go", "build", "-o", bin, "github.com/seaweedfs/seaweed-block/cmd/blockvolume")
+	build.Stdout, build.Stderr = buildLog, buildLog
+	if err := build.Start(); err != nil {
+		t.Fatal(err)
+	}
+	built := make(chan error, 1)
+	go func() { built <- build.Wait() }()
+	select {
+	case err := <-built:
+		_ = buildLog.Close()
+		if err != nil {
+			out, _ := os.ReadFile(buildLog.Name())
+			t.Fatalf("build: %v\n%s", err, out)
+		}
+	case <-time.After(5 * time.Minute):
+		_ = build.Process.Kill()
+		fmt.Fprintln(os.Stderr, "FAIL: go build of blockvolume did not finish within 5 min; stopping the test binary before its temporary output is removed")
+		os.Exit(1)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
