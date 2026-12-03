@@ -125,6 +125,9 @@ core/csi/node.go	NodeServer.reportCSIReattachObserved	context.WithTimeout	1	759	
 core/csi/node.go	NodeServer.waitForISCSIMultipathPublishContext	time.NewTimer	1	1067	per-call	NONE: no model row maps this file yet	one bounded wait
 core/csi/node.go	NodeServer.waitForNVMeMultipathPublishContext	time.NewTimer	1	1108	per-call	NONE: no model row maps this file yet	one bounded wait
 core/frontend/chunkstore/catalog_snapshot_operation.go	BCatalog.RunSnapshotDeleteOperation	context.WithTimeout	1	59	per-call	NONE: no model row maps this file yet	one settle step after a snapshot delete
+core/frontend/chunkstore/layout/delete_intent.go	StageSnapshotDeletePage	context.WithTimeout	1	41	per-call	PageChain.CAdvance; PageChain.CApply; PageChain.CRead; PageChain.CResolve; PageChain.Resend; PageChain.Send; PageChain.WritePage; QueueCap.Consume; QueueCap.Produce; VolDelSweep.Land; VolDelSweep.Stage	staging one list page: one HEAD read and one page write (ListStageRequestTimeout)
+core/frontend/chunkstore/layout/delete_intent.go	adoptDeleteIntentPage	context.WithTimeout	1	87	per-call	PageChain.CAdvance; PageChain.CApply; PageChain.CRead; PageChain.CResolve; PageChain.Resend; PageChain.Send; PageChain.WritePage; QueueCap.Consume; QueueCap.Produce; VolDelSweep.Land; VolDelSweep.Stage	staging one list page: one HEAD read and one page write (ListStageRequestTimeout)
+core/frontend/chunkstore/layout/list_chain.go	StageListPage	context.WithTimeout	1	130	per-call	PageChain.CAdvance; PageChain.CRead; PageChain.CResolve; PageChain.Resend; PageChain.Send; PageChain.WritePage; QueueCap.Produce; VolDelSweep.Land; VolDelSweep.Stage	staging one list page: one HEAD read and one page write (ListStageRequestTimeout)
 core/frontend/chunkstore/layout_remote.go	walkSegments	context.WithTimeout	1	443	per-call	EngineAdapter.Begin; EngineAdapter.ReadHead; EngineAdapter.SendCommit; EngineAdapter.SettleAbort; EngineAdapter.TakeAbandon; PageChain.CRead; StopAndRestart.SendCommit; StopAndRestart.SettleAbort	one segment fetch (attach), with reported progress
 core/frontend/chunkstore/layout_remote.go	attachFetchBound	context.WithTimeout	1	518	per-call	EngineAdapter.Begin; EngineAdapter.ReadHead; EngineAdapter.SendCommit; EngineAdapter.SettleAbort; EngineAdapter.TakeAbandon; PageChain.CRead; StopAndRestart.SendCommit; StopAndRestart.SettleAbort	one attach fetch
 core/frontend/chunkstore/layout_remote.go	headStep	context.WithTimeout	1	740	per-call	EngineAdapter.Begin; EngineAdapter.ReadHead; EngineAdapter.SendCommit; EngineAdapter.SettleAbort; EngineAdapter.TakeAbandon; PageChain.CRead; StopAndRestart.SendCommit; StopAndRestart.SettleAbort	one conditional HEAD exchange
@@ -229,9 +232,9 @@ core/replication/volume.go	ReplicationVolume.seedNewPeerLiveCursorsLocked	contex
 core/storage/chunk_cut_cow.go	cutCOWWindow.acquireSaver	time.NewTimer	1	403	per-call	NONE: no model row maps this file yet	one protected chunk's saver wait
 core/storage/chunk_cut_cow.go	chunkLayerImpl.fillMissing	context.WithTimeout	1	603	per-call	NONE: no model row maps this file yet	one chunk miss fill
 core/storage/chunk_head_belt.go	casChunkHeadBy	context.WithTimeout	1	79	per-call	HolderInterface.Fence	one HEAD compare-and-swap
-core/storage/chunk_head_belt.go	readChunkHead	context.WithTimeout	1	93	ruled-total	HolderInterface.Fence	docs/releases/v1.1.md: "is bounded by one 2 s HEAD read"
+core/storage/chunk_head_belt.go	readChunkHead	context.WithTimeout	1	93	ruled-total	HolderInterface.Fence	docs/releases/v1.1.md: "is bounded by one fixed 2 s total"
 core/storage/chunk_head_belt.go	readChunkHeadRoot	context.WithTimeout	1	105	per-call	HolderInterface.Fence	one HEAD root read
-core/storage/chunk_head_belt.go	confirmChunkHead	context.WithTimeout	1	118	ruled-total	HolderInterface.Fence	docs/releases/v1.1.md: "is bounded by one 2 s HEAD read"
+core/storage/chunk_head_belt.go	confirmChunkHead	context.WithTimeout	1	118	ruled-total	HolderInterface.Fence	docs/releases/v1.1.md: "is bounded by one fixed 2 s total"
 core/storage/chunk_head_belt.go	confirmChunkTakeover	time.NewTimer	1	171	availability-contract	HolderInterface.Fence	takeover confirmation window
 core/storage/chunk_hydrate_all.go	chunkLayerImpl.HydrateAllAt	time.NewTimer	1	68	control-timer	NONE: no model row maps this file yet	hydration pacing and retry backoff
 core/storage/chunk_hydrate_all.go	chunkLayerImpl.HydrateAllAt	time.NewTimer	2	104	control-timer	NONE: no model row maps this file yet	hydration pacing and retry backoff
@@ -239,7 +242,7 @@ core/storage/chunk_hydration.go	chunkLayerImpl.hydrationWorker	context.WithTimeo
 core/storage/chunk_precopy.go	chunkLayerImpl.precopyDetach	context.WithTimeout	1	157	ruled-total	NONE: no model row maps this file yet	docs/releases/v1.1.md: "Precopy detach keeps its fixed budgets; it is refused in v1.1"
 core/storage/chunk_precopy.go	chunkLayerImpl.precopyDetach	context.WithTimeout	2	203	ruled-total	NONE: no model row maps this file yet	docs/releases/v1.1.md: "Precopy detach keeps its fixed budgets; it is refused in v1.1"
 core/storage/chunk_upgrade_pass.go	upgradePass.Run	time.NewTimer	1	356	control-timer	NONE: no model row maps this file yet	upgrade-pass pacing pause
-core/storage/chunk_upload.go	chunkLayerImpl.putCapturedWith	context.WithTimeout	1	25	per-call	NONE: no model row maps this file yet	one chunk upload attempt
+core/storage/chunk_upload.go	chunkLayerImpl.putCapturedWith	context.WithTimeout	1	25	pending-fix	NONE: no model row maps this file yet	a 30 s total over one object's upload retries (it wraps the retry loop and its backoff); fix #964 (a per-request deadline and the cut's no-progress window)
 core/storage/chunk_upload.go	chunkLayerImpl.putCapturedWith	time.NewTimer	1	55	control-timer	NONE: no model row maps this file yet	upload retry backoff
 core/storage/group_commit.go	GroupCommitter.Run	time.NewTimer	1	81	control-timer	NONE: no model row maps this file yet	group commit batching delay
 core/storage/wal_admission.go	walAdmission.acquireContext	time.NewTimer	1	128	per-call	WALHold.Arrive	one write's admission wait, under its command budget
