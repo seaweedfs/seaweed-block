@@ -154,6 +154,7 @@ type fakeHost struct {
 	lastCutNs atomic.Int64
 	name      string // the volume /status names (vol-a unless a test sets it)
 	srv       *httptest.Server
+	lease     *fakeLeaseMaster
 }
 
 func newFakeHost(t *testing.T) *fakeHost {
@@ -166,7 +167,7 @@ func newFakeHost(t *testing.T) *fakeHost {
 		if !ready {
 			reason = "durable_admission_refused"
 		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"VolumeID": h.name, "Healthy": h.healthy.Load(), "FrontendPrimaryReady": ready, "NotReadyReason": reason})
+		_ = json.NewEncoder(w).Encode(map[string]any{"VolumeID": h.name, "ReplicaID": "r3", "Epoch": 3, "Healthy": h.healthy.Load(), "FrontendPrimaryReady": ready, "NotReadyReason": reason})
 	})
 	mux.HandleFunc("/status/guests", func(w http.ResponseWriter, r *http.Request) {
 		if h.noGuests.Load() {
@@ -266,6 +267,7 @@ func newFakeHost(t *testing.T) *fakeHost {
 	})
 	h.srv = httptest.NewServer(mux)
 	t.Cleanup(h.srv.Close)
+	h.lease = newFakeLeaseMaster(t)
 	return h
 }
 
@@ -686,15 +688,23 @@ func TestVolumeStopKeepsItsChecksForATransitionalUnit(t *testing.T) {
 		if code, _, errs := runStop(denv, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 2 || d.called("stop ") != 0 {
 			t.Fatalf("%s, holder down: %d %s; want a refusal", st, code, errs)
 		}
-		if code, out, errs := runStop(denv, stopOpts{Volume: "vol-a", Force: true, NoCut: true, Timeout: time.Second}); code != 0 || d.called("stop ") != 1 || !strings.Contains(out, "no cut taken") {
+		// The unit stops, but with the holder down nothing releases the
+		// lease: the stop says so and does not exit 0.
+		if code, out, errs := runStop(denv, stopOpts{Volume: "vol-a", Force: true, NoCut: true, Timeout: time.Second}); code != 1 || d.called("stop ") != 1 || !strings.Contains(out, "no cut taken") || !strings.Contains(out, "not released: the holder is not running") {
 			t.Fatalf("%s, holder down, --force --no-cut: %d %s %s", st, code, out, errs)
 		}
 	}
 	for _, st := range []string{"inactive", "failed"} {
 		h, env := startedHost(t, true)
 		_, _ = h.systemctl(context.Background(), "set-state", st)
-		if code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || h.called("stop ") != 0 || !strings.Contains(out, "nothing to cut or stop") {
-			t.Fatalf("%s: %d %s; want nothing to stop", st, code, out)
+		// Nothing to cut or stop; the lease record decides the answer, and
+		// the stopped unit's holder is never revoked.
+		if code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 1 || h.called("stop ") != 0 || !strings.Contains(out, "nothing to cut or stop") || !strings.Contains(out, "not released: the holder is not running") || len(h.lease.revoked()) != 0 {
+			t.Fatalf("%s: %d %s; want nothing to stop, not released", st, code, out)
+		}
+		h.lease.set(func(m *fakeLeaseMaster) { m.revoking, m.acked = true, true })
+		if code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || !strings.Contains(out, "released: the master recorded") {
+			t.Fatalf("%s, released: %d %s", st, code, out)
 		}
 	}
 }

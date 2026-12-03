@@ -735,8 +735,9 @@ says otherwise.
   request id until it answers. The answer settles what happened. This can take several minutes.
 - **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
   whether the earlier cut committed; for that, check the volume's snapshots and its last cut in status.
-- **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. The unit keeps running
-  until a stop succeeds.
+- **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. Before its cut succeeds
+  the unit keeps running. A stop that printed `not released` has stopped the unit; running it again reads
+  blockmaster's lease record and gives the final answer (released, moved, or the lease ended without a release).
 
 Exit codes differ per command, and each command's `--help` states them. Most commands use:
 

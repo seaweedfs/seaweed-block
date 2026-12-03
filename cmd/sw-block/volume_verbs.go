@@ -54,7 +54,9 @@ can create one: add it to blockmaster's cluster spec and restart blockmaster
 
 stop: refuses while a guest is connected (unless --force), takes a cut,
 refuses when the cut failed or its outcome is unknown (unless --no-cut),
-stops the unit, and ends with: "` + stopRecoveryPoint + `".
+releases a walstore-chunk volume's lease (released only when blockmaster
+recorded it; otherwise "not released" and exit 1), stops the unit, and
+ends with: "` + stopRecoveryPoint + `".
 
 backup: a named snapshot of a running walstore-chunk volume (--name is
 required; the same command with the same --name resumes it, never a second).
@@ -487,6 +489,16 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		return refuse("unit", "cannot tell whether "+unit+" runs: "+serr.Error()+"; nothing was done")
 	case unitStopped(st):
 		fmt.Fprintf(stdout, "sw-block volume stop: %s is not running (%s): nothing to cut or stop\n", unit, st)
+		if e["SWB_DURABLE_IMPL"] != "walstore-chunk" {
+			return 0
+		}
+		// A rerun reads the master's lease record: released, moved, or the
+		// lease ended without a release. It never asks for another run.
+		r := releaseLease(ctx, env, e, false, stdout)
+		fmt.Fprintln(stdout, r.Message)
+		if !r.Released {
+			return 1
+		}
 		return 0
 	}
 	if st != "active" {
@@ -545,7 +557,17 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		}
 		final = fmt.Sprintf(point, cutAt.UTC().Format(time.RFC3339))
 	}
-	return stopUnit(ctx, env, unit, o.Volume, final, stdout, stderr)
+	if !chunk {
+		return stopUnit(ctx, env, unit, o.Volume, final, stdout, stderr)
+	}
+	// The holder releases its lease before the unit stops: a SIGTERM drains
+	// without the recorded release, and only that record reads stopped.
+	r := releaseLease(ctx, env, e, true, stdout)
+	fmt.Fprintln(stdout, r.Message)
+	if code := stopUnit(ctx, env, unit, o.Volume, final, stdout, stderr); code != 0 || r.Released {
+		return code
+	}
+	return 1
 }
 
 // stopUnit is stop's last step: systemctl stop, then the closing lines.
