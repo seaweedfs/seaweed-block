@@ -24,6 +24,12 @@ func (c *BCatalog) RunSnapshotDeleteOperation(ctx context.Context, v VolumeRef, 
 	if expected.VolumeID != v.ID || expected.Verb != "delete" {
 		return SnapshotOperation{}, ErrSnapshotOperationIntent
 	}
+	done, err := c.cleaningCursor(v).admission.publisher(ctx)
+	if err != nil {
+		return SnapshotOperation{}, err
+	}
+	defer done()
+
 	st, err := c.Store(v)
 	if err != nil {
 		return SnapshotOperation{}, err

@@ -165,10 +165,17 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 			return out, err
 		}
 		if hasCleanerBatch(ctx) {
-			if h.Activity.Kind != ActIdle {
+			batch := ctx.Value(cleanerBatchKey{}).(cleanerBatch)
+			if batch.held {
+				if h.Activity != (Activity{Kind: ActClean, Session: c.session}) {
+					return out, ErrNoSession
+				}
+				if h.Gen != batch.base.Gen {
+					return out, ErrPrecondition
+				}
+			} else if h.Activity.Kind != ActIdle {
 				return out, ErrBusy
 			}
-			batch := ctx.Value(cleanerBatchKey{}).(cleanerBatch)
 			if h.Gen != batch.base.Gen {
 				c.ResetReachability()
 			}
@@ -253,7 +260,7 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 	report := func(index int) { ReportMaintenanceStep(ctx, 3, uint64(index+1)) }
 	err = runCleanerBatch(ctx, h, func(ctx context.Context) error {
 		for i, rel := range rels {
-			if i > 0 && cleanBatchEnded(ctx) {
+			if cleanBatchEnded(ctx) {
 				out.More = true
 				return nil
 			}

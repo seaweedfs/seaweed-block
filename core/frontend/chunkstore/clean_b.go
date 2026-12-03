@@ -30,10 +30,31 @@ type CleanResult struct {
 	Lists           int
 }
 
-// The cursor is scheduling only: after a timeout a new session re-plans tags
-// and validates HEAD; no cached safety decision survives the pass. Completing
-// the last shard wraps to roots so earlier/new names are revisited next time.
+// cleanPosition orders the finite sweep without retaining object identities.
+type cleanPosition struct {
+	phase int
+	shard uint64
+	after string
+}
+
+func (p cleanPosition) before(q cleanPosition) bool {
+	if p.phase != q.phase {
+		return p.phase < q.phase
+	}
+	if p.shard != q.shard {
+		return p.shard < q.shard
+	}
+	return p.after < q.after
+}
+
+// The cursor is scheduling only: a new pass re-plans tags and validates HEAD;
+// no cached safety decision survives it. The single stuck position and refusal
+// count survive earlier revisits, but reset when that work position advances.
 type cleanCursor struct {
+	admission cleanAdmission
+	refusals  uint8 // saturates at K; spans passes, including refused revisits
+	stuck     cleanPosition
+
 	mu           sync.Mutex
 	phase        int // roots, segments, chunks
 	shard        string
@@ -96,8 +117,58 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 		if fresh.Gen != closed.Gen {
 			cleaner.ResetReachability()
 		}
+		position := cleanPosition{shard: shard, after: cur.after}
+		switch kind {
+		case layout.RootDir:
+			position.phase = 0
+		case layout.SegDir:
+			position.phase = 1
+		case layout.PoolDir:
+			position.phase, position.after = 2, cur.poolAfter
+		case layout.ListDir:
+			position.phase, position.after = 3, cur.listAfter
+		}
+		// Once armed, revisits must also prepare under activity; otherwise a
+		// busy root revisit could prevent reaching the stuck pool page forever.
+		if cur.refusals >= 3 {
+			release, err := cur.admission.batch(ctx)
+			if err != nil {
+				return out, err
+			}
+			defer release()
+			started := time.Now()
+			opened, err := layout.RunBeginClean(ctx, s, me, session)
+			if err != nil {
+				return out, err
+			}
+			cleaner.ResetReachability()
+			prepCtx, cancel := context.WithDeadline(ctx, started.Add(cleanSessionHold))
+			heldCtx := layout.WithHeldCleanerBatch(prepCtx, opened, func(_ context.Context, _ layout.Head, effects func(context.Context) error) error {
+				// Only read-only preparation carries the session deadline.
+				// Never cancel an in-flight mutation at the hold timer.
+				return effects(layout.WithCleanBatchEnd(ctx, started.Add(cleanSessionHold)))
+			})
+			out, err = cleaner.Page(heldCtx, kind, shard, names)
+			cancel()
+			var closeErr error
+			closed, closeErr = endCleanBatch(ctx, s, me, session)
+			if closeErr != nil {
+				return layout.RemovalResult{}, errors.Join(err, closeErr)
+			}
+			if out.After != "" && !position.before(cur.stuck) {
+				cur.refusals = 0
+			}
+			return out, err
+		}
+		refused := false
+		applied := false
 		settled := true
 		batchCtx := layout.WithCleanerBatch(ctx, fresh, func(ctx context.Context, base layout.Head, effects func(context.Context) error) error {
+			release, err := cur.admission.batch(ctx)
+			if err != nil {
+				return err
+			}
+			defer release()
 			started := time.Now()
 			opened, err := layout.RunBeginClean(ctx, s, me, session)
 			if err != nil {
@@ -108,8 +179,10 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 				// Preparation overlapped another publication: no prepared decision
 				// is allowed to run at the new generation.
 				cleaner.ResetReachability()
+				refused = true
 				effectErr = layout.ErrPrecondition
 			} else {
+				applied = true
 				effectErr = effects(layout.WithCleanBatchEnd(ctx, started.Add(cleanSessionHold)))
 			}
 			var closeErr error
@@ -122,6 +195,16 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 		out, err = cleaner.Page(batchCtx, kind, shard, names)
 		if !settled {
 			return layout.RemovalResult{}, err
+		}
+		if refused {
+			if cur.refusals == 0 || cur.stuck.before(position) {
+				cur.stuck = position
+			}
+			if cur.refusals < 3 {
+				cur.refusals++
+			}
+		} else if applied && out.After != "" && !position.before(cur.stuck) {
+			cur.refusals = 0
 		}
 		if out.More && err == nil {
 			// Give callers already retrying layout_busy a handoff opportunity.

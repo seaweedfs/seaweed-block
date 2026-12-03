@@ -35,10 +35,11 @@ type sessionStore interface {
 }
 
 type LayoutRemote struct {
-	st  sessionStore
-	r   *layout.Reader
-	vol VolumeRef
-	me  layout.HolderID
+	admission *cleanAdmission
+	st        sessionStore
+	r         *layout.Reader
+	vol       VolumeRef
+	me        layout.HolderID
 
 	// headV11: commits write a v1.1 HEAD (SetHeadFormat, at attach), at
 	// the format level headLevel (the HEAD write guard's input);
@@ -158,7 +159,7 @@ func NewLayoutRemote(cat *BCatalog, v VolumeRef, me layout.HolderID) (*LayoutRem
 	if err != nil {
 		return nil, err
 	}
-	return &LayoutRemote{st: st, r: r, vol: v, me: me}, nil
+	return &LayoutRemote{st: st, r: r, vol: v, me: me, admission: &cat.cleaningCursor(v).admission}, nil
 }
 
 // SetSnapshot names the snapshot the next commit at or past position from
@@ -237,8 +238,17 @@ func (l *LayoutRemote) openSessionLocked(ctx context.Context) error {
 // beginSessionLocked opens a new session (no session is open) and returns
 // the HEAD its begin wrote.
 func (l *LayoutRemote) beginSessionLocked(ctx context.Context) (layout.Head, error) {
+	// Preserve own-cleaner cancellation/join before waiting on another batch.
+	// Its cancellation prevents that pass from re-entering while we join it.
 	if err := l.stopCleaningLocked(ctx); err != nil {
 		return layout.Head{}, err
+	}
+	if l.admission != nil {
+		done, err := l.admission.publisher(ctx)
+		if err != nil {
+			return layout.Head{}, layoutRemoteErr(err)
+		}
+		defer done()
 	}
 	if _, err := l.rollBackLocked(ctx); err != nil {
 		return layout.Head{}, err

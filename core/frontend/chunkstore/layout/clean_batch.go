@@ -8,6 +8,7 @@ import (
 type cleanerBatchKey struct{}
 type cleanerBatchEndKey struct{}
 type cleanerBatch struct {
+	held    bool
 	base    Head
 	execute func(context.Context, Head, func(context.Context) error) error
 }
@@ -39,4 +40,11 @@ func runCleanerBatch(ctx context.Context, base Head, run func(context.Context) e
 func cleanBatchEnded(ctx context.Context) bool {
 	end, ok := ctx.Value(cleanerBatchEndKey{}).(time.Time)
 	return ok && !time.Now().Before(end)
+}
+
+// WithHeldCleanerBatch prepares only after this pass has begun its activity.
+// Read-only preparation may have a deadline; the executor supplies the original
+// caller context to effects so the session timer never cancels a mutation.
+func WithHeldCleanerBatch(ctx context.Context, base Head, execute func(context.Context, Head, func(context.Context) error) error) context.Context {
+	return context.WithValue(ctx, cleanerBatchKey{}, cleanerBatch{base: base, execute: execute, held: true})
 }

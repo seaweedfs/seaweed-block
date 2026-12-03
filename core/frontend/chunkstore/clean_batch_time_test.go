@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -315,5 +316,132 @@ func TestMaintenanceFiveSecondBatchLetsSnapshotDeleteFinish(t *testing.T) {
 		if !present(t, st, live) {
 			t.Fatal("live chunk removed")
 		}
+	})
+}
+
+// An adversarial publisher wins every optimistic pool-page preparation, across
+// separate passes. Successful metadata pages before it must not erase that
+// same-page starvation history.
+type repeatedPreparationFiler struct {
+	*timedBatchFiler
+	armed                   atomic.Bool
+	idleReads, publications int
+	attackRevisits          bool
+	publish                 func()
+}
+
+func (f *repeatedPreparationFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
+	f.mu.Lock()
+	blocked := f.deletes == 0
+	f.mu.Unlock()
+	if blocked && (strings.Contains(dir, "/pool/") && strings.HasPrefix(name, "4-") || f.attackRevisits && strings.HasSuffix(dir, "/"+layout.RootDir)) {
+		f.mu.Lock()
+		outside := f.start.IsZero()
+		f.mu.Unlock()
+		if outside {
+			f.armed.Store(true)
+		}
+	}
+	if name == layout.HeadName && f.armed.Load() {
+		e, err := f.Filer.LookupEntry(ctx, dir, name)
+		if err != nil {
+			return nil, err
+		}
+		h, err := DecodeLayoutHeadEntry(e, f.id)
+		if err != nil {
+			return nil, err
+		}
+		if h.Activity.Kind == layout.ActIdle {
+			f.idleReads++
+			if f.idleReads == 2 {
+				f.armed.Store(false)
+				f.publications++
+				f.publish()
+			}
+		}
+	}
+	return f.timedBatchFiler.LookupEntry(ctx, dir, name)
+}
+
+func TestMaintenanceRepeatedPreparationPublicationFallsBackAfterThreeRefusals(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cat, ref, st, orphans := cleanFixture(t)
+		data := bytes.Repeat([]byte{4}, 4096)
+		needed := layout.NameChunk(4, data)
+		if err := layout.EnsureObject(ctx, st, needed.Path(), data, "ended"); err != nil {
+			t.Fatal(err)
+		}
+		f := &repeatedPreparationFiler{timedBatchFiler: &timedBatchFiler{Filer: cat.f, id: ref.ID}}
+		live := layout.NameChunk(1, bytes.Repeat([]byte{7}, 4096))
+		image := map[uint64]layout.Ref{1: {Owner: ref.Name, OwnerID: ref.ID, Chunk: live}}
+		f.publish = func() {
+			next := map[uint64]layout.Ref{1: image[1], 4: {Owner: ref.Name, OwnerID: ref.ID, Chunk: needed}}
+			commitImage(t, st, ref.Name, "repeated-preparation", image, next, map[uint64][]byte{4: data}, uint64(f.publications+1), fmt.Sprintf("later-%d", f.publications))
+			image = next
+		}
+		cat.f = f
+		for attempt := 1; attempt <= 4; attempt++ {
+			f.attackRevisits = attempt == 2 || attempt == 4
+			f.armed.Store(false)
+			f.idleReads = 0
+			// Delay each preparation, including the fourth, to measure it in hold time.
+			f.tagSeen = nil
+			f.tagDelay = 2 * time.Second
+			_, _, err := cleanVia(ctx, cat, ref, cleanHolder)
+			if attempt <= 3 {
+				cur := cat.cleaningCursor(ref)
+				if cur.refusals != uint8(attempt) || cur.stuck.phase != 2 {
+					t.Fatalf("attempt %d lost furthest pool history across revisit: count=%d stuck=%+v", attempt, cur.refusals, cur.stuck)
+				}
+				if !errors.Is(err, layout.ErrPrecondition) || f.deletes != 0 {
+					t.Fatalf("attempt %d: want zero-effect preparation refusal, deletes=%d err=%v", attempt, f.deletes, err)
+				}
+			} else if err != nil {
+				t.Fatalf("fourth preparation starved instead of falling back: publications=%d err=%v", f.publications, err)
+			}
+		}
+		if f.publications != 3 || f.deletes != len(orphans) || !f.preparationHeld || f.maxHold > 5*time.Second+50*time.Millisecond || f.maxHold < 2*time.Second {
+			t.Fatalf("fallback witness: publications=%d deletes=%d preparationHeld=%v maxHold=%v", f.publications, f.deletes, f.preparationHeld, f.maxHold)
+		}
+		if !present(t, st, needed) {
+			t.Fatal("fallback removed the re-referenced candidate")
+		}
+		for _, n := range orphans {
+			if present(t, st, n) {
+				t.Fatalf("fallback left orphan %s", n)
+			}
+		}
+		t.Logf("refusals=3 publications=%d preparation included in max hold=%v deletes=%d", f.publications, f.maxHold, f.deletes)
+	})
+}
+
+func TestMaintenanceFallbackPreparationSharesSessionCap(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+		defer cancel()
+		cat, ref, st, orphans := cleanFixture(t)
+		cur := cat.cleaningCursor(ref)
+		cur.refusals, cur.stuck = 3, cleanPosition{phase: 2}
+		observed := &timedBatchFiler{Filer: cat.f, id: ref.ID, tagDelay: 6 * time.Second}
+		cat.f = observed
+		_, _, err := cleanVia(ctx, cat, ref, cleanHolder)
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("over-budget preparation must stop before effects: %v", err)
+		}
+		if observed.deletes != 0 || !observed.preparationHeld || observed.maxHold > 5*time.Second+50*time.Millisecond || cur.refusals != 3 {
+			t.Fatalf("preparation escaped session cap: hold=%v deletes=%d held=%v refusals=%d", observed.maxHold, observed.deletes, observed.preparationHeld, cur.refusals)
+		}
+		h, _, err := st.ReadHead(ctx)
+		if err != nil || h.Activity.Kind != layout.ActIdle {
+			t.Fatalf("expired preparation left activity: %+v err=%v", h.Activity, err)
+		}
+		for _, n := range orphans {
+			if !present(t, st, n) {
+				t.Fatalf("expired preparation removed candidate: %s", n)
+			}
+		}
+		t.Logf("fallback read preparation stopped at session cap=%v; no effects", observed.maxHold)
 	})
 }
