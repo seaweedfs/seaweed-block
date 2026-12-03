@@ -247,6 +247,7 @@ type chunkLayerImpl struct {
 	testAfterStageReadHook       func(idx uint64)       // after a staging read, before its result is kept
 	testAfterBarrierSyncHook     func(h uint64)         // under the capture barrier, right after Sync fixed H
 	testBeforeBarrierLockHook    func()                 // right before the capture barrier's Lock request
+	testAfterBarrierUnlockHook   func()                 // right after the capture barrier's Unlock, before the release steps
 	testBeforeRecordMarksHook    func()                 // after a cut's compare, before it records its marks
 	testAfterCompareHook         func(idx uint64)       // after a captured chunk is compared (and marked if equal)
 	syncDirFn                    func(dir string) error // directory fsync after a rename; syncDir in production
@@ -1851,12 +1852,22 @@ func (l *chunkLayerImpl) captureLocked(ctx context.Context, detach bool) (res ch
 	// is back now, and its pause did O(1) work.
 	drained := releasePrecopy != nil
 	l.s.captureMu.Unlock()
+	// The guest is back at the unlock (an ordinary cut): the pause ends here.
+	// What follows, the hold's release and waking the writers and the flusher
+	// parked on the barrier, is reported apart (BarrierReleaseNs).
+	unlocked := time.Now()
+	st.WindowSetupNs += unlocked.Sub(windowStart).Nanoseconds()
+	if !drained {
+		st.BarrierPauseNs = unlocked.Sub(pauseStart).Nanoseconds()
+	}
+	if hook := l.testAfterBarrierUnlockHook; hook != nil {
+		hook()
+	}
 	releaseExtentHold()
-	st.WindowSetupNs += time.Since(windowStart).Nanoseconds()
 	if !drained {
 		l.paused = false
-		st.BarrierPauseNs = time.Since(pauseStart).Nanoseconds()
 	}
+	st.BarrierReleaseNs = time.Since(unlocked).Nanoseconds()
 	releaseDrain := func() {
 		if drained {
 			if releasePrecopy != nil && !detach {
