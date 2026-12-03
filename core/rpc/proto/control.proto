@@ -735,4 +735,9 @@ message GetReplicaStoreResponse {
     // store_id: the store recorded for this replica (16 bytes), when one is;
     // empty for a volume or replica without a recorded store.
     bytes store_id = 3;
+    // replicated: the volume has more than one replica slot. Its replica is
+    // rebuilt from its peers (the existing path), so the store admission
+    // above applies only to a single-replica volume, whose local store is
+    // its only copy.
+    bool replicated = 4;
 }

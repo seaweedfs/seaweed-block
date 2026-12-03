@@ -32,6 +32,10 @@ func decideStoreAdmission(rec *control.GetReplicaStoreResponse, err error, local
 			detail: "the master's record of this replica's store could not be read (" + err.Error() + "); nothing was written, and the start is retried"}
 	}
 	switch {
+	case rec.GetListed() && rec.GetReplicated():
+		// A replicated volume's replica is rebuilt from its peers (the
+		// existing path): its local store is not the only copy.
+		return storage.StoreID{}, nil
 	case rec.GetListed() && rec.GetCreationEnded():
 		// Creation ended: the local store is this replica's data, recorded id
 		// or not. Without it the data is not here.

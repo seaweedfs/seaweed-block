@@ -36,7 +36,7 @@ func TestEphemeralStateIsAnOptInThatSaysItLosesData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"set blockmaster.nodeSelector", "acknowledgeEphemeralDataLoss", `lookup "apps/v1" "Deployment"`} {
+	for _, want := range []string{`index (.Values.blockmaster.nodeSelector | default dict) "kubernetes.io/hostname"`, "acknowledgeEphemeralDataLoss", `lookup "apps/v1" "Deployment"`} {
 		if !strings.Contains(string(tmpl), want) {
 			t.Fatalf("blockmaster template lacks %q", want)
 		}

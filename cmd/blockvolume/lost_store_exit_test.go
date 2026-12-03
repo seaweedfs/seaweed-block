@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"os/exec"
@@ -45,6 +46,19 @@ func (m *storeRecordMaster) GetReplicaStore(_ context.Context, q *control.GetRep
 	return nil, status.Error(codes.Unavailable, "lifecycle store unavailable")
 }
 
+// killAndJoin kills the holder and waits for it, bounded: a process that
+// cannot be joined stops the test binary (no fixture cleanup or later test
+// runs beside it), so the output is only read after a proven wait.
+func killAndJoin(cmd *exec.Cmd, done <-chan error) {
+	_ = cmd.Process.Kill()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		fmt.Fprintln(os.Stderr, "FAIL: the killed blockvolume did not exit within 30 s; stopping the test binary")
+		os.Exit(1)
+	}
+}
+
 // runHolder starts the blockvolume binary and returns its exit (nil error and
 // running=true when it was still running at the deadline and was killed);
 // output is read only after the process has been waited for.
@@ -73,13 +87,11 @@ func runHolder(t *testing.T, bin, master, root, locks string, until func() bool,
 			return 0, false, buf.String()
 		case <-tick.C:
 			if until != nil && until() {
-				_ = cmd.Process.Kill()
-				<-done
+				killAndJoin(cmd, done)
 				return 0, true, buf.String()
 			}
 		case <-deadline:
-			_ = cmd.Process.Kill()
-			<-done
+			killAndJoin(cmd, done)
 			return 0, true, buf.String()
 		}
 	}
@@ -100,7 +112,9 @@ func TestBlockvolumeAsksTheMasterBeforeCreatingItsStore(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		bin += ".exe"
 	}
-	if out, err := exec.Command("go", "build", "-o", bin, "github.com/seaweedfs/seaweed-block/cmd/blockvolume").CombinedOutput(); err != nil {
+	bctx, bcancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer bcancel()
+	if out, err := exec.CommandContext(bctx, "go", "build", "-o", bin, "github.com/seaweedfs/seaweed-block/cmd/blockvolume").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v\n%s", err, out)
 	}
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

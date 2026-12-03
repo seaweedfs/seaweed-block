@@ -271,21 +271,6 @@ func (s *storeAttestations) lookup(volumeID, replicaID string) (storage.StoreID,
 	return id, !id.IsZero()
 }
 
-// endedStore is replicaID's recorded store once volumeID's creation has
-// ended (no initial replica still waiting, and the first ready answer or a
-// survivor's data seen): from then on that store is the replica's data, and
-// a holder must never create a fresh one in its place.
-func (s *storeAttestations) endedStore(volumeID, replicaID string) (storage.StoreID, bool) {
-	s.mu.Lock()
-	v, ok := s.vols[volumeID]
-	ended := ok && len(v.Initial) == 0 && !v.AwaitingFirstReady
-	s.mu.Unlock()
-	if !ended {
-		return storage.StoreID{}, false
-	}
-	return s.lookup(volumeID, replicaID)
-}
-
 // watch returns a channel closed at the next change of volumeID's record.
 func (s *storeAttestations) watch(volumeID string) <-chan struct{} {
 	s.mu.Lock()
@@ -595,48 +580,99 @@ func (s *services) GetReplicaStore(ctx context.Context, q *control.GetReplicaSto
 	if q.GetVolumeId() == "" || q.GetReplicaId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id and replica_id are required")
 	}
-	stores := s.host.Lifecycle()
-	if stores == nil {
-		return nil, status.Error(codes.FailedPrecondition, "lifecycle store is not configured")
+	// Listed: a lifecycle volume record, or a volume of the accepted topology
+	// (a master run from a topology file has no lifecycle store).
+	listed := false
+	if stores := s.host.Lifecycle(); stores != nil {
+		_, listed = stores.Volumes.GetVolumeSnapshot(q.GetVolumeId())
 	}
-	_, listed := stores.Volumes.GetVolumeSnapshot(q.GetVolumeId())
+	for _, v := range s.host.topo.Volumes {
+		if v.VolumeID == q.GetVolumeId() {
+			listed = true
+		}
+	}
 	out := &control.GetReplicaStoreResponse{Listed: listed}
-	if listed && s.host.CreationEnded(q.GetVolumeId()) {
+	if !listed {
+		return out, nil
+	}
+	if len(s.host.replicaSlotsFor(q.GetVolumeId())) > 1 {
+		out.Replicated = true
+		return out, nil
+	}
+	state, id := s.host.ReplicaStoreState(q.GetVolumeId(), q.GetReplicaId())
+	switch state {
+	case replicaStoreUnknown:
+		return nil, status.Error(codes.Unavailable, "the replica's store record is unreadable (an invalid recorded store id)")
+	case replicaStoreEnded:
 		out.CreationEnded = true
-		if id, ok := s.host.AttestedStore(q.GetVolumeId(), q.GetReplicaId()); ok {
+		if !id.IsZero() {
 			out.StoreId = append([]byte(nil), id[:]...)
 		}
 	}
 	return out, nil
 }
 
-// CreationEnded reports volumeID's durable creation fact: its attestation
-// record says creation ended (no initial replica still waiting, the first
-// ready answer or a survivor's data seen), or, with no record at all, the
-// volume has an authority line: the record is opened at the first bind, so a
-// bound volume without one predates store attestation and is established.
-func (h *Host) CreationEnded(volumeID string) bool {
+// replicaStoreState is what a holder may do with its replica's local store.
+type replicaStoreState int
+
+const (
+	// replicaStoreCreating: the replica's store may be created (it is still
+	// awaited among the volume's initial stores, or the volume is not bound).
+	replicaStoreCreating replicaStoreState = iota
+	// replicaStoreEnded: the replica's store is its data and must be found
+	// (a recorded store, or a replica past the initial set, or a bound volume
+	// with no attestation record, which predates attestation).
+	replicaStoreEnded
+	// replicaStoreUnknown: the record cannot be read (an invalid recorded id);
+	// never treated as creating.
+	replicaStoreUnknown
+)
+
+// ReplicaStoreState reads, under the attestation lock, the creation fact of
+// one replica's store, separately from the id lookup. A replica's store is
+// recorded before its holder can acknowledge a write (the holder serves only
+// once every initial store is attested), so a recorded store ends its
+// creation for the store's purpose, on the RF1 path too, whatever the
+// volume's first-ready state.
+func (h *Host) ReplicaStoreState(volumeID, replicaID string) (replicaStoreState, storage.StoreID) {
 	if h == nil || h.attest == nil {
-		return false
+		return replicaStoreUnknown, storage.StoreID{}
 	}
 	h.attest.mu.Lock()
 	v, recorded := h.attest.vols[volumeID]
-	h.attest.mu.Unlock()
+	var raw string
+	var hasStore, awaited bool
 	if recorded {
-		return len(v.Initial) == 0 && !v.AwaitingFirstReady
+		raw, hasStore = v.Stores[replicaID]
+		for _, r := range v.Initial {
+			if r == replicaID {
+				awaited = true
+			}
+		}
 	}
-	_, bound := h.Publisher().VolumeAuthorityLine(volumeID)
-	return bound
-}
-
-// EndedStore is replicaID's recorded store once volumeID's creation has
-// ended (see storeAttestations.endedStore); false while it is creating or
-// nothing is recorded.
-func (h *Host) EndedStore(volumeID, replicaID string) (storage.StoreID, bool) {
-	if h == nil || h.attest == nil {
-		return storage.StoreID{}, false
+	h.attest.mu.Unlock()
+	if !recorded {
+		if _, bound := h.Publisher().VolumeAuthorityLine(volumeID); bound {
+			return replicaStoreEnded, storage.StoreID{}
+		}
+		return replicaStoreCreating, storage.StoreID{}
 	}
-	return h.attest.endedStore(volumeID, replicaID)
+	if hasStore {
+		var id storage.StoreID
+		b, err := hex.DecodeString(raw)
+		if err != nil || len(b) != len(id) {
+			return replicaStoreUnknown, storage.StoreID{}
+		}
+		copy(id[:], b)
+		if id.IsZero() {
+			return replicaStoreUnknown, storage.StoreID{}
+		}
+		return replicaStoreEnded, id
+	}
+	if awaited {
+		return replicaStoreCreating, storage.StoreID{}
+	}
+	return replicaStoreEnded, storage.StoreID{}
 }
 
 // AttestedStore is the store the primary of volumeID last attested for

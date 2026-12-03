@@ -29,6 +29,7 @@ func TestStoreAdmissionCreatesOnlyOnAnExplicitCreatingAnswer(t *testing.T) {
 		wantCode   int
 	}{
 		{"creating, empty", creating, nil, false, storage.StoreID{}, "", 0},
+		{"replicated, empty", &control.GetReplicaStoreResponse{Listed: true, CreationEnded: true, Replicated: true}, nil, false, storage.StoreID{}, "", 0},
 		{"creating, present", creating, nil, true, storage.StoreID{}, "", 0},
 		{"ended, present", ended, nil, true, id, "", 0},
 		{"ended, empty", ended, nil, false, id, "store_lost", exitWorkspaceSuperseded},
