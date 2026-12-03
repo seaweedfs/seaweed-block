@@ -22,13 +22,13 @@ func prepareVolumeStart(ctx context.Context, v volumeSpec, stdout, stderr io.Wri
 		fmt.Fprintln(stderr, unknownStartOwnerCost)
 		return wsExitRefusedLocally
 	}
-	// Modern masters answer with one owner observation or an error. Older
-	// successful replies omit both fields and retain their legacy behavior.
+	// Modern masters answer with a holder, first-launch proof or an
+	// unreadable-owner marker. Older replies omit all three.
 	if legacyWorkspaceMaster(ws) {
 		fmt.Fprintln(stdout, "legacy start: master predates owner observation; use the existing authority path")
 		return 0
 	}
-	if ws.GetNeverPublished() && ws.GetCurrentHolder() == nil && ws.GetLease() == nil && ws.GetRevocationAck() == nil && len(ws.GetMoves()) == 0 {
+	if !ws.GetOwnerUnreadable() && ws.GetNeverPublished() && ws.GetCurrentHolder() == nil && ws.GetLease() == nil && ws.GetRevocationAck() == nil && len(ws.GetMoves()) == 0 {
 		fmt.Fprintln(stdout, "first start: no published authority line or workspace history")
 		return 0
 	}
@@ -97,6 +97,9 @@ func volumeStartMoveID(volume string, epoch uint64) string {
 // Prepared targets never prove current membership. Conflicting epoch facts
 // cannot authorize a unit start or a forced-move recommendation.
 func startLineOwner(ws *control.WorkspaceStatus, v volumeSpec) string {
+	if ws.GetOwnerUnreadable() {
+		return ""
+	}
 	h := ws.GetCurrentHolder()
 	if h.GetVolumeId() != v.VolumeID || h.GetServerId() == "" || h.GetReplicaId() == "" || h.GetEpoch() == 0 {
 		return ""

@@ -82,6 +82,9 @@ func releaseLease(ctx context.Context, env verbEnv, e map[string]string, holderR
 	if err != nil {
 		return releaseResult{Message: fmt.Sprintf("release not confirmed: the master's lease record could not be read (%v); whether it holds a release is unknown", err)}
 	}
+	if ws.GetOwnerUnreadable() {
+		return releaseResult{Final: true, Message: "not released: owner unknown; the master cannot prove the current authority holder; no revoke was sent"}
+	}
 	if legacyWorkspaceMaster(ws) {
 		return releaseResult{Legacy: true, Final: true, Message: "legacy stop: master predates owner observation; cut and unit stop, no revoke; volume start uses the existing authority path"}
 	}
@@ -152,8 +155,8 @@ func volumeHostBinding(ws *control.WorkspaceStatus, volume, server string) *cont
 	return nil
 }
 
-// Modern masters return exactly one owner observation, or an error. Neither
-// field in a successful reply identifies the preceding protocol version.
+// Modern masters return a holder, positive first-launch proof, or an
+// unreadable-owner marker. Absence of all three identifies the old protocol.
 func legacyWorkspaceMaster(ws *control.WorkspaceStatus) bool {
-	return ws != nil && ws.GetCurrentHolder() == nil && !ws.GetNeverPublished()
+	return ws != nil && ws.GetCurrentHolder() == nil && !ws.GetNeverPublished() && !ws.GetOwnerUnreadable()
 }

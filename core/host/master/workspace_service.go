@@ -541,11 +541,10 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 	return readableWorkspaceStatus(out)
 }
 
-// Never leave an ambiguous modern reply that looks like an older protocol.
+// An unreadable owner is a positive observation; do not hide the remaining
+// status facts used by repair and read-only clients.
 func readableWorkspaceStatus(out *control.WorkspaceStatus) (*control.WorkspaceStatus, error) {
-	if out.GetCurrentHolder() == nil && !out.GetNeverPublished() {
-		return nil, status.Error(codes.FailedPrecondition, "workspace_owner_unknown: current authority holder cannot be read")
-	}
+	out.OwnerUnreadable = out.GetCurrentHolder() == nil && !out.GetNeverPublished()
 	return out, nil
 }
 

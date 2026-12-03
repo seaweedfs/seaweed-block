@@ -47,6 +47,9 @@ func runWorkspaceShow(args []string, stdout, stderr io.Writer) int {
 
 func printWorkspaceView(out io.Writer, volume string, view *control.WorkspaceStatus) {
 	fmt.Fprintf(out, "volume: %s (query snapshot, not authority to serve)\n", volume)
+	if view.GetOwnerUnreadable() {
+		fmt.Fprintln(out, "owner observation: unreadable (remaining status facts follow)")
+	}
 	lease := view.GetLease()
 	if lease == nil {
 		fmt.Fprintln(out, "replica: none\nepoch: none\nlease state: none\nholder: none")
