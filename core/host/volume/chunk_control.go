@@ -36,7 +36,6 @@ type ChunkControl interface {
 	// Cut takes one quiesced cut; with minLSN > 0 it fails unless the cut
 	// reaches minLSN (MakeRemoteDurable's contract).
 	Cut(ctx context.Context, volumeID string, minLSN uint64) (ChunkCutResponse, error)
-	Snapshot(ctx context.Context, volumeID string, req ChunkSnapshotRequest) (chunkstore.SnapshotInfo, error)
 	ListSnapshots(ctx context.Context, volumeID string, opts chunkstore.ListOptions) ([]chunkstore.SnapshotInfo, string, error)
 	DeleteSnapshot(ctx context.Context, volumeID, name string) (string, error)
 	Detach(ctx context.Context, volumeID string) (ChunkDetachResponse, error)
@@ -195,20 +194,6 @@ type ChunkDetachResponse struct {
 	HeadGen        uint64                 `json:"headGen"`
 	HeadEpoch      uint64                 `json:"headEpoch"`
 	LastWrittenLSN uint64                 `json:"lastWrittenLSN"`
-}
-
-// snapshotBody is POST /chunk/snapshot's success body, exactly §3.2's fields.
-type snapshotBody struct {
-	VolumeID      string            `json:"volumeID"`
-	Name          string            `json:"name"`
-	HeadGen       uint64            `json:"headGen"`
-	HeadEpoch     uint64            `json:"headEpoch"`
-	CutLSN        uint64            `json:"cutLSN"`
-	CreatedNs     int64             `json:"createdNs"`
-	ManifestBytes *uint64           `json:"manifestBytes"` // null: unknown
-	Consistency   string            `json:"consistency"`
-	Labels        map[string]string `json:"labels"`
-	Replayed      bool              `json:"replayed"`
 }
 
 type chunkFrozenRefusalBody struct {
@@ -657,29 +642,27 @@ func (s *StatusServer) handleChunkSnapshot(w http.ResponseWriter, r *http.Reques
 	if ctl == nil {
 		return
 	}
+	// A snapshot is an operation: the client asks for it with Prefer:
+	// respond-async and reads its handle. The synchronous snapshot answer
+	// and its in-flight replay are gone.
+	if !strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async") {
+		writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "a snapshot is an operation: send Prefer: respond-async and read its handle")
+		return
+	}
+	async, ok := ctl.(snapshotOperationExecutor)
+	if !ok {
+		writeChunkErr(w, http.StatusConflict, "snapshot_operations_unsupported", false, "snapshot operations unsupported")
+		return
+	}
 	ctx, cancel := chunkContext(r, req.TimeoutMs)
 	defer cancel()
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("Prefer")), "respond-async") {
-		if async, ok := ctl.(snapshotOperationExecutor); ok {
-			op, err := async.startSnapshotOperation(ctx, req.VolumeID, ChunkSnapshotRequest{Name: req.Name, RequestID: req.RequestID, Labels: req.Labels, Consistency: req.Consistency, ExpiresAtNs: req.ExpiresAtNs, Class: req.Class})
-			if err != nil {
-				writeChunkFailure(w, err)
-				return
-			}
-			w.Header().Set("Location", snapshotOperationLocation(req.VolumeID, op))
-			writeChunkJSON(w, http.StatusAccepted, snapshotOperationPublicAnswer(req.VolumeID, op))
-			return
-		}
-	}
-	info, err := ctl.Snapshot(ctx, req.VolumeID, ChunkSnapshotRequest{Name: req.Name, RequestID: req.RequestID,
-		Labels: req.Labels, Consistency: req.Consistency, ExpiresAtNs: req.ExpiresAtNs, Class: req.Class})
+	op, err := async.startSnapshotOperation(ctx, req.VolumeID, ChunkSnapshotRequest{Name: req.Name, RequestID: req.RequestID, Labels: req.Labels, Consistency: req.Consistency, ExpiresAtNs: req.ExpiresAtNs, Class: req.Class})
 	if err != nil {
 		writeChunkFailure(w, err)
 		return
 	}
-	writeChunkJSON(w, http.StatusOK, snapshotBody{VolumeID: info.VolumeID, Name: info.Name, HeadGen: info.HeadGen,
-		HeadEpoch: info.HeadEpoch, CutLSN: info.CutLSN, CreatedNs: info.CreatedNs,
-		ManifestBytes: info.ManifestBytes, Consistency: info.Consistency, Labels: info.Labels, Replayed: info.Replayed})
+	w.Header().Set("Location", snapshotOperationLocation(req.VolumeID, op))
+	writeChunkJSON(w, http.StatusAccepted, snapshotOperationPublicAnswer(req.VolumeID, op))
 }
 
 func (s *StatusServer) handleChunkSnapshots(w http.ResponseWriter, r *http.Request) {
@@ -906,41 +889,6 @@ func (c *chunkControl) Cut(ctx context.Context, volumeID string, minLSN uint64) 
 
 // Snapshot belongs to the data path: its commit names the snapshot in HEAD.
 // The control never records a second catalog entry after an ordinary cut.
-func (c *chunkControl) Snapshot(ctx context.Context, volumeID string, req ChunkSnapshotRequest) (chunkstore.SnapshotInfo, error) {
-	c.opMu.Lock()
-	if c.opClosed {
-		c.opMu.Unlock()
-		return chunkstore.SnapshotInfo{}, storage.ErrChunkLayerClosed
-	}
-	_, duplicate := c.opJobs[req.RequestID]
-	duplicate = duplicate && req.RequestID != ""
-	if !duplicate && req.RequestID != "" {
-		if len(c.opJobs)+c.opAdmissions >= snapshotOperationQueueLimit {
-			c.opMu.Unlock()
-			return chunkstore.SnapshotInfo{}, &chunkstore.CatalogError{Code: "operation_capacity", Message: "snapshot operation queue is full; retry the same request ID", Retryable: true}
-		}
-		c.opJobs[req.RequestID] = struct{}{}
-	}
-	c.opAdmissions++
-	c.opMu.Unlock()
-	ctx, cancel := context.WithCancel(ctx)
-	stopRoot := context.AfterFunc(c.opCtx, cancel)
-	defer func() {
-		stopRoot()
-		cancel()
-		c.opMu.Lock()
-		if !duplicate && req.RequestID != "" {
-			delete(c.opJobs, req.RequestID)
-		}
-		c.opAdmissions--
-		c.maybeJoinSnapshotOperationsLocked()
-		c.opMu.Unlock()
-	}()
-	if duplicate {
-		return c.snapshotOperationInFlight(ctx, volumeID, req)
-	}
-	return c.snapshotOperationAttempt(ctx, volumeID, req, nil)
-}
 func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID string, req ChunkSnapshotRequest, expected *chunkstore.SnapshotOperation) (chunkstore.SnapshotInfo, error) {
 	if _, err := c.catalogVolume(volumeID); err != nil {
 		return chunkstore.SnapshotInfo{}, err

@@ -3,7 +3,6 @@ package volume
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -88,14 +87,16 @@ func committedBlock(t *testing.T, fixture *testutil.LayoutFixture, h layout.Head
 func TestChunkSnapshotPastTheLimitIsRefusedWithHEADUnchanged(t *testing.T) {
 	ctx := context.Background()
 	dp, fixture, s, head := limitVolume(t)
-	server := chunkServer(t, NewChunkControl(dp, fixture.Catalog, fixture.Ref), true)
+	ctl := NewChunkControl(dp, fixture.Catalog, fixture.Ref)
+	// snapshot runs one snapshot attempt, the operation worker's work: 200
+	// when it took the snapshot, else the HTTP status and code its error maps
+	// to.
 	snapshot := func(name string) (int, string) {
-		w := serve(t, server, http.MethodPost, "/chunk/snapshot", fmt.Sprintf(`{"volumeID":"v1","name":%q,"requestID":%q}`, name, "req-"+name), "")
-		var body struct {
-			Code string `json:"code"`
+		if _, err := snapshotNow(ctl, ctx, "v1", ChunkSnapshotRequest{Name: name, RequestID: "req-" + name}); err != nil {
+			status, code, _ := chunkErrorCode(err)
+			return status, code
 		}
-		_ = json.Unmarshal(w.Body.Bytes(), &body)
-		return w.Code, body.Code
+		return http.StatusOK, ""
 	}
 	if _, err := s.Write(0, make([]byte, 4096)); err != nil {
 		t.Fatal(err)
