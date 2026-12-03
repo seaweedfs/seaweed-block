@@ -30,14 +30,10 @@ func TestChunkDetachPlainFieldDispatch(t *testing.T) {
 			t.Fatalf("ordinary request changed: %d %s plain=%d", w.Code, w.Body, c.plainCalls)
 		}
 	}
-	// A plain detach is observed (its handle replaced the one-request plain
-	// detach): without observe it is refused, and a control without handles
-	// refuses it as unsupported; neither reaches the provider.
+	// A plain detach runs on a handle (which replaced the one-request plain
+	// detach): a control without handles refuses it as unsupported, before
+	// any provider call.
 	w := serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"timeoutMs":60000}`, "")
-	if w.Code != http.StatusBadRequest || c.plainCalls != 0 {
-		t.Fatalf("unobserved plain request: %d %s plain=%d, want 400 and no call", w.Code, w.Body, c.plainCalls)
-	}
-	w = serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"observe":true,"timeoutMs":60000}`, "")
 	if w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "plain_detach_unsupported") || c.plainCalls != 0 {
 		t.Fatalf("observed plain request without handles: %d %s plain=%d, want 409 plain_detach_unsupported", w.Code, w.Body, c.plainCalls)
 	}
@@ -59,7 +55,7 @@ func (p *plainDetachProvider) DetachVolumePlain(ctx context.Context, id string) 
 func TestChunkDetachPlainAdapterAndBusyResponse(t *testing.T) {
 	p := &plainDetachProvider{fakeChunkProvider: &fakeChunkProvider{detach: storage.ChunkCutResult{H: 9, Head: storage.ChunkHead{Gen: 3, Epoch: 2, State: storage.ChunkHeadDetached}}, last: 9}}
 	s := chunkServer(t, NewChunkControl(p, nil, chunkstore.VolumeRef{}), true)
-	w := serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"observe":true,"timeoutMs":60000}`, "")
+	w := serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"timeoutMs":60000}`, "")
 	if w.Code != 200 || p.plainCalls != 1 {
 		t.Fatalf("plain adapter: %d %s calls=%d", w.Code, w.Body, p.plainCalls)
 	}
@@ -67,7 +63,7 @@ func TestChunkDetachPlainAdapterAndBusyResponse(t *testing.T) {
 	// detach slot, until its retention ends.
 	p.err = errors.Join(durable.ErrPlainDetachBusy, errors.New("held I/O"))
 	s = chunkServer(t, NewChunkControl(p, nil, chunkstore.VolumeRef{}), true)
-	w = serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"observe":true,"timeoutMs":60000}`, "")
+	w = serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"timeoutMs":60000}`, "")
 	if w.Code != 409 {
 		t.Fatalf("busy status: %d %s", w.Code, w.Body)
 	}

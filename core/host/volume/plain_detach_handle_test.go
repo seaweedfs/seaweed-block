@@ -189,7 +189,7 @@ func TestAnObservedPlainDetachIsPolledOnTheCutStatusRoute(t *testing.T) {
 			}
 		}
 	}()
-	w := serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"observe":true,"timeoutMs":1000}`, "")
+	w := serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"timeoutMs":1000}`, "")
 	var a struct {
 		Code   string `json:"code"`
 		CutID  string `json:"cutID"`
@@ -198,7 +198,7 @@ func TestAnObservedPlainDetachIsPolledOnTheCutStatusRoute(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &a); err != nil || w.Code != http.StatusAccepted || a.Code != "in_progress" || a.CutID == "" {
 		t.Fatalf("an observed plain detach: %d %s, want 202 in_progress with an id", w.Code, w.Body)
 	}
-	if w2 := serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"observe":true,"timeoutMs":1000}`, ""); w2.Code == http.StatusOK || w2.Code == http.StatusAccepted {
+	if w2 := serve(t, s, http.MethodPost, "/chunk/detach", `{"volumeID":"v1","plain":true,"timeoutMs":1000}`, ""); w2.Code == http.StatusOK || w2.Code == http.StatusAccepted {
 		t.Fatalf("a second concurrent stop: %d %s, want refused", w2.Code, w2.Body)
 	}
 	close(feeding)

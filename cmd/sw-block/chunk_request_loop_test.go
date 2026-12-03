@@ -372,8 +372,9 @@ func TestChunkLoopReportsTheHolderProgressSinceTheFirstRequest(t *testing.T) {
 }
 
 // A cut with an unidentified admission outcome must not start a second cut.
-// Plain detach retains its retry loop; the sealed generation is printed once.
-func TestChunkCutUnknownIsNotRepostedAndPlainDetachRetries(t *testing.T) {
+// A plain detach runs on a handle too: a refused admission is reported as it
+// is, without a second POST; a sealed answer prints its generation once.
+func TestChunkCutUnknownAndPlainDetachRefusalAreNotReposted(t *testing.T) {
 	shortLoop(t, 200*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond)
 	s := &scripted{replies: []scriptedReply{{503, cutUnknown}, {200, `{"volumeID":"v1","cutLSN":9}`}}}
 	srv := s.start(t)
@@ -390,8 +391,14 @@ func TestChunkCutUnknownIsNotRepostedAndPlainDetachRetries(t *testing.T) {
 	s2 := &scripted{replies: []scriptedReply{{503, timedOut}, {200, sealed}}}
 	srv2 := s2.start(t)
 	code, out, errs = runChunk("detach", "--plain", "--volume", "v1", "--status-addr", srv2.URL, "--timeout", "5s")
-	if code != 0 || out != sealed || len(s2.recorded()) != 2 {
-		t.Fatalf("plain detach: exit %d stdout %q stderr %q, %d requests", code, out, errs, len(s2.recorded()))
+	if code != chunkExitFailed || out != timedOut || len(s2.recorded()) != 1 {
+		t.Fatalf("refused plain detach: exit %d stdout %q stderr %q, %d requests, want the refusal and one request", code, out, errs, len(s2.recorded()))
+	}
+	s3 := &scripted{replies: []scriptedReply{{200, sealed}}}
+	srv3 := s3.start(t)
+	code, out, errs = runChunk("detach", "--plain", "--volume", "v1", "--status-addr", srv3.URL, "--timeout", "5s")
+	if code != 0 || out != sealed || len(s3.recorded()) != 1 {
+		t.Fatalf("plain detach: exit %d stdout %q stderr %q, %d requests", code, out, errs, len(s3.recorded()))
 	}
 	if n := strings.Count(errs, "sealed HEAD generation: 5"); n != 1 {
 		t.Fatalf("stderr %q: the sealed generation is printed %d times, want once", errs, n)

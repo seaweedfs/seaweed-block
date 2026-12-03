@@ -573,8 +573,8 @@ type cutAnswer struct {
 // unknown outcome (a test shortens it).
 var volumeCutSlack = 5 * time.Second
 
-// volumeCut is the stop's observed manual cut (CutTime r7): one POST with
-// observe; an answer within the window is the cut's, otherwise the cut's
+// volumeCut is the stop's observed manual cut (CutTime r7): one POST; an
+// answer within the window is the cut's, otherwise the cut's
 // handle is read by its id until it ends. Only a rise of its sequence renews
 // the wait: no rise for timeout plus slack, or the deadline passed, is an
 // unknown outcome, as is a holder that no longer knows the id. Only a
@@ -582,7 +582,7 @@ var volumeCutSlack = 5 * time.Second
 // and anything else is an unknown outcome: the cut may have published.
 func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout time.Duration, deadline time.Time) (cutAnswer, error) {
 	slack := volumeCutSlack
-	payload := map[string]any{"volumeID": volume, "timeoutMs": timeout.Milliseconds(), "observe": true}
+	payload := map[string]any{"volumeID": volume, "timeoutMs": timeout.Milliseconds()}
 	if !deadline.IsZero() {
 		payload["deadlineNs"] = deadline.UnixNano()
 	}

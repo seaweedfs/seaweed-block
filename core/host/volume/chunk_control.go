@@ -775,10 +775,8 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		Frozen            bool   `json:"frozen,omitempty"`
 		FreezeStartedAtNs int64  `json:"freezeStartedAtNs,omitempty"`
 		AllowOverBudget   bool   `json:"allowOverBudget,omitempty"`
-		// Observe is required with plain (CutTime r7): the answer within
-		// timeoutMs, else in_progress with the handle's id to poll at
-		// /chunk/cut?cutID=.
-		Observe    bool   `json:"observe,omitempty"`
+		// A plain detach answers within timeoutMs, else in_progress with its
+		// handle's id to poll at /chunk/cut?cutID= (CutTime r7).
 		DeadlineNs *int64 `json:"deadlineNs,omitempty"`
 	}
 	if !decodeChunkBody(w, r, &req) {
@@ -797,7 +795,7 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 	if ctl == nil {
 		return
 	}
-	if executor, ok := ctl.(*chunkControl); ok && req.Plain && req.Observe {
+	if executor, ok := ctl.(*chunkControl); ok && req.Plain {
 		var deadline time.Time
 		if req.DeadlineNs != nil {
 			deadline = time.Unix(0, *req.DeadlineNs)
@@ -824,12 +822,8 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	if req.Plain {
-		// The observed handle (startPlainDetach) replaced the one-request
-		// plain detach.
-		if !req.Observe {
-			writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "plain detach requires observe")
-			return
-		}
+		// The plain detach handle (startPlainDetach) replaced the one-request
+		// plain detach; a control without handles cannot run it.
 		writeChunkErr(w, http.StatusConflict, "plain_detach_unsupported", false, "plain detach unsupported")
 		return
 	}
