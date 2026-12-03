@@ -25,7 +25,13 @@ func TestSnapshotAfter200MiBWritesOmitsUncomputedChunkCount(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = dp.Close() })
+	// Storage closes only once no operation worker can still use it.
+	closeStorage := true
+	t.Cleanup(func() {
+		if closeStorage {
+			_ = dp.Close()
+		}
+	})
 	s, err := dp.EnsureStorage("v1")
 	if err != nil {
 		t.Fatal(err)
@@ -42,12 +48,15 @@ func TestSnapshotAfter200MiBWritesOmitsUncomputedChunkCount(t *testing.T) {
 	ctl := NewChunkControl(dp, f.Catalog, f.Ref)
 	c := ctl.(*chunkControl)
 	// Registered after the provider's Close, so it runs first on every path:
-	// the operation worker is joined, bounded, before storage closes.
+	// the operation worker is joined, bounded, before storage closes. A
+	// worker that does not join in time leaves storage open (the test fails)
+	// rather than closed under it.
 	t.Cleanup(func() {
 		jctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := c.closeSnapshotOperations(jctx); err != nil {
-			t.Errorf("join the snapshot operation worker: %v", err)
+			closeStorage = false
+			t.Errorf("the snapshot operation worker did not join (%v); storage is left open rather than closed under it", err)
 		}
 	})
 	server := chunkServer(t, ctl, true)
