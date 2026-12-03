@@ -69,6 +69,23 @@ expect 1 "backslash form of the share path in the title" "$mb2" HEAD title body;
 expect 2 "a missing title file is an error, not clean" "$mb2" HEAD no-such-title body
 expect 2 "a missing description file is an error, not clean" "$mb2" HEAD title no-such-body
 expect 2 "an unknown commit is an error, not clean" 0000000000000000000000000000000000000000 HEAD title body
+# Only the NUL-separated artifact enumeration fails, after partial output;
+# every other git call delegates to the real executable.
+real_git=$(command -v git)
+mkdir -p fakegit
+cat > fakegit/git <<'EOF'
+#!/usr/bin/env bash
+if [[ $1 == diff && ${2:-} == --name-only && ${3:-} == -z ]]; then
+  printf 'docs/spec/clean.txt\0'
+  exit 7
+fi
+exec "$PUBLIC_TEXT_REAL_GIT" "$@"
+EOF
+chmod +x fakegit/git
+rc=0
+PUBLIC_TEXT_REAL_GIT="$real_git" PATH="$PWD/fakegit:$PATH" bash "$here/public-text-check.sh" "$mb2" HEAD title body >out 2>&1 || rc=$?
+[ "$rc" = 2 ] || { echo "public-text-check-test: failed artifact enumeration: exit $rc, want 2"; cat out; exit 1; }
+if grep -q 'public-text: clean' out; then echo 'public-text-check-test: failed artifact enumeration printed clean'; cat out; exit 1; fi
 # A grep that fails (exit 2) is an error: the check must refuse and never print "clean".
 mkdir -p fakebin; printf '#!/bin/sh
 exit 2
