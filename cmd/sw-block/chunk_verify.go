@@ -285,10 +285,11 @@ func verifyIncomplete(res layout.VerifyResult, err error, stdout, stderr io.Writ
 	} else if chunkTransportFailure(err) {
 		body.Code, body.Retryable = codeUnavailableCLI, true
 	}
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled) {
+	if errors.Is(err, context.DeadlineExceeded) || (errors.Is(err, errVerifyStalled) && !chunkTransportFailure(err)) {
 		body.Code, body.Retryable = chunkstore.CodeDeadlineExceeded, true
 	}
+	body.Message = chunkErrorAdvice(body.Code, body.Retryable, body.Message)
 	fmt.Fprintf(stderr, "sw-block ops chunk verify: %s: %s (incomplete)\n", body.Code, body.Message)
 	chunkResult("verify", body, nil, stdout, stderr)
-	return chunkExitFailed
+	return chunkErrorExit(chunkExitFailed, body.Code, body.Retryable)
 }

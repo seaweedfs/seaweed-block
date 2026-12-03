@@ -23,7 +23,7 @@ func TestVolumeDeleteAdmissionRetryAnswer(t *testing.T) {
 		{"HEAD boundary horizon", fmt.Errorf("%w: %w", layout.ErrHolderActive, lease), 75, "not_admitted", true},
 		{"invalid admission", authorityErr(status.Error(codes.InvalidArgument, "invalid token")), 1, "not_admitted", false},
 		{"dependents", layout.ErrHasDependents, 1, "snapshot_has_dependents", false},
-		{"remote unknown", authorityErr(status.Error(codes.Unavailable, "connection refused")), 1, "remote_unavailable", true},
+		{"remote unknown", authorityErr(status.Error(codes.Unavailable, "connection refused")), 75, "remote_unavailable", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var out, diag bytes.Buffer
