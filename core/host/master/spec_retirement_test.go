@@ -3,16 +3,22 @@ package master
 import (
 	"context"
 	"errors"
+	"path/filepath"
+	"reflect"
+	"runtime"
 	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 )
 
@@ -149,5 +155,164 @@ func TestSpecRetirementDoesNotUseAbsentHeadWithoutReservation(t *testing.T) {
 	}
 	if _, ok := h.Lifecycle().Volumes.GetVolume("v"); !ok {
 		t.Fatal("unreserved absent HEAD caused retirement")
+	}
+}
+
+// Stop precisely after durable authority retirement and before deleting the
+// lifecycle tail; a distinct Host must reconstruct the permanent exclusion.
+func TestSpecRetirementFreshHostFinishesHalfRetiredTail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux lifecycle/authority directory fsync durability witness")
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	root := t.TempDir()
+	authorityDir := filepath.Join(root, "authority")
+	lifecycleDir := filepath.Join(root, "lifecycle")
+	disk, err := authority.NewFileAuthorityStore(authorityDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range []string{"gone", "live"} {
+		if err := disk.Put(authority.DurableRecord{VolumeID: id, ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, WriteSeq: 1, DataAddr: "127.0.0.1:9201", CtrlAddr: "127.0.0.1:9202"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := disk.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{Listen: "127.0.0.1:0", AuthorityStoreDir: authorityDir, LifecycleStoreDir: lifecycleDir, WorkspaceRPC: true,
+		WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) {
+			return authority.WorkspaceHead{}, authority.ErrWorkspaceHeadUnclaimed
+		},
+		LayoutReadHead: func(_ context.Context, spec lifecycle.VolumeSpec) (layout.Head, error) {
+			if spec.VolumeID != "gone" {
+				t.Errorf("read unreserved live HEAD %s", spec.VolumeID)
+			}
+			return layout.Head{State: layout.StateDeleted}, nil
+		},
+	}
+	first, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.Start()
+	firstClosed := false
+	t.Cleanup(func() {
+		if !firstClosed {
+			closeTestMaster(t, first)
+		}
+	})
+	for _, id := range []string{"gone", "live"} {
+		if _, err := first.Lifecycle().Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: id, SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := first.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: id, DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: id, ServerID: "node-a", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
+			t.Fatal(err)
+		}
+		if err := first.Lifecycle().WorkspaceBindings.Register(lifecycle.WorkspaceBinding{VolumeID: id, ServerID: "node-a", DataAddr: "127.0.0.1:9201", CtrlAddr: "127.0.0.1:9202"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	liveRecord, _ := first.Lifecycle().Volumes.GetVolume("live")
+	liveBinding, _, err := first.Lifecycle().WorkspaceBindings.Get("live")
+	if err != nil {
+		t.Fatal(err)
+	}
+	liveLine, _ := first.Publisher().VolumeAuthorityLine("live")
+	if _, err := first.Lifecycle().Deletions.Admit("gone", "retire"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Lifecycle().Deletions.Commit("gone", "retire"); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Publisher().ReserveWorkspaceDeletion(ctx, "gone", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Publisher().RetireDeletedWorkspace(ctx, "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := first.Publisher().VolumeAuthorityLine("gone"); ok {
+		t.Fatal("authority prefix did not finish")
+	}
+	closeTestMaster(t, first)
+	firstClosed = true
+	fresh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh.specDesired = map[string]bool{"live": true}
+	fresh.Start()
+	t.Cleanup(func() { closeTestMaster(t, fresh) })
+	// Tombstone recovery happens in New, before any serving/reconcile.
+	if _, ok := fresh.Publisher().VolumeAuthorityLine("gone"); ok {
+		t.Fatal("fresh Host restored removed authority")
+	}
+	if !fresh.Lifecycle().Deletions.CommittedSnapshot("gone") {
+		t.Fatal("fresh Host lost reservation")
+	}
+	if err := fresh.Publisher().NoLiveWorkspaceLease(ctx, "gone"); err != nil {
+		t.Fatalf("Publisher did not reconstruct committed tombstone: %v", err)
+	}
+	for _, id := range []string{"gone", "live"} {
+		if _, ok := fresh.Lifecycle().Volumes.GetVolume(id); !ok {
+			t.Fatalf("tail %s missing before reconcile", id)
+		}
+		if _, ok := fresh.Lifecycle().Placements.GetPlacement(id); !ok {
+			t.Fatalf("placement %s missing before reconcile", id)
+		}
+		if _, ok, err := fresh.Lifecycle().WorkspaceBindings.Get(id); err != nil || !ok {
+			t.Fatalf("binding %s missing before reconcile: %v", id, err)
+		}
+	}
+	conn, err := grpc.NewClient(fresh.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	lc := control.NewLifecycleServiceClient(conn)
+	ws := control.NewWorkspaceServiceClient(conn)
+	assertExcluded := func() {
+		t.Helper()
+		if _, err := lc.CreateVolume(ctx, &control.CreateVolumeRequest{VolumeId: "gone", SizeBytes: 1 << 20, ReplicationFactor: 1}); status.Code(err) != codes.FailedPrecondition {
+			t.Fatalf("recreate admitted after restart: %v", err)
+		}
+		if _, err := ws.RenewWorkspaceLease(ctx, &control.WorkspaceIdentity{VolumeId: "gone", ReplicaId: "r1", Epoch: 1, ServerId: "node-a"}); err == nil {
+			t.Fatal("regrant admitted after restart")
+		}
+	}
+	assertExcluded()
+	for i := 0; i < 2; i++ {
+		if err := fresh.ReconcileDeletedSpecVolumes(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, ok := fresh.Lifecycle().Volumes.GetVolume("gone"); ok {
+		t.Fatal("record tail not retired")
+	}
+	if _, ok := fresh.Lifecycle().Placements.GetPlacement("gone"); ok {
+		t.Fatal("placement tail not retired")
+	}
+	if _, ok, err := fresh.Lifecycle().WorkspaceBindings.Get("gone"); ok || err != nil {
+		t.Fatalf("binding tail: %t %v", ok, err)
+	}
+	assertExcluded()
+	if !fresh.Lifecycle().Deletions.CommittedSnapshot("gone") {
+		t.Fatal("reconcile removed tombstone")
+	}
+	gotRecord, ok := fresh.Lifecycle().Volumes.GetVolume("live")
+	if !ok || !reflect.DeepEqual(gotRecord, liveRecord) {
+		t.Fatal("unrelated volume record changed")
+	}
+	gotBinding, ok, err := fresh.Lifecycle().WorkspaceBindings.Get("live")
+	if err != nil || !ok || !reflect.DeepEqual(gotBinding, liveBinding) {
+		t.Fatal("unrelated binding changed")
+	}
+	gotLine, ok := fresh.Publisher().VolumeAuthorityLine("live")
+	if !ok || !reflect.DeepEqual(gotLine, liveLine) {
+		t.Fatal("unrelated authority changed")
+	}
+	if !slices.Contains(fresh.volumesServedBy("node-a"), "live") {
+		t.Fatal("unrelated live work disappeared from host census")
 	}
 }

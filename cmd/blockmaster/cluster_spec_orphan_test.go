@@ -2,6 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -98,5 +103,73 @@ func TestClusterSpecCleanupKeepsRecordsBindingsAuthorityAndSeed(t *testing.T) {
 	}
 	if !h.Lifecycle().Deletions.CommittedSnapshot("reserved") {
 		t.Fatal("committed tombstone lost")
+	}
+}
+
+// The subprocess executes run(): it loads both actual files, imports, prunes,
+// and reaches ready before we reopen the persisted placement store.
+func TestClusterSpecStartupPrunesParsedSpecAndSeedUnion(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux daemon signals and lifecycle directory fsync")
+	}
+	for _, mode := range []string{"spec-and-seed", "empty-spec", "no-spec"} {
+		t.Run(mode, func(t *testing.T) {
+			root := t.TempDir()
+			dir := filepath.Join(root, "lifecycle", "placements")
+			store, err := lifecycle.OpenPlacementIntentStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			intent := func(id string) lifecycle.PlacementIntent {
+				return lifecycle.PlacementIntent{VolumeID: id, DesiredRF: 1, Slots: []lifecycle.PlacementSlotIntent{{ServerID: "s1", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}
+			}
+			if _, err := store.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "unused", DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: "unused", ServerID: "s1", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
+				t.Fatal(err)
+			}
+			spec := filepath.Join(root, "spec.yaml")
+			text := "nodes:\n  - server_id: s1\n    data_addr: 127.0.0.1:9201\n    ctrl_addr: 127.0.0.1:9202\nvolumes: []\n"
+			if mode == "spec-and-seed" {
+				text = strings.Replace(text, "volumes: []", "volumes:\n  - id: spec\n    replication_factor: 1\n    placements:\n      - server_id: s1\n        replica_id: r1", 1)
+			}
+			if err := os.WriteFile(spec, []byte(text), 0600); err != nil {
+				t.Fatal(err)
+			}
+			extra := []string{"--lifecycle-product-loop-interval", "0"}
+			if mode == "spec-and-seed" {
+				seed := filepath.Join(root, "seed.json")
+				raw, err := json.Marshal([]lifecycle.PlacementIntent{intent("seed")})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(seed, raw, 0600); err != nil {
+					t.Fatal(err)
+				}
+				extra = append(extra, "--lifecycle-placement-seed", seed)
+			}
+			if mode == "no-spec" {
+				topo := filepath.Join(root, "topology.yaml")
+				if err := os.WriteFile(topo, []byte("volumes:\n  - volume_id: other\n    slots:\n      - replica_id: r1\n        server_id: s1\n"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				extra = append(extra, "--cluster-spec", "", "--topology", topo)
+			}
+			daemon := startClusterImportCLI(t, root, spec, extra...)
+			daemon.stop()
+			reloaded, err := lifecycle.OpenPlacementIntentStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, kept := reloaded.GetPlacement("unused")
+			if kept != (mode == "no-spec") {
+				t.Fatalf("unused placement kept=%t mode=%s", kept, mode)
+			}
+			if mode == "spec-and-seed" {
+				for _, id := range []string{"spec", "seed"} {
+					if _, ok := reloaded.GetPlacement(id); !ok {
+						t.Fatalf("parsed %s was pruned", id)
+					}
+				}
+			}
+		})
 	}
 }

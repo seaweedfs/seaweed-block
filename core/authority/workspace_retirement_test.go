@@ -3,6 +3,8 @@ package authority
 import (
 	"context"
 	"errors"
+	"os"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -82,5 +84,61 @@ func TestFileAuthorityRetirementSurvivesReloadAndKeepsOtherRecords(t *testing.T)
 	got, err := s.Load()
 	if err != nil || len(got) != 1 || got[0].VolumeID != "kept" || got[0].Epoch != kept.Epoch || got[0].WriteSeq != kept.WriteSeq {
 		t.Fatalf("reload after retire: %+v %v", got, err)
+	}
+}
+
+// The real unlink succeeds, but its durability acknowledgement is lost.
+// Publisher must keep the published line until the idempotent retry settles.
+type unlinkThenErrorStore struct {
+	*FileAuthorityStore
+	uncertain bool
+}
+
+func (s *unlinkThenErrorStore) RetireDeletedVolume(id string) error {
+	if s.uncertain {
+		if err := os.Remove(s.volumePath(id)); err != nil {
+			return err
+		}
+		return errors.New("injected directory-sync acknowledgement lost after unlink")
+	}
+	return s.FileAuthorityStore.RetireDeletedVolume(id)
+}
+func TestRetirementUncertainAfterRealUnlinkKeepsLineUntilRetry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux directory fsync durability witness")
+	}
+	disk, _ := newTempStore(t)
+	store := &unlinkThenErrorStore{FileAuthorityStore: disk, uncertain: true}
+	clock := newTestClock()
+	p := newLeasePublisher(t, store, 30*time.Second, clock)
+	if err := p.apply(AssignmentAsk{VolumeID: "gone", ReplicaID: "r1", DataAddr: "127.0.0.1:9011", CtrlAddr: "127.0.0.1:9012", Intent: IntentBind}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.ReserveWorkspaceDeletion(context.Background(), "gone", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.RetireDeletedWorkspace(context.Background(), "gone"); err == nil {
+		t.Fatal("lost acknowledgement hidden")
+	}
+	if _, err := os.Stat(disk.volumePath("gone")); !os.IsNotExist(err) {
+		t.Fatalf("real unlink did not occur: %v", err)
+	}
+	if _, ok := p.VolumeAuthorityLine("gone"); !ok {
+		t.Fatal("uncertain unlink discarded in-memory line")
+	}
+	assertLeaseViewMatches(t, p, "uncertain unlink")
+	if !p.deleteReserved["gone"] {
+		t.Fatal("uncertainty lost tombstone")
+	}
+	store.uncertain = false
+	if err := p.RetireDeletedWorkspace(context.Background(), "gone"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.VolumeAuthorityLine("gone"); ok {
+		t.Fatal("retry did not finish retirement")
+	}
+	assertLeaseViewMatches(t, p, "settled unlink")
+	if err := p.apply(AssignmentAsk{VolumeID: "gone", ReplicaID: "r1", DataAddr: "127.0.0.1:9011", CtrlAddr: "127.0.0.1:9012", Intent: IntentBind}); err == nil {
+		t.Fatal("retry lost permanent exclusion")
 	}
 }
