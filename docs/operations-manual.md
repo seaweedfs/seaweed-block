@@ -1,10 +1,19 @@
 # Operations manual (v1.1.x, standalone walstore-chunk volumes)
 
-This manual takes one host from nothing to a serving volume, and through snapshots, restore, stop, upgrade and
-monitoring, with systemd. Every step gives the command to run. Links are for background only; you should not need
-them to finish a step. The examples use one host with everything on loopback; the addresses to change for several
-hosts are named where they appear. For the Kubernetes alpha line, see the
-[Kubernetes quick start](quickstart-kubernetes.md).
+This manual takes one host from nothing to a serving volume. It then covers snapshots, restore, stop, delete,
+upgrade and monitoring, all with systemd. Every step gives the command to run. Links are for background only; you
+should not need them to finish a step.
+
+The examples use one host, with everything on loopback. Where an address must change for several hosts, the step
+says so. For the Kubernetes alpha line, see the [Kubernetes quick start](quickstart-kubernetes.md).
+
+**Two conventions:**
+
+- **Absolute paths under sudo.** Every command run with `sudo` names its binary by absolute path
+  (`sudo /usr/local/bin/sw-block ...`). On RHEL and its rebuilds, sudo's `secure_path` does not include
+  `/usr/local/bin`, so `sudo sw-block` answers `command not found`. Commands without sudo use the short name.
+- **Device names.** `/dev/<device>` stands for a device name you read from `lsblk` on your host. Never copy a device
+  name from an example.
 
 Contents:
 
@@ -14,74 +23,125 @@ Contents:
 3. [Create and attach a volume](#3-create-and-attach-a-volume)
 4. [Stop a volume](#4-stop-a-volume)
 5. [Snapshots, restore and verification](#5-snapshots-restore-and-verification)
-6. [Upgrade and finalize the v1.1 format](#6-upgrade-and-finalize-the-v11-format)
-7. [Isolation: one I/O share per process](#7-isolation-one-io-share-per-process)
-8. [Monitoring](#8-monitoring)
-9. [Typed errors and what to do](#9-typed-errors-and-what-to-do)
-10. [Known limitations](#10-known-limitations)
+6. [Delete a volume](#6-delete-a-volume)
+7. [Upgrade and finalize the v1.1 format](#7-upgrade-and-finalize-the-v11-format)
+8. [Isolation: one I/O share per process](#8-isolation-one-io-share-per-process)
+9. [Monitoring](#9-monitoring)
+10. [Typed errors and what to do](#10-typed-errors-and-what-to-do)
+11. [Known limitations](#11-known-limitations)
 
 ## 0. Prerequisites
 
-- **Linux with systemd and NVMe/TCP.** Ubuntu 24.04 is tested. Load the initiator and keep the clocks in sync:
+This manual has been run end to end on Ubuntu 24.04 and on AlmaLinux 9 with SELinux enforcing. You need Linux with
+systemd and root access.
 
-  ```sh
-  sudo apt-get install -y nvme-cli chrony
-  sudo modprobe nvme_tcp
-  ```
+1. **Packages.** You need the guest initiator, synced clocks, git and curl:
 
-  Lease safety needs bounded clock skew between hosts. chrony's default `makestep 1 3` is fine
-  ([clock safety](operator-guide.md#clock-safety-requirement)).
-- **A SeaweedFS 4.53 cluster with exactly one filer.** A volume keeps its chunks in SeaweedFS through the filer's gRPC
-  port (18888 by default). One master and one filer are required; a second filer is refused. For a single-host trial:
+   ```sh
+   # Ubuntu / Debian
+   sudo apt-get install -y nvme-cli chrony git curl         # iSCSI guests: also open-iscsi
+   # RHEL 9 / AlmaLinux 9 / Rocky 9
+   sudo dnf install -y nvme-cli chrony git curl tar         # iSCSI guests: also iscsi-initiator-utils
+   sudo modprobe nvme_tcp
+   ```
 
-  ```sh
-  # weed 4.53 from https://github.com/seaweedfs/seaweedfs/releases ; data on a disk with room for the chunks
-  sudo systemd-run --unit=seaweedfs weed server -dir=/data/weed -ip=127.0.0.1 -filer \
-    -volume.max=200 -master.volumeSizeLimitMB=1024
-  ```
+   Lease safety needs bounded clock skew between hosts. chrony's default `makestep 1 3` is fine
+   ([clock safety](operator-guide.md#clock-safety-requirement)).
 
-  The filer's gRPC address is then `127.0.0.1:18888`; this manual writes it as `FILER`.
-- **A disk for the volume's local data.** Each volume keeps its WAL and local copy under
-  `/var/lib/sw-block-volume/<volume>` (on the root disk by default; `--durable-root` moves it). Size the host with
-  [size a host](operator-guide.md#size-a-host).
+2. **A SeaweedFS 4.53 cluster with exactly one filer.** A volume keeps its chunks in SeaweedFS, through the filer's
+   gRPC port (18888 by default). You need one master and one filer; a second filer is refused. For a single-host
+   trial, install `weed` and run it as a systemd unit:
+
+   ```sh
+   curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/4.53/linux_amd64.tar.gz
+   tar -xzf linux_amd64.tar.gz                       # extracts ./weed
+   sudo install -m 0755 weed /usr/local/bin/weed
+   sudo mkdir -p /data/weed                          # SeaweedFS data: put it on a disk with room for the chunks
+   sudo tee /etc/systemd/system/seaweedfs.service >/dev/null <<'EOF'
+   [Unit]
+   Description=SeaweedFS (single host)
+   After=network-online.target
+   [Service]
+   ExecStart=/usr/local/bin/weed server -dir=/data/weed -ip=127.0.0.1 -filer -volume.max=200 -master.volumeSizeLimitMB=1024
+   Restart=on-failure
+   [Install]
+   WantedBy=multi-user.target
+   EOF
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now seaweedfs
+   sleep 10; ss -ltn | grep -c -E ':(9333|8888|18888) '   # 3: master, filer HTTP, filer gRPC
+   ```
+
+   `linux_amd64.tar.gz` is the plain build; the `_full` and `_large_disk` variants also work. The filer's gRPC
+   address is then `127.0.0.1:18888`.
+
+3. **A disk for the volume's local data.** Each volume keeps its WAL and local copy under
+   `/var/lib/sw-block-volume/<volume>`. That is on the root disk by default; `--durable-root` moves it. To size the
+   host, see [size a host](operator-guide.md#size-a-host).
+
+4. **Several hosts only.** Open these ports in the firewall (for example
+   `sudo firewall-cmd --permanent --add-port=9180/tcp && sudo firewall-cmd --reload`):
+   - **blockmaster host:** 9180, for the holders and the CLI.
+   - **SeaweedFS host(s):** 9333 and 19333 (master), 8888 and 18888 (filer), 8080 and 18080 (volume servers), for
+     the holders.
+   - **Each volume host:** the guest port (4420 NVMe/TCP, or 3260 iSCSI) for its guests.
+
+   A single host needs none of this: everything is on loopback.
 
 ## 1. Install the binaries and units
 
-**Get the binaries** `blockmaster`, `blockvolume` and `sw-block`, all three from one release (`TAG`, for example
-`v1.1.0`). The GitHub release has no binary files: copy them out of the release image, or build them.
+1. **Get the repository at the release tag, then the binaries.** The repository holds the units in `deploy/`. The
+   binaries are `blockmaster`, `blockvolume` and `sw-block`, all three from the same release. `TAG` is the release,
+   for example `v1.1.0`. Download the release tarball and check it:
 
-```sh
-# from the image (the release page gives its digest)
-docker create --name swb-extract ghcr.io/seaweedfs/seaweed-block:TAG
-for b in blockmaster blockvolume sw-block; do docker cp swb-extract:/usr/local/bin/$b .; done
-docker rm swb-extract
+   ```sh
+   TAG=v1.1.0
+   git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block
+   curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
+   curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
+   sha256sum -c --ignore-missing SHA256SUMS     # sw-block-<TAG>-linux-amd64.tar.gz: OK
+   tar -xzf sw-block-$TAG-linux-amd64.tar.gz --strip-components=1
+   sha256sum -c SHA256SUMS                      # all four: OK
 
-# or build from the tag with the Go version in go.mod (1.25)
-git clone --branch TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block
-for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
+   ./blockvolume --version      # revision=<commit>
+   git rev-parse HEAD           # the same commit (v1.1.0 is ff6b0b1bb481d22ee2abc9206bf1ef19938787f5)
+   ```
 
-./blockvolume --version
-```
+   There are two alternatives to the tarball:
+   - **The release image.** It needs Docker or Podman (`docker.io` on Ubuntu; `podman podman-docker` on RHEL):
 
-**Install them with the shipped units**, from the repository's `deploy/` directory at the same tag:
+     ```sh
+     sudo docker create --name swb-extract ghcr.io/seaweedfs/seaweed-block:$TAG
+     for b in blockmaster blockvolume sw-block; do sudo docker cp swb-extract:/usr/local/bin/$b .; done
+     sudo docker rm swb-extract
+     ```
 
-```sh
-sudo useradd --system --no-create-home --shell /usr/sbin/nologin sw-block
-sudo install -m 0755 blockmaster blockvolume sw-block /usr/local/bin/
-sudo install -d -m 0750 -g sw-block /etc/sw-block
-sudo install -m 0640 -g sw-block deploy/config/*.env /etc/sw-block/
-sudo install -m 0644 deploy/systemd/*.service /etc/systemd/system/
-sudo install -m 0644 deploy/systemd/sw-block.tmpfiles.conf /etc/tmpfiles.d/sw-block.conf
-sudo systemd-tmpfiles --create /etc/tmpfiles.d/sw-block.conf    # /run/sw-block/locks; blockvolume needs it
-sudo systemctl daemon-reload
-```
+   - **A build.** Use the Go version named in `go.mod` (1.25):
+     `for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done`.
 
-Do **not** enable `sw-blockvolume.service`: it is the single-volume example for the `--topology` setup, which cannot
+2. **Install them with the shipped units**, from the same directory:
+
+   ```sh
+   sudo useradd --system --no-create-home --shell /usr/sbin/nologin sw-block
+   sudo install -m 0755 blockmaster blockvolume sw-block /usr/local/bin/
+   sudo install -d -m 0750 -g sw-block /etc/sw-block
+   sudo install -m 0640 -g sw-block deploy/config/*.env /etc/sw-block/
+   sudo install -m 0644 deploy/systemd/*.service /etc/systemd/system/
+   sudo install -m 0644 deploy/systemd/sw-block.tmpfiles.conf /etc/tmpfiles.d/sw-block.conf
+   sudo systemd-tmpfiles --create /etc/tmpfiles.d/sw-block.conf    # /run/sw-block/locks; blockvolume needs it
+   sudo systemctl daemon-reload
+   ```
+
+   The units run `/usr/local/bin/blockmaster` and `/usr/local/bin/blockvolume`, so keep that path. Use
+   `install`, not `mv`: with SELinux, a file moved from a home directory keeps its home label and systemd may refuse
+   to run it.
+
+Do **not** enable `sw-blockvolume.service`. It is the single-volume example for the `--topology` setup, which cannot
 serve a walstore-chunk volume. This manual runs each volume as the template unit `sw-blockvolume@<volume>.service`,
 which `sw-block volume start` creates (section 3). `sw-blockmaster.service` is enabled in section 2.
 
-**Upgrade order** (also for later upgrades, section 6): the `sw-block` CLI first, then `blockmaster`, then each
-`blockvolume`. A CLI works with holders of its own version and of one version older; an older CLI against a newer
+**Upgrade order** (for later upgrades too, see section 7): the `sw-block` CLI first, then `blockmaster`, then each
+`blockvolume`. A CLI works with holders of its own version and of one version older. An older CLI against a newer
 holder is not supported. (The v1.0.2 notes' "CLI last" applied to upgrades within v1.0.x.)
 
 **Authentication.** For production, set up mutual TLS for the control API ([authenticate the control
@@ -89,8 +149,8 @@ API](operator-guide.md#authenticate-the-control-api)). The examples here run on 
 
 ## 2. Cluster spec and blockmaster
 
-blockmaster needs a cluster spec (the nodes, and each volume with its size and home placement) and a lifecycle store.
-The volume record comes from the cluster spec: there is no command that creates a volume.
+blockmaster needs two things: a cluster spec and a lifecycle store. The cluster spec lists the nodes, and each volume
+with its size and home placement. A volume's record comes from the cluster spec: no command creates a volume.
 
 1. **Write `/etc/sw-block/cluster-spec.yaml`:**
 
@@ -112,8 +172,9 @@ The volume record comes from the cluster spec: there is no command that creates 
    sudo chgrp sw-block /etc/sw-block/cluster-spec.yaml && sudo chmod 0640 /etc/sw-block/cluster-spec.yaml
    ```
 
-2. **Set these lines in `/etc/sw-block/blockmaster.env`** (the shipped unit turns them into flags; `--topology` and
-   `--cluster-spec` together stop blockmaster, so the topology line stays empty):
+2. **Replace these four lines in `/etc/sw-block/blockmaster.env`.** The shipped file sets the first and third lines
+   differently, so replace them rather than adding new ones. The shipped unit turns these lines into flags.
+   `--topology` and `--cluster-spec` together stop blockmaster, so the topology line must be empty:
 
    ```sh
    SWB_MASTER_TOPOLOGY=
@@ -122,8 +183,19 @@ The volume record comes from the cluster spec: there is no command that creates 
    SWB_MASTER_EXTRA_ARGS=--cluster-spec /etc/sw-block/cluster-spec.yaml --lifecycle-store /var/lib/sw-block-master/lifecycle --chunk-filer 127.0.0.1:18888 --chunk-path /swblock/chunks
    ```
 
-   The lifecycle store must be under `/var/lib/sw-block-master` (the unit's state directory). Any other path is
-   read-only under the unit, and blockmaster restarts in a loop with `read-only file system`.
+   For example:
+
+   ```sh
+   sudo sed -i -e 's|^SWB_MASTER_TOPOLOGY=.*|SWB_MASTER_TOPOLOGY=|' \
+     -e 's|^SWB_MASTER_EXPECTED_SLOTS=.*|SWB_MASTER_EXPECTED_SLOTS=1|' \
+     -e 's|^SWB_MASTER_WORKSPACE_RPC=.*|SWB_MASTER_WORKSPACE_RPC=true|' \
+     -e 's|^SWB_MASTER_EXTRA_ARGS=.*|SWB_MASTER_EXTRA_ARGS=--cluster-spec /etc/sw-block/cluster-spec.yaml --lifecycle-store /var/lib/sw-block-master/lifecycle --chunk-filer 127.0.0.1:18888 --chunk-path /swblock/chunks|' \
+     /etc/sw-block/blockmaster.env
+   grep -E '^SWB_MASTER_(TOPOLOGY|EXPECTED_SLOTS|WORKSPACE_RPC|EXTRA_ARGS)=' /etc/sw-block/blockmaster.env
+   ```
+
+   The lifecycle store must be under `/var/lib/sw-block-master`, the unit's state directory. Any other path is
+   read-only under the unit, and blockmaster then restarts in a loop with `read-only file system`.
 
 3. **Start it and check:**
 
@@ -134,77 +206,123 @@ The volume record comes from the cluster spec: there is no command that creates 
    sw-block ops workspace show --master 127.0.0.1:9180 --volume v1    # exit 0
    ```
 
-blockmaster reads the cluster spec only at start: after editing it, `sudo systemctl restart sw-blockmaster`. Serving
-volumes keep serving across that restart.
+blockmaster reads the cluster spec only when it starts. After editing the spec, run
+`sudo systemctl restart sw-blockmaster`. Serving volumes keep serving across that restart.
 
 ## 3. Create and attach a volume
 
-1. **Add the volume to the cluster spec** with its `size_bytes`, restart blockmaster (section 2), and check it with
+1. **Add the volume to the cluster spec** with its `size_bytes`, and restart blockmaster (section 2). Check it with
    `sw-block ops workspace show --master 127.0.0.1:9180 --volume <volume>` (exit 0).
-2. **Start it** (root; `--size` must equal the spec's `size_bytes`):
+2. **Start it.** It needs root, and `--size` must equal the spec's `size_bytes`:
 
    ```sh
-   sudo sw-block volume start v1 --server-id s1 --replica-id r1 \
+   sudo /usr/local/bin/sw-block volume start v1 --server-id s1 --replica-id r1 \
      --data-addr 127.0.0.1:9201 --ctrl-addr 127.0.0.1:9202 --status-addr 127.0.0.1:9203 \
      --size 4GiB --nvme-listen 127.0.0.1:4420 --chunk-filer 127.0.0.1:18888
    ```
 
-   It writes `/etc/sw-block/volumes/v1.env`, starts `sw-blockvolume@v1.service`, waits until the volume is Healthy
-   (default 2 minutes) and prints the `nvme connect` command. Running it again is safe.
-3. **Attach the guest** with the printed command, then use the device:
+   For an **iSCSI** guest, add `--iscsi-listen 127.0.0.1:3260 --iqn iqn.2026-12.io.seaweedfs:v1`.
+   `--nvme-listen` stays required: the volume serves both protocols.
+
+   The command does four things:
+   - writes `/etc/sw-block/volumes/v1.env`;
+   - starts `sw-blockvolume@v1.service`;
+   - waits until the volume is Healthy (2 minutes by default);
+   - prints the attach command.
+
+   Running it again with the same flags answers `unchanged`. Different flags are refused
+   (`exists with other settings ... pass --replace`).
+
+3. **Attach the guest.** For NVMe/TCP, use the command the start printed:
 
    ```sh
-   sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n <the NQN the start printed>
-   lsblk                                     # the new nvme device, model "SeaweedFS V3 BlockVol"
+   sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n nqn.2026-05.io.seaweedfs:v1
+   lsblk -o NAME,SIZE,MODEL                  # the new 4G device, model "SeaweedFS V3 BlockVol"
+   ```
+
+   For iSCSI:
+
+   ```sh
+   sudo iscsiadm -m discovery -t sendtargets -p 127.0.0.1:3260
+   sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 127.0.0.1:3260 --login
+   lsblk -o NAME,SIZE,VENDOR,MODEL           # the new 4G sd device, vendor "SeaweedF", model "BlockVol"
+   ```
+
+4. **Make a filesystem and mount it.** Run `mkfs` only the first time: it erases the volume.
+
+   ```sh
+   sudo mkfs.xfs /dev/<device>               # or mkfs.ext4
+   sudo mkdir -p /mnt/v1 && sudo mount /dev/<device> /mnt/v1
    ```
 
 Sizes and start time:
 
-- New volumes can be up to 1 TiB (1,099,511,627,776 bytes) once the cluster is at format level 1. New clusters start
-  there; an upgraded cluster gets there with the finalize (section 6). Before that, a volume above 256 GiB in the
-  cluster spec is **not registered**: blockmaster logs `size_requires_format_level_1 ... finalize the v1.1 format`
-  and keeps running without it. Check blockmaster's log after adding a large volume. (`sw-block ops volume create`
-  answers the same refusal with exit 78.)
-- Start time grows with size: attach about 1.4 ms per GiB (about 4 s at 1 TiB), a restart after a kill about 1.5 ms
-  per GiB (about 2.1 s at 1 TiB). Both are inside the 30 s startup window.
-- `--recover-timeout` (default 30 s) is a no-progress window, not a total deadline. Each completed recovery step
+- **Size limit.** New volumes can be up to 1 TiB (1,099,511,627,776 bytes) once the cluster is at format level 1.
+  New clusters start there; an upgraded cluster gets there with the finalize (section 7).
+- **Large volumes before the finalize.** A volume above 256 GiB in the cluster spec is **not registered**.
+  blockmaster logs `size_requires_format_level_1 ... finalize the v1.1 format` and keeps running without it. Check
+  blockmaster's log after adding a large volume. (`sw-block ops volume create` answers the same refusal with exit 78.)
+- **Start time.** It grows with size:
+  - attach takes about 1.4 ms per GiB (about 4 s at 1 TiB);
+  - a restart after a kill takes about 1.5 ms per GiB (about 2.1 s at 1 TiB).
+
+  Both are inside the 30 s startup window.
+- **`--recover-timeout`** (default 30 s) is a no-progress window, not a total deadline. Each completed recovery step
   renews it, and it pauses while the volume waits for blockmaster. A full window without progress reports
-  `recovery_stalled` (section 9).
-- One live process per volume per host: a host lock keeps a second process for the same volume out; the
+  `recovery_stalled` (section 10).
+- **One live process per volume per host.** A host lock keeps a second process for the same volume out. The
   assignment and the lease keep two hosts apart.
 
 ## 4. Stop a volume
 
 ```sh
-sudo umount <mount point>
-sudo nvme disconnect -n <NQN>
-sudo sw-block volume stop v1
+sudo umount /mnt/v1
+sudo nvme disconnect -n nqn.2026-05.io.seaweedfs:v1
+#   iSCSI: sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 127.0.0.1:3260 --logout
+sudo /usr/local/bin/sw-block volume stop v1
 ```
 
-The stop refuses with exit 2 while a guest is connected (`guests: 1 guest connection(s) ... disconnect them first`).
-It then takes a cut (so the object store has every write up to now), stops the unit, and ends with
-`recovery point in the object store: the cut at <time>`. The unit stays enabled and starts again at boot;
-`sudo sw-block volume start v1 ...` with the same flags starts it now. Running the stop again on a stopped volume
-answers `not running (inactive): nothing to cut or stop`. When you know no guest uses the volume (a killed VM), add
-`--force`.
+While a guest is connected, the stop refuses with exit 2 (`guests: 1 guest connection(s) ... disconnect them
+first`). Otherwise it:
+
+1. takes a cut, so the object store has every write up to now;
+2. stops the unit;
+3. ends with `recovery point in the object store: the cut at <time>` (exit 0).
+
+The unit stays enabled and starts again at boot. To start it now, run `sudo /usr/local/bin/sw-block volume start v1 ...`
+with the same flags.
+
+Running the stop again on a stopped volume answers `not running (inactive): nothing to cut or stop` (exit 0). When
+you know no guest uses the volume (for example, a killed VM), add `--force`.
+
+**blockmaster and the holders on one host.** A holder that loses blockmaster for about 20 s loses its lease. It
+exits 75 and systemd restarts it 5 s later. Its unit `Wants=` blockmaster, so that restart starts a stopped
+blockmaster again. To keep blockmaster down for maintenance, stop the volumes on that host first.
 
 ## 5. Snapshots, restore and verification
 
-**Take a snapshot** (crash-consistent; there is no guest freeze):
+**Take a snapshot.** Snapshots are crash-consistent; there is no guest freeze.
 
 ```sh
 sw-block ops chunk snapshot --volume v1 --name snapA --status-addr 127.0.0.1:9203 --request-id snapA-1
-# or, through the volume's unit:
-sudo sw-block volume backup v1 --name bk1
 sw-block ops chunk snapshots --volume v1 --master 127.0.0.1:9180 --chunk-filer 127.0.0.1:18888
 ```
 
-A scheduled snapshot also appears (`sched-...`): holders take them by default.
+`sudo /usr/local/bin/sw-block volume backup v1 --name bk1` takes the same kind of snapshot through the volume's unit.
 
-**Restore a snapshot into a new volume.** The source keeps serving.
+- **Scheduled snapshots.** Holders take them by default, so a `sched-...` snapshot also appears.
+- **`chunkCount`.** v1.1.0 does not fill this field of the answer; it is always 0. To count a volume's chunks, run
+  verify (below).
+- **Repeating a request.** The same name with a new request id is refused (`snapshot_exists`, exit 1). The same
+  request id replays the first answer.
 
-1. Add the target to the cluster spec **without `size_bytes`** (an entry with `size_bytes` creates an empty volume and
-   the restore is refused with `target_exists`), and restart blockmaster:
+**Restore a snapshot into a new volume.** The source keeps serving. Use the two steps below.
+(`volume backup` also prints a one-command `sw-block volume restore`. That command needs blockmaster's lifecycle
+product loop, which this setup does not run.)
+
+1. **Add the target to the cluster spec without `size_bytes`**, then restart blockmaster. An entry with
+   `size_bytes` creates an empty volume, and the restore is then refused with `target_exists`. A target missing from
+   the spec is refused with `not_admitted`.
 
    ```yaml
      - id: v2
@@ -214,17 +332,31 @@ A scheduled snapshot also appears (`sched-...`): holders take them by default.
            replica_id: r1
    ```
 
-2. Restore, then start the new volume with the source's size. On the same host it needs its own ports:
+   Add a target only when you are about to restore into it. In v1.1.0, an entry removed again before any restore
+   leaves its placement behind (section 6).
+
+2. **Restore, then start the new volume with the source's size.** On the same host it needs its own ports:
 
    ```sh
    sw-block ops chunk restore --master 127.0.0.1:9180 --source v1 --snapshot snapA --target v2 \
      --chunk-filer 127.0.0.1:18888 --request-id restore-v2
-   sudo sw-block volume start v2 --server-id s1 --replica-id r1 \
+   sudo /usr/local/bin/sw-block volume start v2 --server-id s1 --replica-id r1 \
      --data-addr 127.0.0.1:9211 --ctrl-addr 127.0.0.1:9212 --status-addr 127.0.0.1:9213 \
      --size 4GiB --nvme-listen 127.0.0.1:4421 --chunk-filer 127.0.0.1:18888
    ```
 
-   Connect it with the `nvme connect` command it prints. The data is the snapshot's.
+   For iSCSI, add `--iscsi-listen 127.0.0.1:3261 --iqn iqn.2026-12.io.seaweedfs:v2`.
+
+3. **Attach it** as in section 3, but do **not** run `mkfs`: the data is the snapshot's.
+   - **XFS next to its source.** The restored filesystem has its source's UUID, so mount it with
+     `sudo mount -o nouuid /dev/<device> /mnt/v2`.
+   - **SELinux and iSCSI.** `iscsid` may connect only to ports labeled `iscsi_port_t` (3260 by default). Label the
+     new port before logging in:
+
+     ```sh
+     sudo dnf install -y policycoreutils-python-utils
+     sudo semanage port -a -t iscsi_port_t -p tcp 3261
+     ```
 
 **Verify a store** read-only:
 
@@ -233,185 +365,344 @@ sw-block ops chunk verify --master 127.0.0.1:9180 --volume v1 --chunk-filer 127.
 sw-block ops chunk verify --master 127.0.0.1:9180 --volume v1 --chunk-filer 127.0.0.1:18888 --depth data --timeout 10m
 ```
 
-`--depth data` needs `--timeout`. `--timeout` is a no-progress window (each completed read renews it); `--deadline`
-optionally bounds the whole pass. Exit codes: 0 clean, 3 completed with findings, 1 could not complete (the answer
-says why), 2 usage.
+- **Exit codes:** 0 clean; 3 completed with findings; 1 could not complete (the answer says why); 2 usage.
+- **`--depth data`** needs `--timeout`.
+- **`--timeout` and `--deadline`.** `--timeout` is a no-progress window: each completed read renews it.
+  `--deadline` optionally bounds the whole pass.
+- **ORPHAN findings.** `--orphans` can exit 3 with `ORPHAN` findings ("no reachable root names it") on a healthy
+  volume. These are objects of superseded cuts that the next cleaning pass removes (hourly by default). They are a
+  report only: no action is needed.
 
-**Space.** A snapshot deleted with `ops chunk snapshot-delete` is cleaned at the next maintenance pass
-(`--chunk-maintenance-interval`, default 1 h), and the disk space returns when SeaweedFS vacuums its volumes. Never
-run SeaweedFS `volume.fsck` with its delete flags on a cluster holding chunk volumes.
+**Space.** A deleted snapshot is cleaned at the next maintenance pass (`--chunk-maintenance-interval`, default 1 h).
+The disk space returns when SeaweedFS vacuums its volumes. Never run SeaweedFS `volume.fsck` with its delete flags on a
+cluster holding chunk volumes.
 
-## 6. Upgrade and finalize the v1.1 format
+**Delete a snapshot.** Give each delete its own request id:
 
-An upgraded cluster keeps writing the v1.0 format until you finalize; until then you can go back.
+```sh
+sw-block ops chunk snapshot-delete --master 127.0.0.1:9180 --volume v1 --chunk-filer 127.0.0.1:18888 \
+  --name snapA --request-id delete-snapA-1
+```
 
-1. **The CLI first:** install the new `sw-block`. It works against the old blockmaster and holders, except
-   `sw-block cluster format-level` and `finalize-format`, which answer `Unimplemented` (exit 1) until blockmaster is
-   v1.1.
-2. **blockmaster:** replace `/usr/local/bin/blockmaster`, then `sudo systemctl restart sw-blockmaster`. Its log says
-   `format level 0`. Volumes keep serving.
-3. **Each holder:** replace `/usr/local/bin/blockvolume`, then `sudo systemctl restart sw-blockvolume@<volume>`. A
-   connected guest can stay connected: the volume is back in about a second, with its data.
-   **Going back** before the finalize: put the v1.0.x binaries back and restart the same way.
-4. **Finalize** once every holder runs v1.1:
+A snapshot that a restored volume depends on cannot be deleted until that volume is deleted (section 6).
+
+## 6. Delete a volume
+
+A deleted name is never created again. To delete the restored volume `v2`:
+
+1. **Unmount and disconnect its guest** (section 4). Then seal the volume. The answer prints its `headEpoch` (E) and
+   `sealed HEAD generation: G`:
+
+   ```sh
+   sw-block ops chunk detach --plain --volume v2 --status-addr 127.0.0.1:9213 --timeout 120s
+   ```
+
+2. **Revoke its lease and wait for the holder's acknowledgement.** Do not stop the holder yourself: it acknowledges
+   and exits 0 on its own. Repeat `show` until it prints `lease state: revoking` and `recorded ACK: r1@E HEAD
+   generation G`. Then disable the unit so that it does not start at boot:
+
+   ```sh
+   sw-block ops workspace revoke --master 127.0.0.1:9180 --volume v2 --replica r1 --epoch E --sealed-gen G
+   sw-block ops workspace show --master 127.0.0.1:9180 --volume v2
+   sudo systemctl disable sw-blockvolume@v2
+   ```
+
+3. **Delete it** once its lease horizon has passed (about 60 s):
+
+   ```sh
+   sw-block ops chunk volume-delete --master 127.0.0.1:9180 --volume v2 --chunk-filer 127.0.0.1:18888 \
+     --request-id delete-v2
+   ```
+
+   - It answers `{"volume":"v2-<id8>","state":"deleted"}`.
+   - Before the horizon it answers `not_admitted ... live until <time>` and deletes nothing. Run the same command,
+     with the same request id, after that time.
+   - The delete removes the store and blockmaster's placement of the volume.
+
+4. **Remove the volume from the cluster spec**, restart blockmaster, and remove the settings file:
+
+   ```sh
+   sudo rm /etc/sw-block/volumes/v2.env
+   ```
+
+5. **(v1.1.0) Remove the leftover list pages** (section 11). The `v2-<id8>` value is the directory from the delete's
+   answer:
+
+   ```sh
+   curl -X DELETE 'http://127.0.0.1:8888/swblock/chunks/v2-<id8>/lists/?recursive=true'
+   ```
+
+**Back out a restore target you never restored into.** In v1.1.0 you cannot remove such an entry cleanly. If you
+remove it from the spec, blockmaster keeps its placement: cluster status stays `degraded` for it, and
+`volume-delete` answers `volume_not_found`. Leave the entry in the spec, or restore into it.
+
+## 7. Upgrade and finalize the v1.1 format
+
+This section starts from a v1.0.x cluster installed as in sections 1 and 2, with the v1.0.x tag. Get the new
+release as in section 1, step 1, and run the commands below from that directory. After the upgrade, the cluster keeps
+writing the v1.0 format until you finalize. Until then you can go back.
+
+1. **The CLI first.** Install the new `sw-block`:
+
+   ```sh
+   sudo install -m 0755 sw-block /usr/local/bin/
+   ```
+
+   It works against the old blockmaster and holders, with two exceptions: `sw-block cluster format-level` and
+   `finalize-format` answer `Unimplemented` (exit 1) until blockmaster is v1.1.
+
+2. **The units.** Install the new tag's unit files, but not its `.env` files: those hold your settings. (The v1.1
+   template unit adds `MemoryMax=2G`.)
+
+   ```sh
+   sudo install -m 0644 deploy/systemd/*.service /etc/systemd/system/
+   sudo systemctl daemon-reload
+   ```
+
+3. **blockmaster.** Install the new binary, restart, and check the level:
+
+   ```sh
+   sudo install -m 0755 blockmaster /usr/local/bin/
+   sudo systemctl restart sw-blockmaster
+   sw-block cluster format-level --master 127.0.0.1:9180      # format level 0
+   ```
+
+   Volumes keep serving.
+
+4. **Each holder.** Install the new binary once per host, then restart each volume on that host:
+
+   ```sh
+   sudo install -m 0755 blockvolume /usr/local/bin/
+   sudo systemctl restart sw-blockvolume@<volume>
+   ```
+
+   A connected guest can stay connected: the volume is back in about a second, with its data.
+
+   **Going back** before the finalize: reinstall the v1.0.x binaries in reverse order (each holder, then
+   blockmaster), restarting each the same way. The v1.1 CLI can stay.
+
+5. **Finalize** once every holder runs v1.1:
 
    ```sh
    sw-block cluster finalize-format --master 127.0.0.1:9180 --json
    ```
 
-   - Refused (exit 2, `FORMAT_HOSTS_TOO_OLD`) while a holder still runs v1.0.x: it reports format level 0 and is
-     named in `hosts` (for example `"reported":"volume w1 reads level 0"`). Upgrade it, or move its volume, and run
-     the finalize again.
-   - Hosts the master cannot confirm and that do not block are listed in `listed`: a held volume with no report or a
-     stale one, a host with no report, and an old process that holds no volume.
-   - Exit codes: **0** finalized or already finalized; **2** refused; **75** blockmaster unreachable, retry; **1** any
-     other failure (the level is unchanged).
-5. **Restart each holder after the finalize** (`sudo systemctl restart sw-blockvolume@<volume>`). A holder keeps the
-   format level it attached at (its `/status` shows `"FormatLevel":0`) until it restarts. Until then its cuts can fail
-   with `format_level_below_head_version` and snapshots can answer `no_progress ... snapshot stalled` for several
-   minutes.
-6. **Retire** a host that holds nothing and will not come back:
-   `sw-block cluster retire-host --server <id> --confirm <id> --master 127.0.0.1:9180`. It is refused while the host
-   holds a volume (`HOST_HOLDS_WORK`, each volume named).
+   - **Refused** (exit 2, `FORMAT_HOSTS_TOO_OLD`) while a holder still runs v1.0.x. That holder reports format
+     level 0 and is named in `hosts` (for example `"reported":"volume v1 reads level 0"`). Upgrade it, or move its
+     volume, and run the finalize again.
+   - **`listed`** names the hosts the master cannot confirm but that do not block the finalize: a held volume with no
+     report or a stale one, a host with no report, and an old process that holds no volume.
+   - **Exit codes:** **0** finalized or already finalized; **2** refused; **75** blockmaster unreachable, retry; **1**
+     any other failure (the level is unchanged).
+   - **JSON only.** The typed codes (`FORMAT_HOSTS_TOO_OLD`, and `HOST_HOLDS_WORK` below) appear only with `--json`.
+     Plain output says `refused`.
 
-The finalize is **one-way**. Afterwards a v1.0.x blockmaster on the store refuses to start, with
-`corrupt record: envelope version 2 unsupported` and `json: cannot unmarshal number into Go value of type
-master.attestedStores`. A v1.0.x holder gets no volume: it exits 75 (`assignment_timeout`), and cluster status shows
-`binary_too_old` for it (section 8). None of this means damage: do not rebuild anything; start v1.1 again.
+6. **Restart each holder after the finalize** (`sudo systemctl restart sw-blockvolume@<volume>`). A holder keeps the
+   format level it attached at until it restarts: its `/status` shows `"FormatLevel":0`. Until then, its cuts fail
+   with `format_level_below_head_version`, and snapshots answer `no_progress ... snapshot stalled`. After the
+   restart, the same snapshot request id settles within about a minute.
 
-## 7. Isolation: one I/O share per process
+7. **Retire** a host that holds nothing and will not come back:
 
-Give each volume process, blockmaster and the SeaweedFS processes their own I/O share. Each systemd unit is already
-its own cgroup, but the shipped units set no I/O limit and the `io` controller is not enabled by default. Setting a
-property enables it. Use a bandwidth cap on the device that holds the process's data:
+   ```sh
+   sw-block cluster retire-host --server <id> --confirm <id> --master 127.0.0.1:9180 --json
+   ```
+
+   It is refused while the host holds a volume (`HOST_HOLDS_WORK`, each volume named).
+
+The finalize is **one-way**. Afterwards, old binaries refuse the new format:
+
+- **A v1.0.x blockmaster** on the store restarts in a loop, with `corrupt record: envelope version 2 unsupported` and
+  `json: cannot unmarshal number into Go value of type master.attestedStores`.
+- **A v1.0.x holder with its local store** exits 1 on every start, with `storage: invalid superblock: neither
+  descriptor slot is valid (... reserved byte 306 is nonzero ...)`.
+- **A v1.0.x holder without a local store** gets no volume and exits 75 (`assignment_timeout`).
+- **Cluster status** shows `binary_too_old` for either holder (section 9).
+
+None of this means damage: do not rebuild anything. Install v1.1 again. A holder that restarted in a loop has hit its
+unit's start limit, so clear it before you restart:
 
 ```sh
-# the disk holding /var/lib/sw-block-volume (or --durable-root); find it with: df /var/lib/sw-block-volume
-sudo systemctl set-property sw-blockvolume@v1 "IOWriteBandwidthMax=/dev/nvme0n1 400M"
-sudo systemctl set-property sw-blockmaster "IOWriteBandwidthMax=/dev/nvme0n1 100M"
-sudo systemctl set-property seaweedfs "IOWriteBandwidthMax=/dev/nvme0n1 400M"
+sudo systemctl reset-failed sw-blockvolume@<volume>
+sudo systemctl restart sw-blockvolume@<volume>
 ```
 
-The settings apply at once to running units and persist. `IOWeight=` alone gives no isolation on a default Ubuntu
-host: with the `none` I/O scheduler (the default for NVMe and SSDs), weights are not enforced unless BFQ or blk-iocost
-is configured.
+## 8. Isolation: one I/O share per process
 
-Why:
+Give each volume process, blockmaster and SeaweedFS their own I/O share. Each systemd unit is already its own cgroup,
+but the shipped units set no I/O limit. Setting a property enables the `io` controller. Use a write bandwidth cap on
+the disk that holds each process's data. Read the disk from the mount, and never copy a device name:
+
+```sh
+VDISK=$(findmnt -no SOURCE -T /var/lib/sw-block-volume)   # or your --durable-root
+MDISK=$(findmnt -no SOURCE -T /var/lib/sw-block-master)
+WDISK=$(findmnt -no SOURCE -T /data/weed)
+sudo systemctl set-property sw-blockvolume@v1 "IOWriteBandwidthMax=$VDISK 400M"
+sudo systemctl set-property sw-blockmaster "IOWriteBandwidthMax=$MDISK 100M"
+sudo systemctl set-property seaweedfs "IOWriteBandwidthMax=$WDISK 400M"
+systemctl show -p IOWriteBandwidthMax sw-blockvolume@v1 sw-blockmaster seaweedfs
+```
+
+- **When it applies.** The settings apply at once to running units and persist across restarts.
+- **One cap per instance.** Set it for each new volume (`sw-blockvolume@v2`, ...).
+- **A device that does not exist** is accepted silently and caps nothing. Check the `show` output.
+- **`IOWeight=` alone** gives no isolation on a default host. With the `none` I/O scheduler (the default for NVMe and
+  SSDs), weights are not enforced unless BFQ or blk-iocost is configured.
+
+Why each process needs its own share:
 
 - **Per volume.** One cap shared by several volume processes is one queue. One volume's writeback burst can hold
-  another's sync past its 30 s startup window, and that volume reports `recovery_stalled`. Only the WAL fence's zero
-  writes bypass the page cache (on Linux, aligned bytes, where the filesystem accepts O_DIRECT); every other write goes
-  through it, and even direct writes wait in their cgroup's queue.
-- **blockmaster.** A volume's first lease grant and a primary's store attestation are written durably by blockmaster
-  before they are answered. On a master starved of I/O those writes outlast the holder's 2 s request, and the volume
-  serves nothing until they complete. At format level 1, lease renewals do not write.
+  another volume's sync past its 30 s startup window, and that volume then reports `recovery_stalled`. Only the WAL
+  fence's zero writes bypass the page cache, and only on Linux with aligned bytes, where the filesystem accepts
+  O_DIRECT. Every other write goes through the page cache, and even direct writes wait in their cgroup's queue.
+- **blockmaster.** blockmaster writes two things durably before it answers: a volume's first lease grant and a
+  primary's store attestation. On a master starved of I/O, those writes outlast the holder's 2 s request, and the
+  volume serves nothing until they complete. At format level 1, lease renewals do not write.
 - **The filer.** Cuts, snapshots and moves go through it.
 
-## 8. Monitoring
+## 9. Monitoring
 
-- **One command for a start-up failure**, run on the volume's host with its server id and status address:
+**One check command for a start-up failure.** Run it on the volume's host, with the server id, the filer and that
+volume's status address:
 
-  ```sh
-  sw-block shell -master 127.0.0.1:9180 -server-id s1 -status-addr 127.0.0.1:9203 -c "cluster.check"
-  ```
+```sh
+sw-block shell -master 127.0.0.1:9180 -filer 127.0.0.1:18888 -server-id s1 -status-addr 127.0.0.1:9203 \
+  -c "cluster.check"
+```
 
-  Without `-server-id` (it defaults to the hostname) and `-status-addr`, the holder's checks print
-  `not checked here`. Each `FAIL` names its section in [Troubleshooting](troubleshooting.md). Two FAILs are known not
-  to mean a fault in v1.1.0:
-  - `master.lifecycle` fails with `workspace move requires an existing RF1 volume` on a correct cluster-spec setup; its
-    printed cure (`blockmaster runs without --lifecycle-store`) does not apply. Check the setup with
-    `sw-block ops workspace show --master 127.0.0.1:9180 --volume v1` (exit 0) instead.
-  - `volume.cleaning` fails with `no cleaning pass completed since start` for up to `--chunk-maintenance-interval`
-    (1 h) after each holder start.
-- **Cluster status:** `sw-block shell -master 127.0.0.1:9180 -c "cluster.status -o json"` prints every volume and node
-  with its conditions. A volume whose holder runs an old binary has a condition with reason `binary_too_old`, naming
-  the server and the format level it reported.
-- **Holder status** (the `--status-addr` listener, loopback only; every field is in the
-  [status schema](status-schema.md)):
-  - `curl -s 127.0.0.1:9203/status`: health, `FormatLevel`, `NotReadyReason`, `MasterWait`.
-  - `GET /status/recovery-progress`: `CounterProgressAt` (the last completed WAL replay record or synced fence slice
-    only), `LastProgress` (the last progress of any recovery phase), `Stalled`, `AwaitingAuthority`, `FenceBytes`,
-    `ReplayRecords`. An unchanged `CounterProgressAt` alone does not mean a stall.
-  - `GET /status/durable`: `CheckpointPersistence` with the reclaim progress (`ReclaimedBytes`, `FlusherPhase`,
-    `LastExtentWrite`) and the fence counters (`FenceZeroed`, `FenceSkips`).
-  - `GET /status/peers` for replication. (`GET /status/recovery` exists only on a holder started with recovery
-    enabled; on a standalone holder it answers 404.)
-- **Logs:** `journalctl -u sw-blockmaster` and `journalctl -u sw-blockvolume@<volume>`
-  ([logs and verbosity](operator-guide.md#logs-and-verbosity)).
+Each `FAIL` names its section in [Troubleshooting](troubleshooting.md).
 
-## 9. Typed errors and what to do
+- **Missing flags.** Without `-server-id` (it defaults to the hostname) and `-status-addr`, the holder's checks print
+  `not checked here`. Without `-filer`, the filer check prints `not checked here`.
+- **One volume per run.** `-status-addr` takes one volume's address. On a host with several volumes, run the command
+  once per volume and read that volume's lines: the other volumes' holder checks fail with `/status returned HTTP
+  404`.
+- **A stopped volume** fails its holder checks (`host.heartbeat`, `volume.lease`, `volume.frontend`,
+  `volume.chunkstore`, `volume.cut`, `versions.equal`, and others). Some of the printed cures do not apply. Cluster
+  status shows the cluster `blocked` until the volume runs again or is deleted (section 6).
 
-Volume status (`/status`, heartbeats, cluster status):
+Two FAILs do not mean a fault in v1.1.0:
+
+- **`master.lifecycle`** fails with `workspace move requires an existing RF1 volume` on a correct cluster-spec setup.
+  Its printed cure (`blockmaster runs without --lifecycle-store`) does not apply. Check the setup with
+  `sw-block ops workspace show --master 127.0.0.1:9180 --volume v1` (exit 0) instead.
+- **`volume.cleaning`** fails with `no cleaning pass completed since start` for up to `--chunk-maintenance-interval`
+  (1 h) after each holder start.
+
+**Cluster status.** `sw-block shell -master 127.0.0.1:9180 -c "cluster.status -o json"` prints every volume and node,
+with its conditions.
+
+- A volume whose holder runs an old binary has a condition with reason `binary_too_old`. It names the server and the
+  format level that server reported.
+- A node's `last_heartbeat_at` can show blockmaster's last start rather than the latest heartbeat.
+
+**Holder status** comes from the `--status-addr` listener, which is loopback only. Every route needs `?volume=<id>`;
+without it the answer is HTTP 400 `missing volume query param`. Every field is in the
+[status schema](status-schema.md).
+
+| Route | What it shows |
+|---|---|
+| `curl -s '127.0.0.1:9203/status?volume=v1'` | health, `FormatLevel`, `NotReadyReason`, `MasterWait`, `RecoveryWait` |
+| `curl -s '127.0.0.1:9203/status/recovery-progress?volume=v1'` | `CounterProgressAt`, `LastProgress`, `Stalled`, `AwaitingAuthority`, `FenceBytes`, `ReplayRecords` |
+| `curl -s '127.0.0.1:9203/status/durable?volume=v1'` | `CheckpointPersistence` with the reclaim progress (`ReclaimedBytes`, `FlusherPhase`, `LastExtentWrite`) and the fence counters (`FenceZeroed`, `FenceSkips`) |
+| `curl -s '127.0.0.1:9203/status/peers?volume=v1'` | replication |
+
+- **`CounterProgressAt`** is the time of the last completed WAL replay record or synced fence slice, and nothing else.
+  **`LastProgress`** is the last progress of any recovery phase. An unchanged `CounterProgressAt` alone does not mean
+  a stall.
+- **`/status/recovery`** exists only on a holder started with recovery enabled. On a standalone holder it answers 404.
+
+**Logs:** `journalctl -u sw-blockmaster` and `journalctl -u sw-blockvolume@<volume>`
+([logs and verbosity](operator-guide.md#logs-and-verbosity)).
+
+## 10. Typed errors and what to do
+
+Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 
 | What you see | Meaning | What to do |
 |---|---|---|
-| `NotReadyReason: lease_not_held`, `MasterWait.Reason: unreachable` | The holder cannot reach blockmaster, so it has no lease and serves nothing. | Start or reach blockmaster; the volume serves again by itself. |
-| `RecoveryWait` = `awaiting_authority` (recovery-progress `AwaitingAuthority: true`) | Recovery finished; the volume waits for blockmaster's assignment. The startup window is paused. | As above. |
-| `recovery_stalled` | No recovery step completed for a whole startup window. | Look for disk starvation (section 7). The volume serves no I/O and continues once the disk serves it. |
-| `binary_too_old` | The holder's binary reads an older format than the cluster's; it gets no assignment. | Upgrade that host to v1.1. |
+| `NotReadyReason: lease_not_held`, `MasterWait.Reason: unreachable` | The holder cannot reach blockmaster, so it has no lease and serves nothing. After about 20 s it exits 75 and systemd restarts it 5 s later: the status page is gone for those seconds, and the guest reconnects by itself. | Start or reach blockmaster. The volume serves again by itself. |
+| `RecoveryWait: awaiting_authority` (recovery-progress `AwaitingAuthority: true`) | Recovery finished, and the volume waits for blockmaster's assignment. The startup window is paused. | As above. |
+| `recovery_stalled` | No recovery step completed for a whole startup window. | Look for disk starvation (section 8). The volume serves no I/O and continues once the disk serves it. |
+| `binary_too_old` | The holder's binary reads an older format than the cluster's, so it gets no assignment. | Upgrade that host to v1.1 (section 7). |
 | `wal_corrupt` | The local WAL failed an integrity check. | Do not delete the store. Collect logs and status, and report it. |
-| `io_error` | A local I/O error latched the store. | Check the disk; restart the volume after the disk is healthy. |
-| `store_format_newer`, `head_newer_version` (exit 78) | The store or HEAD was written by a later version. | Run the later version. The unit does not restart a final exit. |
+| `io_error` | A local I/O error latched the store. | Check the disk. Restart the volume once the disk is healthy. |
+| `store_format_newer`, `head_newer_version` (exit 78) | A later version wrote the store or HEAD. | Run the later version. The unit does not restart after a final exit. |
 
-`sw-block` commands (typed `code` or `reason` in the JSON answer):
+`sw-block` commands. The JSON answer carries a typed `code` or `reason`. `ops chunk` refusals exit 1 unless the row
+says otherwise.
 
 | Code or reason | Seen from | Meaning | What to do |
 |---|---|---|---|
-| `FORMAT_HOSTS_TOO_OLD` (exit 2) | finalize | A holder of a volume reports an older format. | Upgrade or move each host in `hosts`. |
-| `HOST_HOLDS_WORK` (exit 2) | retire-host | The host still holds the volumes named. | Move or delete them first. |
+| `FORMAT_HOSTS_TOO_OLD` (exit 2, `--json`) | finalize | A holder of a volume reports an older format. | Upgrade or move each host in `hosts`. |
+| `HOST_HOLDS_WORK` (exit 2, `--json`) | retire-host | The host still holds the volumes named. | Move or delete them first. |
 | `BINARY_TOO_OLD` | move preview | The move target runs an older binary. | Upgrade the target, or choose another. |
-| `SIZE_REQUIRES_FORMAT_LEVEL_1` (exit 78) | `ops volume create` | A volume above 256 GiB before the finalize. | Finalize (section 6), or a smaller volume. (From the cluster spec it is a blockmaster log line, section 3.) |
-| `deadline_exceeded` (retryable) | verify and others | The window or deadline passed; a verify pass stopped without progress. | Retry. If it repeats, look for a slow filer or a starved disk. |
+| `SIZE_REQUIRES_FORMAT_LEVEL_1` (exit 78) | `ops volume create` | A volume above 256 GiB before the finalize. | Finalize (section 7), or use a smaller volume. (From the cluster spec, this is a blockmaster log line, section 3.) |
+| `deadline_exceeded` (retryable) | verify and others | The window or deadline passed: a verify pass stopped without progress. | Retry. If it repeats, look for a slow filer or a starved disk. |
 | `remote_unavailable` (retryable) | holder calls | The filer or master could not be reached. | Retry once it is reachable. |
-| `internal` | `ops chunk` commands with `--chunk-filer` | Also what an unreachable filer gives in v1.1.0 (not yet typed `remote_unavailable`). | Check the filer address and that the filer runs; then retry. |
+| `internal` | `ops chunk` commands with `--chunk-filer` | In v1.1.0, also what an unreachable filer gives (not yet typed `remote_unavailable`). `ops chunk verify` instead answers `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 60 s. | Check the filer address and that the filer runs, then retry. |
+| `not_admitted` | restore | The target is not in the cluster spec. The printed cure (`--lifecycle-product-loop-interval`) does not apply to this setup. | Add the target without `size_bytes` and restart blockmaster (section 5). |
+| `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. | Repeat with the same request id after that time (section 6). |
 | `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
-| `no_progress` (retryable) | snapshot, snapshot-delete | (a) A snapshot stalled: retrying with the same request id settles it, which can take several minutes (for example right after a finalize, section 6). (b) A snapshot delete blocked by a restored volume that depends on the snapshot: retrying does not help until that volume is deleted. | (a) Keep retrying with the same id. (b) Delete the dependent volume first, or keep the snapshot. |
+| `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | Restart the holder (section 7). |
+| `no_progress` (retryable) | snapshot, snapshot-delete | Either (a) a snapshot stalled: retrying with the same request id settles it, which can take several minutes (for example right after a finalize, section 7); or (b) a snapshot delete is blocked by a restored volume that depends on the snapshot, and retrying does not help until that volume is deleted. | (a) Keep retrying with the same id. (b) Delete the dependent volume first (section 6), or keep the snapshot. |
 | `outcome_unknown` | various | The request may or may not have taken effect. | See below. |
-| `snapshot_exists`, `snapshot_limit` | snapshot | Name taken, or too many snapshots. | Use another name, or delete old snapshots. |
-| `snapshot_not_found` | restore | No snapshot of that name. | Check `ops chunk snapshots`. |
-| `not_found` | snapshot-delete | No snapshot of that name. | Nothing to delete. |
+| `snapshot_exists`, `snapshot_limit` | snapshot | The name is taken, or there are too many snapshots. | Use another name, or delete old snapshots. |
+| `snapshot_not_found` | restore | No snapshot has that name. | Check `ops chunk snapshots`. |
+| `not_found` | snapshot-delete | No snapshot has that name. | Nothing to delete. |
 | `snapshot_deleting` | snapshot, restore | The snapshot is being deleted. | Wait for the delete. |
-| `target_exists` | restore | The target already exists, or belongs to another restore request. | Use a new target name (a deleted name is never created again). |
+| `target_exists` | restore | The target already exists: an entry with `size_bytes`, or another restore request's target. | Use a new target name (a deleted name is never created again). |
+| `volume_not_found` | volume-delete | No volume has that name. | Check the name. (A spec entry backed out before a restore, section 6.) |
 | `geometry_mismatch`, `not_chunk_volume`, `invalid_name` | restore, snapshot | The target or the name does not fit. | Correct the command. |
-| guests refusal (exit 2) | `volume stop` | A guest is still connected. | Unmount, `nvme disconnect`, stop again (section 4). |
+| guests refusal (exit 2) | `volume stop` | A guest is still connected. | Unmount, disconnect (NVMe or iSCSI), and stop again (section 4). |
+| `exists with other settings ... pass --replace` (exit 1) | `volume start` | The volume's settings file has other flags. | Use the same flags, or add `--replace` to change them. |
 
 **After an unknown outcome.**
 
 - **Commands with `--request-id`** (`ops chunk snapshot`, `snapshot-delete`, `restore`, `volume-delete`,
-  `ops workspace move`, also with `--clean`, and `ops workspace force-move`): repeat the command with the same request
-  id until it answers. The answer settles what happened. This can take several minutes.
+  `ops workspace move` with or without `--clean`, and `ops workspace force-move`): repeat the command with the same
+  request id until it answers. The answer settles what happened. This can take several minutes.
 - **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
-  whether the earlier cut committed; check the volume's snapshots and its last cut in status for that.
-- **`volume stop`**: run the same `sudo sw-block volume stop <volume>` again. The unit keeps running until a stop
-  succeeds.
+  whether the earlier cut committed; for that, check the volume's snapshots and its last cut in status.
+- **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. The unit keeps running
+  until a stop succeeds.
 
-Exit codes differ per command; the command's `--help` states them. Most use **0** done, **1** failed, **2** usage or
-refused, **75** transient (retry) and **78** final (do not retry).
+Exit codes differ per command, and each command's `--help` states them. Most commands use:
 
-## 10. Known limitations
+- **0** done;
+- **1** failed;
+- **2** usage or refused;
+- **75** transient (retry);
+- **78** final (do not retry).
 
-As released in v1.1.0 ([release notes](https://github.com/seaweedfs/seaweed-block/releases/tag/v1.1.0)); a later
+## 11. Known limitations
+
+As released in v1.1.0 ([release notes](https://github.com/seaweedfs/seaweed-block/releases/tag/v1.1.0)). A later
 v1.1.x may lift them:
 
 - **Long manual cuts.** A manual cut whose upload runs longer than about five minutes ends `cut_aborted`. The chunks
   it uploaded are kept: repeat the cut, which reuses them, or give it a longer `--timeout`.
 - **Stopping right after a fill.** Stopping a large volume soon after it was filled can answer that the cut's outcome
-  is unknown, with the unit left running. Run the same `sudo sw-block volume stop` again.
+  is unknown, with the unit left running. Run the same `sudo /usr/local/bin/sw-block volume stop` again.
 - **Cleaning near 1 TiB.** On volumes near 1 TiB, a cleaning pass may not finish.
+- **List pages after a volume delete.** The snapshot-delete list pages under the deleted volume's directory
+  (`lists/`) may remain: up to about 21 MB per deleted snapshot of a fully written 1 TiB volume. Nothing reads them,
+  so they are data-safe, and `verify --orphans` does not list them. Remove them as in section 6, step 5.
 - **CLI first.** The manual cut API changes in v1.1.1. Use the newest `sw-block` CLI, and upgrade it first
   (section 1).
-- **After the finalize**, restart each holder (section 6).
-- **Two `cluster.check` FAILs** that are not faults (section 8).
+- **After the finalize**, restart each holder (section 7).
+- **Backing out an unused restore target** leaves its placement behind (section 6).
+- **Two `cluster.check` FAILs** that are not faults (section 9).
 
 In every v1.1.x:
 
 - **Volume size** is at most 1 TiB, and start time grows with size (section 3).
 - **The first restart right after a large fill** can take seconds longer than later restarts, while the kernel writes
   back the fill.
-- **One filer per chunk store**: it is a single point of availability for cuts, snapshots and moves.
-- **No guest freeze**: snapshots are crash-consistent only.
-- **Shared I/O caps** can starve a volume or blockmaster (section 7).
-- **The finalize is one-way** (section 6).
-- **Unauthenticated chunk control endpoint**: keep `--chunk-control-endpoint` on loopback.
-- **Cleaning is on by default**, and space returns only after the next maintenance pass and a SeaweedFS vacuum.
+- **One filer per chunk store.** It is a single point of availability for cuts, snapshots and moves.
+- **No guest freeze.** Snapshots are crash-consistent only.
+- **Shared I/O caps** can starve a volume or blockmaster (section 8).
+- **The finalize is one-way** (section 7).
+- **Unauthenticated chunk control endpoint.** Keep `--chunk-control-endpoint` on loopback.
+- **Cleaning is on by default.** Space returns only after the next maintenance pass and a SeaweedFS vacuum.

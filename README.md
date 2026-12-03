@@ -21,8 +21,18 @@ before v1.1. Do not run it for data you keep. v1.0.x releases ship from the `rel
 ## Install
 
 The binaries are `blockmaster`, `blockvolume` and the `sw-block` CLI, all three from one release: replace `TAG`
-below with the release, for example `v1.1.0`. The GitHub releases carry no binary files.
-**Option 1:** copy them from the release image `ghcr.io/seaweedfs/seaweed-block:TAG` (the release page gives its
+below with the release, for example `v1.1.0`.
+
+**Option 1:** download the release tarball and check it. Releases from v1.1.0 onwards carry it:
+
+```bash
+curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/TAG/sw-block-TAG-linux-amd64.tar.gz
+curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/TAG/SHA256SUMS
+sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-TAG-linux-amd64.tar.gz --strip-components=1
+./blockvolume --version
+```
+
+**Option 1b:** copy them from the release image `ghcr.io/seaweedfs/seaweed-block:TAG` (the release page gives its
 index digest):
 
 ```bash
