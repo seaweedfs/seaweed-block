@@ -372,8 +372,8 @@ func TestCutCLILegacyTerminalAnswerNeedsNoPolling(t *testing.T) {
 	}
 }
 
-func TestCutCLIUsesTheAnswerAPIVersion(t *testing.T) {
-	for _, version := range []int{0, 1, 99} {
+func TestCutCLINewerClientAcceptsOwnAndOneOlderHolder(t *testing.T) {
+	for _, version := range []int{0, 1} {
 		t.Run(fmt.Sprint(version), func(t *testing.T) {
 			calls := 0
 			installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
@@ -382,18 +382,30 @@ func TestCutCLIUsesTheAnswerAPIVersion(t *testing.T) {
 				if err := json.NewDecoder(r.Body).Decode(&request); err != nil || request["apiVersion"] != nil {
 					t.Errorf("client sent a negotiation version: %v err=%v", request, err)
 				}
-				if version == 99 {
-					return cutPollReply(202, `{"apiVersion":99,"code":"in_progress","cutID":"new-version","sequence":1}`), nil
-				}
 				return cutPollReply(200, fmt.Sprintf(`{"apiVersion":%d,"volumeID":"v1","cutLSN":7,"headGen":3}`, version)), nil
 			})
 			code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
-			if version == 99 {
-				answer := chunkErrorOut(t, out)
-				if code != chunkExitFailed || calls != 1 || answer.Code != "unsupported_api_version" || !strings.Contains(answer.Message, "99") || !strings.Contains(answer.Message, "CLI version 1") {
-					t.Fatalf("version=%d code=%d calls=%d out=%s", version, code, calls, out)
+			if code != 0 || calls != 1 {
+				t.Fatalf("version=%d code=%d calls=%d out=%s", version, code, calls, out)
+			}
+		})
+	}
+}
+
+func TestCutCLIOlderClientRefusesNewerHolder(t *testing.T) {
+	for _, version := range []int{2, 99} {
+		t.Run(fmt.Sprint(version), func(t *testing.T) {
+			calls := 0
+			installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method != http.MethodPost {
+					t.Errorf("unsupported holder must not be polled: %s", r.Method)
 				}
-			} else if code != 0 || calls != 1 {
+				return cutPollReply(202, fmt.Sprintf(`{"apiVersion":%d,"code":"in_progress","cutID":"new-version","sequence":1}`, version)), nil
+			})
+			code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
+			answer := chunkErrorOut(t, out)
+			if code != chunkExitFailed || calls != 1 || answer.Code != "unsupported_api_version" || !strings.Contains(answer.Message, fmt.Sprintf("server cut API version %d", version)) || !strings.Contains(answer.Message, "CLI version 1") {
 				t.Fatalf("version=%d code=%d calls=%d out=%s", version, code, calls, out)
 			}
 		})
