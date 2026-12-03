@@ -474,12 +474,17 @@ iscsiadm: No active sessions.
 In this release a volume whose holder served it is not removed by the PVC delete. blockmaster refuses
 the delete while the holder has not released the volume (a Kubernetes holder has no lease to release),
 and the CSI delete answers `delete pending: the volume's holder has not released it, so blockmaster keeps
-the volume; the PV and the volume's data on its node stay: ...` with blockmaster's reason (FailedPrecondition;
-`kubectl describe pv` shows it). The PV stays, and so does the volume's data under the generated pod's state
-directory on its node: by default an emptyDir
-(`/var/lib/kubelet/pods/<pod uid>/volumes/kubernetes.io~empty-dir/state/<volume>/<replica>`), or
-`<stateHostPath>/<volume>/<replica>` when `blockmaster.stateHostPath` is set. Removing such a volume comes
-with v1.2.
+the volume; ...` with blockmaster's reason (FailedPrecondition; `kubectl describe pv` shows it). The PV stays.
+Where the volume's data is decides how long it stays:
+
+- With the default restart persistence (`ephemeral`), the generated pod's state directory is an emptyDir
+  (`/var/lib/kubelet/pods/<pod uid>/volumes/kubernetes.io~empty-dir/state/<volume>/<replica>`): the data
+  lives only as long as that pod. Deleting the generated Deployment (`helm uninstall`), a node drain or a
+  reschedule removes it.
+- With `--restart-persistence hostpath` (`blockmaster.stateHostPath`), it is
+  `<stateHostPath>/<volume>/<replica>` on the node and stays there.
+
+Removing such a volume comes with v1.2.
 
 Run inventory again. Empty cluster is a valid result:
 

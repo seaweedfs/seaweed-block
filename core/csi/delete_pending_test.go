@@ -23,7 +23,7 @@ func TestControllerDeleteOfAServedVolumeAnswersDeletePending(t *testing.T) {
 	if st.Code() != codes.FailedPrecondition {
 		t.Fatalf("code=%v (%v), want FailedPrecondition: a served volume's delete is pending, not an internal fault", st.Code(), err)
 	}
-	for _, want := range []string{"delete pending", "the PV and the volume's data on its node stay", "holder: unknown"} {
+	for _, want := range []string{"delete pending", "the PV stays", "only as long as its generated pod", "holder: unknown"} {
 		if !strings.Contains(st.Message(), want) {
 			t.Fatalf("message %q lacks %q", st.Message(), want)
 		}

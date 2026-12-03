@@ -104,9 +104,11 @@ func (s *ControllerServer) resolveKubernetesMetadata(ctx context.Context, spec *
 // DeletePendingPrefix starts the answer to a delete blockmaster refuses for
 // the volume's state (a holder that has not released it, a pending move or
 // placement). In this release a Kubernetes volume's holder has no lease to
-// release, so an assigned volume's delete stays pending: the PV and the
-// volume's data on its node stay.
-const DeletePendingPrefix = "delete pending: the volume's holder has not released it, so blockmaster keeps the volume; the PV and the volume's data on its node stay"
+// release, so an assigned volume's delete stays pending: the PV stays, and
+// the volume's data stays only as long as its generated pod (the default
+// ephemeral state is the pod's emptyDir; with hostpath restart persistence it
+// stays on the node).
+const DeletePendingPrefix = "delete pending: the volume's holder has not released it, so blockmaster keeps the volume; the PV stays, and the volume's data stays only as long as its generated pod (ephemeral, the default) or on its node (hostpath restart persistence)"
 
 func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csipb.DeleteVolumeRequest) (*csipb.DeleteVolumeResponse, error) {
 	if req.GetVolumeId() == "" {
