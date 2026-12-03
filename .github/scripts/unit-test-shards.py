@@ -1,53 +1,48 @@
-"""Build the unit-package shard lists, without choosing runner scheduling.
+"""Plan the default unit groups from the full go-list inventory.
 
-Usage: go list ./... | python3 unit-test-shards.py MODULE OUT_DIR
-
-u1..u4.txt partition the full default package list exactly once. u5-lab.txt
-and u5-v3.txt retain the existing tagged-step package sets; they are separate
-configurations, not extra members of the default partition.
+Usage: go list ./... | python3 unit-test-shards.py MODULE OUT_DIR EVENT HEAD_REF CHANGED_FILE
+The complete partition covers every package exactly once. Existing scope rules
+then select heavy packages only on ordinary PRs that touch their direct files.
 """
 from pathlib import Path
 import sys
 
-DEFAULT = {
-    "u1": ("core/storage",),
-    "u2": ("core/frontend/durable",),
-    "u3": ("core/frontend/chunkstore", "cmd/sw-block"),
-}
-TAGGED = {
-    "u5-lab": ("core/geometry", "core/frontend/durable", "internal/buildinfo", "core/storage"),
-    "u5-v3": ("core/frontend/durable", "core/recovery", "core/replication", "core/transport"),
-}
+HEAVY = ("core/storage", "core/frontend/durable", "core/host/master", "core/authority")
 
 
 def partition(module, packages):
     if not module or any(c.isspace() for c in module):
-        raise ValueError("expected one module path from go list -m")
+        raise ValueError("expected one module path")
     if not packages or len(packages) != len(set(packages)):
         raise ValueError("empty package list or duplicate package")
     if any(p != module and not p.startswith(module + "/") for p in packages):
         raise ValueError("package outside the selected module")
-    qualified = lambda p: module + "/" + p
-    required = {qualified(p) for group in (*DEFAULT.values(), *TAGGED.values()) for p in group}
-    missing = required - set(packages)
-    if missing:
-        raise ValueError("required packages missing from go list: " + ", ".join(sorted(missing)))
-    shards = {name: sorted(qualified(p) for p in group) for name, group in DEFAULT.items()}
-    assigned = {p for group in shards.values() for p in group}
-    shards["u4"] = sorted(set(packages) - assigned)
-    shards.update({name: sorted(qualified(p) for p in group) for name, group in TAGGED.items()})
-    return shards
+    heavy = [module + "/" + p for p in HEAVY]
+    if not set(heavy) <= set(packages):
+        raise ValueError("required heavy packages missing from go list")
+    return {"g1": heavy[:1], "g2": heavy[1:], "g3": sorted(set(packages) - set(heavy))}
+
+
+def select(module, groups, event, head_ref, changed):
+    selected = set()
+    if event != "push" and not head_ref.startswith("train/"):
+        for p in HEAVY:
+            if any(f.startswith(p + "/") and f[len(p) + 1:] and "/" not in f[len(p) + 1:] for f in changed):
+                selected.add(module + "/" + p)
+    return {name: [p for p in packages if name == "g3" or p in selected]
+            for name, packages in groups.items()}
 
 
 def main(argv):
-    if len(argv) != 3:
+    if len(argv) != 6:
         print(__doc__.strip(), file=sys.stderr)
         return 2
     try:
-        shards = partition(argv[1], sys.stdin.read().split())
+        groups = partition(argv[1], sys.stdin.read().split())
+        groups = select(argv[1], groups, argv[3], argv[4], Path(argv[5]).read_text().splitlines())
         out = Path(argv[2])
         out.mkdir(parents=True, exist_ok=True)
-        for name, packages in shards.items():
+        for name, packages in groups.items():
             (out / (name + ".txt")).write_text("".join(p + "\n" for p in packages), encoding="utf-8")
             print(f"{name}: {len(packages)} packages")
     except (OSError, ValueError) as error:
