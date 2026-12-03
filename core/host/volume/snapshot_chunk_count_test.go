@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/frontend/durable/testutil"
@@ -38,20 +39,39 @@ func TestSnapshotAfter200MiBWritesOmitsUncomputedChunkCount(t *testing.T) {
 			t.Fatalf("write %d: %v", lba, err)
 		}
 	}
-	server := chunkServer(t, NewChunkControl(dp, f.Catalog, f.Ref), true)
+	ctl := NewChunkControl(dp, f.Catalog, f.Ref)
+	server := chunkServer(t, ctl, true)
+	// A snapshot is an operation: its succeeded result is the public answer.
+	c := ctl.(*chunkControl)
+	request := ChunkSnapshotRequest{Name: "daily", RequestID: "count-regression"}
 	for _, label := range []string{"create", "replay"} {
-		w := serve(t, server, http.MethodPost, "/chunk/snapshot", `{"volumeID":"v1","name":"daily","requestID":"count-regression"}`, "")
-		if w.Code != http.StatusOK {
-			t.Fatalf("%s: %d %s", label, w.Code, w.Body)
+		admitted, err := c.startSnapshotOperation(ctx, "v1", request)
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		result := admitted.Result
+		bound := time.Now().Add(30 * time.Second)
+		for admitted.State != "succeeded" {
+			if admitted.State == "refused" || admitted.State == "stalled" || time.Now().After(bound) {
+				t.Fatalf("%s did not succeed: %+v", label, admitted)
+			}
+			time.Sleep(time.Millisecond)
+			if admitted, err = c.readSnapshotOperation(ctx, "v1", request.RequestID, "create", admitted.VolumeID.String()); err != nil {
+				t.Fatal(err)
+			}
+			result = admitted.Result
 		}
 		var answer struct {
 			Name   string `json:"name"`
 			CutLSN uint64 `json:"cutLSN"`
 		}
-		if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil || answer.Name != "daily" || answer.CutLSN != blocks {
-			t.Fatalf("%s did not snapshot all 200 MiB of writes: %v %s", label, err, w.Body)
+		if err := json.Unmarshal(result, &answer); err != nil || answer.Name != "daily" || answer.CutLSN != blocks {
+			t.Fatalf("%s did not snapshot all 200 MiB of writes: %v %s", label, err, result)
 		}
-		assertNoSnapshotChunkCount(t, w.Body.Bytes())
+		assertNoSnapshotChunkCount(t, result)
+	}
+	if err := c.closeSnapshotOperations(ctx); err != nil {
+		t.Fatal(err)
 	}
 	w := serve(t, server, http.MethodGet, "/chunk/snapshots?volume=v1", "", "")
 	if w.Code != http.StatusOK {
