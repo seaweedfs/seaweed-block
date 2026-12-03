@@ -20,13 +20,13 @@ var workspaceRevoke = func(ctx context.Context, master string, id *control.Works
 	return control.NewWorkspaceServiceClient(conn).RevokeWorkspace(ctx, id)
 }
 
-// releaseQuery reads the master's lease record for a stop's release (the
+// releaseQuery reads the master's lease record for stop and start (the
 // master's QueryWorkspace; a test replaces it).
 var releaseQuery = func(ctx context.Context, master, volume string) (*control.WorkspaceStatus, error) {
 	return workspaceQuery(ctx, master, volume)
 }
 
-// volumeReleaseSetup bounds the reads and the revoke before the release
+// volumeReleaseSetup bounds start's lease/move setup and the stop reads/revoke before the release
 // wait (a test shortens it).
 var volumeReleaseSetup = 10 * time.Second
 
@@ -51,13 +51,13 @@ func leaseVerdict(ws *control.WorkspaceStatus, volume, replica, server string, h
 		return releaseResult{Final: true, Message: "not released: the master holds no lease for " + volume + " (it moved or was deleted)"}, true
 	}
 	if a != nil && a.GetVolumeId() == volume && a.GetReplicaId() == replica && a.GetServerId() == server && a.GetEpoch() == l.GetEpoch() && l.GetReplicaId() == replica {
-		return releaseResult{Released: true, Final: true, Message: fmt.Sprintf("released: the master recorded %s/%s@%d's clean release; cluster status reads %s stopped", server, replica, l.GetEpoch(), volume)}, true
+		return releaseResult{Released: true, Final: true, Message: fmt.Sprintf("released: the master recorded %s/%s@%d's clean release; cluster status reads %s stopped; volume start obtains epoch+1 through a same-host clean move before starting the unit", server, replica, l.GetEpoch(), volume)}, true
 	}
 	if l.GetReplicaId() != replica || (holderEpoch != 0 && l.GetEpoch() != holderEpoch) {
 		return releaseResult{Final: true, Message: fmt.Sprintf("not released: %s moved (the master's line is %s@%d); nothing to release here", volume, l.GetReplicaId(), l.GetEpoch())}, true
 	}
 	if l.GetRevoking() && l.GetValidForNs() <= 0 {
-		return releaseResult{Final: true, Message: fmt.Sprintf("not released: %s@%d's lease ended without a clean release; volume start takes over after the lease barrier (a forced move)", replica, l.GetEpoch())}, true
+		return releaseResult{Final: true, Message: fmt.Sprintf("not released: %s@%d's lease ended without a clean release; volume start refuses this revoked epoch and prints an explicit force-move command (which may lose unpublished writes)", replica, l.GetEpoch())}, true
 	}
 	return releaseResult{}, false
 }
@@ -100,7 +100,11 @@ func releaseLease(ctx context.Context, env verbEnv, e map[string]string, holderR
 		return r
 	}
 	if !holderRunning {
-		return releaseResult{Final: true, Message: fmt.Sprintf("not released: the unit is stopped and its holder did not release %s's lease; it ends at the lease barrier, and volume start takes over after it", volume)}
+		next := "the line was never revoked; volume start uses the existing line"
+		if ws.GetLease().GetRevoking() {
+			next = "the line is revoked without a recorded release; volume start refuses and prints the explicit force-move command"
+		}
+		return releaseResult{Final: true, Message: fmt.Sprintf("not released: the unit is stopped and its holder did not release %s's lease; %s", volume, next)}
 	}
 	fmt.Fprintln(out, fmt.Sprintf("+ release %s/%s@%d's lease (revoke, then wait for the holder's recorded release)", server, replica, holderEpoch))
 	lease := ws.GetLease()

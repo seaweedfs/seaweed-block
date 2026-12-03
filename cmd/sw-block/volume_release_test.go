@@ -159,7 +159,7 @@ func TestVolumeStopNeverSaysReleasedWithoutTheRecordedAck(t *testing.T) {
 	// The lease ran out while revoking: no release can be recorded at this epoch.
 	h.lease.set(func(m *fakeLeaseMaster) { m.validNs = 0 })
 	code, out, _ = runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
-	if code == 0 || !strings.Contains(out, "lease ended without a clean release; volume start takes over after the lease barrier") || strings.Contains(out, "run again") {
+	if code == 0 || !strings.Contains(out, "lease ended without a clean release; volume start refuses this revoked epoch") || strings.Contains(out, "run again") {
 		t.Fatalf("rerun, lease ended: %d\n%s", code, out)
 	}
 	if got := h.lease.revoked(); len(got) != 1 {

@@ -297,6 +297,11 @@ func volumeStart(ctx context.Context, env verbEnv, v volumeSpec, o startOpts, st
 			return fail("settings", err.Error(), "")
 		}
 	}
+	if v.Chunk {
+		if code := prepareVolumeStart(ctx, v, stdout, stderr); code != 0 {
+			return code
+		}
+	}
 	if err := env.step(stdout, "unit", "systemctl enable --now "+unit); err != nil {
 		return fail("unit", err.Error(), "run the same command again")
 	}
@@ -581,7 +586,7 @@ func stopUnit(ctx context.Context, env verbEnv, unit, volume, final string, stdo
 		fmt.Fprintf(stderr, "sw-block volume stop: unit: %v: %s (see: journalctl -u %s; run the same command again)\n", err, out, unit)
 		return 1
 	}
-	fmt.Fprintf(stdout, "sw-block volume stop: %s stopped; sudo /usr/local/bin/sw-block volume start %s (the same flags) starts it again\n", unit, volume)
+	fmt.Fprintf(stdout, "sw-block volume stop: %s stopped; restart command: sudo /usr/local/bin/sw-block volume start %s (the same flags; follow the outcome printed above)\n", unit, volume)
 	fmt.Fprintln(stdout, final)
 	return 0
 }
