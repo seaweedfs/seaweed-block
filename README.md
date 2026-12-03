@@ -310,6 +310,8 @@ go test ./cmd/sw-block ./core/ops ./core/csi ./core/launcher ./core/host/master 
 The full `go test ./...` sweep may include in-progress packages outside the
 release gate. `scripts/activate-k8s-alpha.sh` remains for local images.
 
+How to contribute: [CONTRIBUTING.md](CONTRIBUTING.md); report a vulnerability privately: [SECURITY.md](SECURITY.md).
+
 ## Community
 
 Questions and bug reports: [GitHub Issues](https://github.com/seaweedfs/seaweed-block/issues). Seaweed Block builds on
