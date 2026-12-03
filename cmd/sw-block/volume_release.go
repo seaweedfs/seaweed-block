@@ -38,6 +38,7 @@ var volumeReleaseSlack = 5 * time.Second
 // exactly what cluster status reads as stopped: the master recorded this
 // host's clean release (its revocation ACK) for the current line.
 type releaseResult struct {
+	Legacy   bool // no binding: use the v1.1.0 cut-and-unit-stop path, without revoke
 	Released bool
 	Final    bool   // no later run changes the answer (moved, or the lease ended without a release)
 	Message  string // the line printed
@@ -57,7 +58,7 @@ func leaseVerdict(ws *control.WorkspaceStatus, volume, replica, server string, h
 		return releaseResult{Final: true, Message: fmt.Sprintf("not released: %s moved (the master's line is %s@%d); nothing to release here", volume, l.GetReplicaId(), l.GetEpoch())}, true
 	}
 	if l.GetRevoking() && l.GetValidForNs() <= 0 {
-		return releaseResult{Final: true, Message: fmt.Sprintf("not released: %s@%d's lease ended without a clean release; volume start refuses this revoked epoch and prints an explicit force-move command (which may lose unpublished writes)", replica, l.GetEpoch())}, true
+		return releaseResult{Final: true, Message: fmt.Sprintf("not released: %s@%d's lease ended without a clean release; volume start checks the current owner and refuses this revoked epoch; force advice is given only for a proven local owner", replica, l.GetEpoch())}, true
 	}
 	return releaseResult{}, false
 }
@@ -77,6 +78,14 @@ func releaseLease(ctx context.Context, env verbEnv, e map[string]string, holderR
 	// A stalled master ends the release unconfirmed; the unit still stops.
 	setup, cancelSetup := context.WithTimeout(ctx, volumeReleaseSetup)
 	defer cancelSetup()
+	ws, err := releaseQuery(setup, master, volume)
+	if err != nil {
+		return releaseResult{Message: fmt.Sprintf("release not confirmed: the master's lease record could not be read (%v); whether it holds a release is unknown", err)}
+	}
+	if volumeHostBinding(ws, volume, server) == nil {
+		return releaseResult{Legacy: true, Final: true, Message: "legacy stop: no binding for this host; cut and unit stop, no revoke; volume start uses the existing line"}
+	}
+	fmt.Fprintln(out, "clean-release mode: this host holds the volume binding; release retains it for the next same-host start")
 	var holderEpoch uint64
 	if holderRunning {
 		var h struct {
@@ -92,17 +101,13 @@ func releaseLease(ctx context.Context, env verbEnv, e map[string]string, holderR
 		}
 		holderEpoch = h.Epoch
 	}
-	ws, err := releaseQuery(setup, master, volume)
-	if err != nil {
-		return releaseResult{Message: fmt.Sprintf("release not confirmed: the master's lease record could not be read (%v); whether it holds a release is unknown", err)}
-	}
 	if r, done := leaseVerdict(ws, volume, replica, server, holderEpoch); done {
 		return r
 	}
 	if !holderRunning {
 		next := "the line was never revoked; volume start uses the existing line"
 		if ws.GetLease().GetRevoking() {
-			next = "the line is revoked without a recorded release; volume start refuses and prints the explicit force-move command"
+			next = "the line is revoked without a recorded release; volume start checks ownership and refuses, with no force advice for an unknown or different owner"
 		}
 		return releaseResult{Final: true, Message: fmt.Sprintf("not released: the unit is stopped and its holder did not release %s's lease; %s", volume, next)}
 	}
@@ -132,4 +137,14 @@ func releaseLease(ctx context.Context, env verbEnv, e map[string]string, holderR
 		case <-time.After(env.Poll):
 		}
 	}
+}
+
+// A binding selects the CLI stop mode, never the current authority owner.
+func volumeHostBinding(ws *control.WorkspaceStatus, volume, server string) *control.WorkspaceBinding {
+	for _, b := range ws.GetBindings() {
+		if b.GetVolumeId() == volume && b.GetServerId() == server && !b.GetRetired() {
+			return b
+		}
+	}
+	return nil
 }

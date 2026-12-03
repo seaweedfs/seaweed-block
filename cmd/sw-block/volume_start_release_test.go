@@ -146,13 +146,13 @@ func TestVolumeStartRevokedWithoutReleaseRefusesBeforeTheUnit(t *testing.T) {
 	}
 }
 
-func TestVolumeStartBindingMustBePreparedByAnAdmin(t *testing.T) {
+func TestVolumeStartNeverRegistersBindings(t *testing.T) {
 	for _, retired := range []bool{false, true} {
 		t.Run(fmt.Sprint(retired), func(t *testing.T) {
 			h := newFakeHost(t)
 			env := h.env(t)
 			stubResolve(t, "00112233445566778899aabbccddeeff", nil)
-			h.lease.set(func(m *fakeLeaseMaster) { m.acked, m.revoking = true, true })
+			h.lease.set(func(m *fakeLeaseMaster) { m.acked, m.revoking = !retired, !retired })
 			f := &fakeWorkspace{move: func(q *control.WorkspaceMove) (*control.WorkspaceGrant, error) {
 				g := cleanGrant(q)
 				g.OldHost = "s7"
@@ -172,12 +172,12 @@ func TestVolumeStartBindingMustBePreparedByAnAdmin(t *testing.T) {
 			if f.n("RegisterWorkspaceBinding") != 0 {
 				t.Fatal("start attempted admin binding registration")
 			}
+			wantMoves := 1
 			if retired {
-				if code != 2 || h.called("enable") != 0 || f.n("MoveWorkspace") != 0 || !strings.Contains(errs, "volume_start_binding_requires_admin") || !strings.Contains(errs, "RegisterWorkspaceBinding") || !strings.Contains(errs, `"volume_id":"vol-a"`) || !strings.Contains(errs, `"server_id":"s7"`) || !strings.Contains(errs, "-import-path core/rpc/proto -proto workspace.proto") {
-					t.Fatalf("retired: code=%d %s", code, errs)
-				}
-			} else if code != 0 {
-				t.Fatalf("prepared: code=%d %s", code, errs)
+				wantMoves = 0
+			}
+			if code != 0 || f.n("MoveWorkspace") != wantMoves {
+				t.Fatalf("retired=%v code=%d moves=%d %s", retired, code, f.n("MoveWorkspace"), errs)
 			}
 		})
 	}
@@ -193,9 +193,11 @@ func TestVolumeStartMovedAwayNeverPrintsAForceCommand(t *testing.T) {
 			old := releaseQuery
 			releaseQuery = func(ctx context.Context, a, b string) (*control.WorkspaceStatus, error) {
 				ws, e := old(ctx, a, b)
+				ws.CurrentHolder = nil
 				ws.Bindings = []*control.WorkspaceBinding{{VolumeId: "vol-a", ServerId: "host-b"}}
 				if fromMove {
 					ws.Bindings = append(ws.Bindings, &control.WorkspaceBinding{VolumeId: "vol-a", ServerId: "s7"})
+					ws.CurrentHolder = &control.WorkspaceIdentity{VolumeId: "vol-a", ServerId: "host-b", ReplicaId: "r3", Epoch: 3}
 					ws.Moves = []*control.WorkspaceGrant{{VolumeId: "vol-a", NewReplicaId: "r3", NewEpoch: 3, OldEpoch: 2, Issued: true, NewHost: "host-b"}}
 				}
 				return ws, e
@@ -203,9 +205,38 @@ func TestVolumeStartMovedAwayNeverPrintsAForceCommand(t *testing.T) {
 			t.Cleanup(func() { releaseQuery = old })
 			v := h.spec(true)
 			code, _, errs := runStart(env, v, startOpts{Wait: time.Second})
-			if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "served by host-b") || strings.Contains(errs, "force-move") {
+			if code != 2 || h.called("enable") != 0 || (fromMove && !strings.Contains(errs, "served by host-b")) || (!fromMove && !strings.Contains(errs, "volume_start_owner_unknown")) || strings.Contains(errs, "force-move") {
 				t.Fatalf("code=%d enable=%d %s", code, h.called("enable"), errs)
 			}
 		})
+	}
+}
+
+func TestVolumeStartConflictingOwnerFactsNeverSuggestForce(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+	h.lease.set(func(m *fakeLeaseMaster) { m.revoking = true })
+	old := releaseQuery
+	releaseQuery = func(ctx context.Context, a, b string) (*control.WorkspaceStatus, error) {
+		ws, e := old(ctx, a, b)
+		ws.Moves = []*control.WorkspaceGrant{{Issued: true, VolumeId: "vol-a", NewEpoch: 3, NewReplicaId: "r3", NewHost: "another-host"}}
+		return ws, e
+	}
+	t.Cleanup(func() { releaseQuery = old })
+	code, _, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second})
+	if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") || strings.Contains(errs, "force-move") {
+		t.Fatalf("code=%d %s", code, errs)
+	}
+}
+
+func TestVolumeStartUnreadableOwnerHasNoForceAdvice(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+	h.lease.set(func(m *fakeLeaseMaster) { m.queryErr = fmt.Errorf("master unavailable") })
+	code, _, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second})
+	if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") || strings.Contains(errs, "force-move") {
+		t.Fatalf("code=%d %s", code, errs)
 	}
 }

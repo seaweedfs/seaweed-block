@@ -29,6 +29,7 @@ type fakeLeaseMaster struct {
 	revokeErr error
 	queryErr  error
 	revokes   []string
+	noBinding bool
 	noLease   bool
 	// stall: "query" (every read), "revoke", or "poll" (reads after the
 	// revoke): the call blocks until its context ends.
@@ -53,7 +54,11 @@ func newFakeLeaseMaster(t *testing.T) *fakeLeaseMaster {
 			return &control.WorkspaceStatus{}, nil
 		}
 		ws := &control.WorkspaceStatus{Lease: &control.WorkspaceLeaseFact{VolumeId: volume, ReplicaId: m.replica, Epoch: m.epoch, ValidForNs: m.validNs, Revoking: m.revoking}}
+		ws.CurrentHolder = &control.WorkspaceIdentity{VolumeId: volume, ServerId: "s7", ReplicaId: m.replica, Epoch: m.epoch}
 		ws.Bindings = []*control.WorkspaceBinding{{VolumeId: volume, ServerId: "s7", DataAddr: "10.0.0.7:9201", CtrlAddr: "10.0.0.7:9202"}}
+		if m.noBinding {
+			ws.Bindings = nil
+		}
 		if m.acked {
 			// The master's own projection of the ACK its holder recorded
 			// (AckWorkspaceRevoked keeps Holder as "<server>/<replica>").
@@ -160,7 +165,7 @@ func TestVolumeStopNeverSaysReleasedWithoutTheRecordedAck(t *testing.T) {
 	// The lease ran out while revoking: no release can be recorded at this epoch.
 	h.lease.set(func(m *fakeLeaseMaster) { m.validNs = 0 })
 	code, out, _ = runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
-	if code == 0 || !strings.Contains(out, "lease ended without a clean release; volume start refuses this revoked epoch") || strings.Contains(out, "run again") {
+	if code == 0 || !strings.Contains(out, "lease ended without a clean release; volume start checks the current owner and refuses this revoked epoch") || strings.Contains(out, "run again") {
 		t.Fatalf("rerun, lease ended: %d\n%s", code, out)
 	}
 	if got := h.lease.revoked(); len(got) != 1 {
@@ -238,5 +243,17 @@ func TestVolumeStopUnreadableHolderStatusIsUnknown(t *testing.T) {
 	code, out, _ := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second, NoCut: true})
 	if code == 0 || !strings.Contains(out, "release not confirmed: the running holder's status could not be read") || strings.Contains(out, "is not running") || len(h.lease.revoked()) != 0 {
 		t.Fatalf("unreadable holder status: %d %s (revokes %v)", code, out, h.lease.revoked())
+	}
+}
+
+func TestVolumeStopWithoutBindingKeepsTheLegacyMode(t *testing.T) {
+	h, env := startedHost(t, true)
+	h.lease.set(func(m *fakeLeaseMaster) { m.noBinding = true })
+	code, out, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second})
+	if code != 0 || len(h.lease.revoked()) != 0 || saysReleased(out) || !strings.Contains(out, "legacy stop: no binding for this host; cut and unit stop, no revoke") || h.called("stop sw-blockvolume@vol-a.service") != 1 {
+		t.Fatalf("stop=%d revokes=%v %s %s", code, h.lease.revoked(), out, errs)
+	}
+	if code, out, errs = runStop(env, stopOpts{Volume: "vol-a", Timeout: time.Second}); code != 0 || len(h.lease.revoked()) != 0 || !strings.Contains(out, "legacy stop") {
+		t.Fatalf("rerun=%d %s %s", code, out, errs)
 	}
 }

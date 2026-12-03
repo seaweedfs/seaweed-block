@@ -24,7 +24,7 @@ import (
 )
 
 // Real role checks: the operator cannot prepare bindings; its START must
-// use the admin-prepared target and the second START must not read HEAD.
+// retain the existing target across release; the second START must not read HEAD.
 func TestVolumeStartWithOperatorMutualTLS(t *testing.T) {
 	ca := authtest.NewCA(t, "start-ca")
 	dir := t.TempDir()
@@ -138,11 +138,12 @@ func TestVolumeStartWithOperatorMutualTLS(t *testing.T) {
 	if _, e = operator.RegisterWorkspaceBinding(ctx, b); status.Code(e) != codes.PermissionDenied {
 		t.Fatalf("operator binding call=%v", e)
 	}
-	if code, _, errs := runStart(env, v, startOpts{Wait: time.Second}); code != 2 || !strings.Contains(errs, "volume_start_binding_requires_admin") || h.called("enable") != 0 {
-		t.Fatalf("unprepared: code=%d %s", code, errs)
-	}
-	if _, e = admin.RegisterWorkspaceBinding(ctx, b); e != nil {
+	wsBefore, e := operator.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: "vol-f"})
+	if e != nil {
 		t.Fatal(e)
+	}
+	if volumeHostBinding(wsBefore, "vol-f", "node-a") == nil {
+		t.Fatal("clean stop ACK retired the restart binding; an admin would be needed")
 	}
 	if code, _, errs := runStart(env, v, startOpts{Wait: time.Second}); code != 0 {
 		t.Fatalf("operator start=%d %s", code, errs)

@@ -502,7 +502,7 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 		// lease ended without a release. It never asks for another run.
 		r := releaseLease(ctx, env, e, false, stdout)
 		fmt.Fprintln(stdout, r.Message)
-		if !r.Released {
+		if !r.Released && !r.Legacy {
 			return 1
 		}
 		return 0
@@ -570,7 +570,7 @@ func volumeStop(ctx context.Context, env verbEnv, o stopOpts, stdout, stderr io.
 	// without the recorded release, and only that record reads stopped.
 	r := releaseLease(ctx, env, e, true, stdout)
 	fmt.Fprintln(stdout, r.Message)
-	if code := stopUnit(ctx, env, unit, o.Volume, final, stdout, stderr); code != 0 || r.Released {
+	if code := stopUnit(ctx, env, unit, o.Volume, final, stdout, stderr); code != 0 || r.Released || r.Legacy {
 		return code
 	}
 	return 1

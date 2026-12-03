@@ -104,10 +104,6 @@ func TestVolumeStartReleaseAgainstRealMaster(t *testing.T) {
 			if code, out, errs := runStop(env, stopOpts{Volume: "vol-f", NoCut: true, Timeout: time.Second}); code != 0 {
 				t.Fatalf("stop=%d %s %s", code, out, errs)
 			}
-			// ACK retired the binding: only an administrator prepares it.
-			if _, err := rpc.RegisterWorkspaceBinding(ctx, &control.WorkspaceBinding{VolumeId: v.VolumeID, ServerId: v.ServerID, DataAddr: v.DataAddr, CtrlAddr: v.CtrlAddr}); err != nil {
-				t.Fatal(err)
-			}
 			code, out, errs := runStart(env, v, startOpts{Wait: time.Second})
 			if loseAnswer {
 				if code != wsExitUnknown || h.called("enable") != 1 {
