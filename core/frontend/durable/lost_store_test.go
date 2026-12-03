@@ -83,3 +83,22 @@ func TestAnEndedVolumeWithoutItsStoreRefusesAndCreatesNothing(t *testing.T) {
 		t.Fatalf("re-created store: %v, want ErrLostStore", err)
 	}
 }
+
+// Creation ended with no recorded id is carried into the open itself: a
+// store that disappears after an earlier existence check (here: none at the
+// open) is refused, never re-created.
+func TestAMustExistOpenNeverRecreatesADisappearedStore(t *testing.T) {
+	root := t.TempDir()
+	p, err := NewDurableProvider(ProviderConfig{Impl: ImplWALStore, StorageRoot: root, NumBlocks: 64, BlockSize: 4096}, lostStoreView{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Close() })
+	p.ExpectStore(true, storage.StoreID{})
+	if _, err := p.EnsureStorage("v1"); !errors.Is(err, ErrLostStore) {
+		t.Fatalf("a must-exist open without its store: %v, want ErrLostStore", err)
+	}
+	if entries, err := os.ReadDir(root); err != nil || len(entries) != 0 {
+		t.Fatalf("a refused must-exist open created files: %v %v", entries, err)
+	}
+}

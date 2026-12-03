@@ -77,12 +77,13 @@ var ErrImplKindMismatch = errors.New("durable: impl kind mismatch between select
 // created and nothing is served.
 var ErrLostStore = errors.New("durable: the volume's local store is missing or replaced")
 
-// ExpectStore sets the store the master recorded for the replica once the
-// volume's creation ended (ProviderConfig.ExpectStoreID), before the open.
-func (p *DurableProvider) ExpectStore(id storage.StoreID) {
+// ExpectStore sets, before the open, that the volume's creation ended
+// (ProviderConfig.MustExist) and the store the master recorded for the
+// replica, if any (ProviderConfig.ExpectStoreID).
+func (p *DurableProvider) ExpectStore(mustExist bool, id storage.StoreID) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	p.cfg.ExpectStoreID = id
+	p.cfg.MustExist, p.cfg.ExpectStoreID = mustExist || !id.IsZero(), id
 }
 
 // RemovedEngineAdvice is what an operator is told about a volume created by an
@@ -164,6 +165,11 @@ type ProviderConfig struct {
 	// replica once the volume's creation ended. The open then never creates:
 	// a missing store, or one with another id, is ErrLostStore.
 	ExpectStoreID storage.StoreID
+	// MustExist: the volume's creation ended (with or without a recorded
+	// id), so the open never creates; a missing store is ErrLostStore. It is
+	// carried into the open itself, so a store that disappears after an
+	// earlier existence check is refused, never re-created.
+	MustExist bool
 
 	// OpenTimeout caps how long Open waits for the projection to
 	// report healthy for the requested volumeID. Zero → default 5s.
@@ -966,8 +972,8 @@ func (p *DurableProvider) openOrCreate(volumeID string) (*volHandle, error) {
 		}
 	}
 
-	if !exists && !p.cfg.ExpectStoreID.IsZero() {
-		return nil, fmt.Errorf("%w: %s holds no store, but the master recorded store %x for this volume: its data is not here (restore it from a replica or a backup)", ErrLostStore, path, p.cfg.ExpectStoreID[:])
+	if !exists && (p.cfg.MustExist || !p.cfg.ExpectStoreID.IsZero()) {
+		return nil, fmt.Errorf("%w: %s holds no store, but the volume's creation ended (recorded store %x): its data is not here (restore it from a replica or a backup)", ErrLostStore, path, p.cfg.ExpectStoreID[:])
 	}
 	if exists {
 		impl, err := p.verifyImplOnDisk(path)

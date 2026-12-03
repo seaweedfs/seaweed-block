@@ -929,7 +929,7 @@ func runVolume(f flags, exits *processExit) int {
 			qctx, qcancel := context.WithTimeout(context.Background(), replicaStoreQueryTimeout)
 			rec, qerr := h.ReplicaStoreRecord(qctx)
 			qcancel()
-			expect, refuse := decideStoreAdmission(rec, qerr, exists)
+			admission, refuse := decideStoreAdmission(rec, qerr, exists)
 			if refuse != nil {
 				fmt.Fprintln(os.Stderr, "blockvolume: durable storage open refused:", refuse.reason, refuse.detail)
 				_ = closeProviderAfterSnapshotOperations(status, dp.Close)
@@ -941,7 +941,7 @@ func runVolume(f flags, exits *processExit) int {
 				_ = h.Close()
 				return reportWorkspaceExit(*refuse)
 			}
-			dp.ExpectStore(expect)
+			dp.ExpectStore(admission.mustExist, admission.id)
 		}
 		if xErr == nil && !exists {
 			xErr = transport.InitReplicaFloor(replicaFloorPath(f), f.volumeID)
