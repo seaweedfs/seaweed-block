@@ -71,3 +71,10 @@ both initial inherited recovery and its retry path: recovery and the own upload
 each take 600 ms with W=1 s, while their sum exceeds W. The own barrier sees
 sequence 1, then the upload completes with a live window. Removing inherited
 progress credit fails both cases; the production worker is restored afterward.
+
+CLI output controls use valid terminal answers (volume, cut position and HEAD
+generation). A body at the response limit is relayed whole; an over-limit or
+unreceived admission answer remains unknown, since publication may have occurred.
+Typed terminal refusals and stdout write failures also report their causes on
+stderr. The five `TestOpsChunk_*` output/request controls retain these proofs
+under the polling protocol; no transport failure starts another cut.

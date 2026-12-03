@@ -111,6 +111,7 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 				}
 				if json.Unmarshal(raw, &result) == nil && (id == "" || result.CutID == id) && result.VolumeID == body["volumeID"] && result.CutLSN != nil && result.HeadGen != nil {
 					if err := writeAll(stdout, raw); err != nil {
+						fmt.Fprintf(stderr, "sw-block ops chunk cut: write the result: %v\n", err)
 						return chunkExitFailed
 					}
 					return 0
@@ -118,6 +119,7 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 			}
 			var answer struct {
 				Code      string `json:"code"`
+				Message   string `json:"message"`
 				ID        string `json:"cutID"`
 				Sequence  uint64 `json:"sequence"`
 				Retryable bool   `json:"retryable"`
@@ -133,7 +135,9 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 						last = time.Now()
 					}
 				} else if id == "" && answer.Code == "cut_busy" {
+					fmt.Fprintf(stderr, "sw-block ops chunk cut: %s: %s\n", answer.Code, answer.Message)
 					if err := writeAll(stdout, raw); err != nil {
+						fmt.Fprintf(stderr, "sw-block ops chunk cut: write the result: %v\n", err)
 						return chunkExitFailed
 					}
 					return chunkExitCutBusy
@@ -142,7 +146,9 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 				} else if answer.Code == "outcome_unknown" && answer.ID == id && id != "" {
 					return unknown("cut publication settlement exhausted its progress window")
 				} else if (id == "" || answer.ID == id) && (answer.Code == "cut_stalled" || (!answer.Retryable && answer.Code != "outcome_unknown")) {
+					fmt.Fprintf(stderr, "sw-block ops chunk cut: %s: %s\n", answer.Code, answer.Message)
 					if err := writeAll(stdout, raw); err != nil {
+						fmt.Fprintf(stderr, "sw-block ops chunk cut: write the result: %v\n", err)
 						return chunkExitFailed
 					}
 					return chunkExitFailed
@@ -150,6 +156,9 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 			}
 		}
 		if id == "" {
+			if err != nil {
+				return unknown("cut admission answer could not be read: " + err.Error())
+			}
 			return unknown("cut admission answer did not identify its outcome")
 		}
 		// Prompt short polling keeps the observation gap within the modeled slack.
