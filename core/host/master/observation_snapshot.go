@@ -26,7 +26,7 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 		return cluster
 	}
 
-	cluster.Nodes = observationNodes(snapshot.Nodes, snapshot.Placements)
+	cluster.Nodes = observationNodes(snapshot.Nodes, snapshot.Placements, h.lastHeartbeat)
 	cluster.Volumes = h.observationVolumes(snapshot)
 	waits := h.grantWaits(now)
 	for i := range cluster.Nodes {
@@ -62,7 +62,19 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 	return cluster
 }
 
-func observationNodes(nodes []lifecycle.NodeRegistration, placements []lifecycle.PlacementIntent) []ops.NodeEvidence {
+// lastHeartbeat is the time of serverID's newest heartbeat the observation
+// store accepted.
+func (h *Host) lastHeartbeat(serverID string) (time.Time, bool) {
+	if h.obs == nil || h.obs.Store() == nil {
+		return time.Time{}, false
+	}
+	return h.obs.Store().LatestObservedAt(serverID)
+}
+
+// observationNodes reports each registered node with its newest heartbeat;
+// a node registration's SeenAt (set when it registered, so frozen across a
+// master restart) is the fallback only when no heartbeat is held.
+func observationNodes(nodes []lifecycle.NodeRegistration, placements []lifecycle.PlacementIntent, lastHeartbeat func(string) (time.Time, bool)) []ops.NodeEvidence {
 	replicaCounts := map[string]int{}
 	for _, placement := range placements {
 		for _, slot := range placement.Slots {
@@ -85,7 +97,7 @@ func observationNodes(nodes []lifecycle.NodeRegistration, placements []lifecycle
 			FrontendNetworkClass: node.Labels[lifecycle.FrontendNetworkClassLabel],
 			Schedulable:          true,
 			Ready:                true,
-			LastHeartbeatAt:      node.SeenAt,
+			LastHeartbeatAt:      nodeHeartbeat(node, lastHeartbeat),
 			ReplicaCount:         replicaCounts[node.ServerID],
 		})
 	}
@@ -466,4 +478,13 @@ func hostFromAddr(addr string) string {
 		return host
 	}
 	return addr
+}
+
+func nodeHeartbeat(node lifecycle.NodeRegistration, lastHeartbeat func(string) (time.Time, bool)) time.Time {
+	if lastHeartbeat != nil {
+		if at, ok := lastHeartbeat(node.ServerID); ok && at.After(node.SeenAt) {
+			return at
+		}
+	}
+	return node.SeenAt
 }
