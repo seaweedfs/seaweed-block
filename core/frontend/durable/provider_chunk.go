@@ -579,8 +579,11 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		Budget:              p.cfg.ChunkBudget,
 		COWSpillLimit:       p.cfg.ChunkCOWSpillLimit,
 		COWSpillFree:        spillFree(p.cfg.StorageRoot),
-		CaptureAllowed: func() error {
-			cur := p.view.Projection()
+		CaptureAllowed: func(ctx context.Context) error {
+			cur, err := projectionWithin(ctx, p.view)
+			if err != nil {
+				return err
+			}
 			if !cur.Healthy || cur.VolumeID != volumeID || lin.volumeID != volumeID {
 				return fmt.Errorf("%w: volume %s is not a healthy primary here", ErrChunkNotPrimary, volumeID)
 			}
@@ -1645,6 +1648,26 @@ func (p *DurableProvider) CutVolume(ctx context.Context, volumeID string, minLSN
 		return storage.ChunkCutResult{}, fmt.Errorf("durable: cut of %s reached LSN %d, below %d", volumeID, r.H, minLSN)
 	}
 	return r, nil
+}
+
+// projectionWithin is view's projection, or ctx's error once ctx ends
+// first. A capture admission asks for it with the capture lock held, and the
+// projection takes the replica adapter's lock: a cut must not hold the capture
+// past its own end waiting for that lock. The projection is still read in
+// full (every authority check sees it); only the wait for it is bounded, and
+// the goroutine reading it ends when the adapter's lock frees.
+func projectionWithin(ctx context.Context, view frontend.ProjectionView) (frontend.Projection, error) {
+	if err := ctx.Err(); err != nil {
+		return frontend.Projection{}, fmt.Errorf("durable: capture admission: %w", context.Cause(ctx))
+	}
+	answer := make(chan frontend.Projection, 1)
+	go func() { answer <- view.Projection() }()
+	select {
+	case p := <-answer:
+		return p, nil
+	case <-ctx.Done():
+		return frontend.Projection{}, fmt.Errorf("durable: capture admission: the volume's projection did not answer before the cut ended: %w", context.Cause(ctx))
+	}
 }
 
 // AdmitManualCut reserves capture without queueing. The control owns the
