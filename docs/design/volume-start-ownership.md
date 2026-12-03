@@ -2,12 +2,12 @@
 
 Bindings reserve prepared targets. Registration does not change the current authority line or committed placement, so a unique binding is not ownership evidence.
 
-The existing QueryWorkspace reply can prove the current holder through either an issued move at the current lease epoch naming that host, or a recorded ACK naming that server and replica at the current epoch. Conflicting or absent witnesses give typed `volume_start_owner_unknown`. START does not fill in a forced-move command for an unproved host.
+QueryWorkspace's block-internal `current_holder` field carries a WorkspaceIdentity (volume, replica, epoch and server). The master populates this read-only fact from its current published authority line and existing `workspaceLineOwner` resolver, which uses an issued owner or committed placement/topology. It never selects an owner from prepared bindings. The RPC keeps its existing caller roles and adds no authorization path or stored state.
 
-A line still at its first grant whose stop recorded no ACK has neither witness. The refusal states this cost. An operator who independently knows the correct host can use the forced-move operation and select its `--target-host`; the CLI cannot infer that selection from a prepared binding. A forced move retains its existing explicit confirmation, lease-barrier and possible-loss rules.
+START requires this field and consistency with the current lease/move facts. An older master that omits it, an unreadable owner or inconsistent facts cause typed `volume_start_owner_unknown`. START does not fall back to move/ACK/binding inference and does not fill in a forced-move command. The refusal names the observation cost and that an operator who independently knows the host must select any forced move's `--target-host`; it cannot choose that target.
 
-Projection: `StopAndRestart.ReadClean`, `MoveAdmission.ReadForMove`. The requested revoked-source/prepared-target producer control exercises this limit. Admission of an ordinary unrevoked START without either witness remains a separate model decision; the current strict-refusal head does not claim legacy first-start/restart qualification.
+The authoritative observation also covers a line at its first grant with no move or ACK. It preserves ordinary unrevoked first start and unbound legacy stop/start: no binding means cut and unit stop without revoke, then existing-line start after checking the master-reported owner. A prepared-only B cannot become owner of A's legacy line.
 
-## Planned v1.1.2 follow-up
+Projection: `StopAndRestart.ReadClean`, `MoveAdmission.ReadForMove`. Controls cover a real legacy placement A with only a prepared target B, both before and after revocation; ordinary unbound stop/start; and an older reply with move/ACK facts but no `current_holder` field.
 
-Expose the authority line's owner server in QueryWorkspace's lease fact as one additive field, populated by the master's existing `workspaceLineOwner` resolver (issued owner or committed placement/topology). This restores owner-specific advice for a first-grant line without guessing from endpoints or reservations. Model the observation and its unknown case before projecting the field; it must not change who may issue a move or serve I/O.
+The current-holder observation supplies first-grant ownership directly. Any later protocol relocation must preserve the same authoritative predicate and missing-field refusal.

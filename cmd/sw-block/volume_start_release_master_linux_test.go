@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -21,7 +20,7 @@ import (
 	"google.golang.org/grpc/status"
 )
 
-// The real master issues and replays the move. Only the unit and holder
+// The real master issues the move and reports the current holder. Only the unit and holder
 // process are fixtures: enabling the unit renews the real assigned epoch;
 // the holder's stop ACK goes through the real detached-HEAD check.
 func TestVolumeStartReleaseAgainstRealMaster(t *testing.T) {
@@ -36,7 +35,7 @@ func TestVolumeStartReleaseAgainstRealMaster(t *testing.T) {
 				}}
 			mh, stop := startDeleteMaster(t, cfg)
 			defer stop()
-			seedForcedVolume(t, mh)
+			seedForcedVolumeLease(t, mh, false)
 			conn, err := grpc.NewClient(mh.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
 			if err != nil {
 				t.Fatal(err)
@@ -47,6 +46,7 @@ func TestVolumeStartReleaseAgainstRealMaster(t *testing.T) {
 			defer cancel()
 			h := newFakeHost(t)
 			env := h.env(t)
+			volumeReleaseSetup = 10 * time.Second // Real disk-backed master uses the production setup budget.
 			stubResolve(t, "00112233445566778899aabbccddeeff", nil)
 			oldQ, oldR, oldD := releaseQuery, workspaceRevoke, workspaceDial
 			releaseQuery = func(ctx context.Context, _, volume string) (*control.WorkspaceStatus, error) {
@@ -70,7 +70,7 @@ func TestVolumeStartReleaseAgainstRealMaster(t *testing.T) {
 					if err != nil {
 						return "query", err
 					}
-					_, err = rpc.RenewWorkspaceLease(ctx, &control.WorkspaceIdentity{VolumeId: "vol-f", ReplicaId: "r1", ServerId: "node-a", Epoch: ws.GetLease().GetEpoch()})
+					_, err = rpc.RenewWorkspaceLease(ctx, &control.WorkspaceIdentity{VolumeId: "vol-f", ReplicaId: "r1", ServerId: "node-a", Epoch: ws.GetCurrentHolder().GetEpoch()})
 					if err != nil {
 						exited79 = true
 						return "FINAL", fmt.Errorf("unit exit 79: %w", err)
@@ -99,13 +99,12 @@ func TestVolumeStartReleaseAgainstRealMaster(t *testing.T) {
 			v := h.spec(true)
 			v.Master, v.VolumeID, v.ServerID, v.ReplicaID = mh.Addr(), "vol-f", "node-a", "r1"
 			v.DataAddr, v.CtrlAddr, v.StatusAddr = "127.0.0.1:19200", "127.0.0.1:19100", strings.TrimPrefix(srv.URL, "http://")
-			// The fixture begins with the already-running seeded holder.
-			// No current move/ACK exists yet, so the CLI must not invent its owner.
-			if err := writeFileAtomic(filepath.Join(env.EtcDir, v.VolumeID+".env"), []byte(renderEnv("# sw-block volume start "+v.VolumeID+": settings of "+volumeUnit(v.VolumeID)+"\n", v.env())), 0o640); err != nil {
-				t.Fatal(err)
+			initial, e := rpc.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: v.VolumeID})
+			if e != nil || len(initial.GetMoves()) != 0 || initial.GetRevocationAck() != nil || initial.GetCurrentHolder().GetServerId() != "node-a" {
+				t.Fatalf("first grant owner=%v err=%v", initial, e)
 			}
-			if _, err := env.Systemctl(ctx, "enable", "--now", volumeUnit(v.VolumeID)); err != nil {
-				t.Fatal(err)
+			if code, _, errs := runStart(env, v, startOpts{Wait: time.Second}); code != 0 {
+				t.Fatal(errs)
 			}
 			if code, out, errs := runStop(env, stopOpts{Volume: "vol-f", NoCut: true, Timeout: time.Second}); code != 0 {
 				t.Fatalf("stop=%d %s %s", code, out, errs)

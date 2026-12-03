@@ -193,10 +193,12 @@ func TestVolumeStartMovedAwayNeverPrintsAForceCommand(t *testing.T) {
 			old := releaseQuery
 			releaseQuery = func(ctx context.Context, a, b string) (*control.WorkspaceStatus, error) {
 				ws, e := old(ctx, a, b)
+				ws.CurrentHolder = nil
 				ws.Moves = nil
 				ws.Bindings = []*control.WorkspaceBinding{{VolumeId: "vol-a", ServerId: "host-b"}}
 				if fromMove {
 					ws.Bindings = append(ws.Bindings, &control.WorkspaceBinding{VolumeId: "vol-a", ServerId: "s7"})
+					ws.CurrentHolder = &control.WorkspaceIdentity{VolumeId: "vol-a", ServerId: "host-b", ReplicaId: "r3", Epoch: 3}
 					ws.Moves = []*control.WorkspaceGrant{{VolumeId: "vol-a", NewReplicaId: "r3", NewEpoch: 3, OldEpoch: 2, Issued: true, NewHost: "host-b"}}
 				}
 				return ws, e
@@ -240,7 +242,7 @@ func TestVolumeStartUnreadableOwnerHasNoForceAdvice(t *testing.T) {
 	}
 }
 
-func TestVolumeStartUnknownOwnerExplainsTheFirstGrantCostWithoutChoosingAHost(t *testing.T) {
+func TestVolumeStartUnknownOwnerExplainsTheOlderMasterCostWithoutChoosingAHost(t *testing.T) {
 	h := newFakeHost(t)
 	env := h.env(t)
 	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
@@ -248,17 +250,44 @@ func TestVolumeStartUnknownOwnerExplainsTheFirstGrantCostWithoutChoosingAHost(t 
 	old := releaseQuery
 	releaseQuery = func(ctx context.Context, a, b string) (*control.WorkspaceStatus, error) {
 		ws, e := old(ctx, a, b)
+		ws.CurrentHolder = nil
 		ws.Moves = nil
 		return ws, e
 	}
 	t.Cleanup(func() { releaseQuery = old })
 	code, _, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second})
-	for _, want := range []string{"volume_start_owner_unknown", "first grant", "no ACK", "operator who independently knows", "force-move", "--target-host"} {
+	for _, want := range []string{"volume_start_owner_unknown", "older master", "current-holder field", "operator who independently knows", "force-move", "--target-host"} {
 		if !strings.Contains(errs, want) {
 			t.Fatalf("missing %q: code=%d %s", want, code, errs)
 		}
 	}
 	if code != 2 || h.called("enable") != 0 || strings.Contains(errs, "sw-block ops workspace force-move") || strings.Contains(errs, "--target-host s7") {
 		t.Fatalf("chose a target: code=%d %s", code, errs)
+	}
+}
+
+func TestVolumeStartOlderMasterWithoutCurrentHolderNeverGuesses(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+	h.lease.set(func(m *fakeLeaseMaster) { m.acked, m.revoking = true, true })
+	f := &fakeWorkspace{move: func(q *control.WorkspaceMove) (*control.WorkspaceGrant, error) {
+		g := cleanGrant(q)
+		g.OldHost = "s7"
+		return g, nil
+	}}
+	addr, _ := startFakeWorkspace(t, f)
+	v := h.spec(true)
+	v.Master = addr
+	old := releaseQuery
+	f.status, _ = old(context.Background(), addr, v.VolumeID)
+	f.status.CurrentHolder = nil
+	f.status.Moves = []*control.WorkspaceGrant{{VolumeId: v.VolumeID, Issued: true, NewEpoch: 3, NewReplicaId: "r3", NewHost: "s7"}}
+	releaseQuery = workspaceQuery // Nil field is omitted by the real gRPC/protobuf reply.
+	t.Cleanup(func() { releaseQuery = old })
+	// An older reply has issued move and recorded ACK facts but no owner field.
+	code, _, errs := runStart(env, v, startOpts{Wait: time.Second})
+	if code != 2 || h.called("enable") != 0 || f.n("MoveWorkspace") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") || strings.Contains(errs, "sw-block ops workspace force-move") {
+		t.Fatalf("older master: code=%d enable=%d moves=%d %s", code, h.called("enable"), f.n("MoveWorkspace"), errs)
 	}
 }

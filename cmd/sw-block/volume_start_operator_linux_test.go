@@ -109,6 +109,7 @@ func TestVolumeStartWithOperatorMutualTLS(t *testing.T) {
 	}
 	h := newFakeHost(t)
 	env := h.env(t)
+	volumeReleaseSetup = 10 * time.Second // Real disk-backed master uses the production setup budget.
 	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
 	old := releaseQuery
 	releaseQuery = func(ctx context.Context, _, v string) (*control.WorkspaceStatus, error) {

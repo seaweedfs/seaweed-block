@@ -9,7 +9,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/wsclient"
 )
 
-const unknownStartOwnerCost = "A line still at its first grant whose stop recorded no ACK has neither ownership proof. An operator who independently knows the correct host can use the force-move operation's --target-host option; START cannot choose or print that target."
+const unknownStartOwnerCost = "An older master may omit the current-holder field; START refuses rather than guessing from issued moves, ACKs or prepared bindings. Upgrade the master to provide this owner fact. An operator who independently knows the correct host can use the force-move operation's --target-host option; START cannot choose or print that target."
 
 // A recorded release is final at its old epoch. Only the existing clean
 // move path can issue a new epoch; start never renews the released epoch.
@@ -28,7 +28,7 @@ func prepareVolumeStart(ctx context.Context, v volumeSpec, stdout, stderr io.Wri
 		fmt.Fprintln(stderr, unknownStartOwnerCost)
 		return wsExitRefusedLocally
 	}
-	if owner != v.ServerID || ws.GetLease().GetReplicaId() != v.ReplicaID {
+	if owner != v.ServerID || ws.GetCurrentHolder().GetReplicaId() != v.ReplicaID {
 		fmt.Fprintf(stderr, "sw-block volume start: volume_start_served_elsewhere: served by %s; the unit was not started\n", owner)
 		return wsExitRefusedLocally
 	}
@@ -83,29 +83,21 @@ func volumeStartMoveID(volume string, epoch uint64) string {
 	return fmt.Sprintf("volume-start:%s@%d", volume, epoch)
 }
 
-// Existing current-epoch issued moves and recorded ACKs can prove the
-// holder. A prepared target cannot. Conflicting or absent proof is unknown.
+// Only the master's authority-line/placement projection identifies an owner.
+// Prepared targets never prove current membership. Conflicting epoch facts
+// cannot authorize a unit start or a forced-move recommendation.
 func startLineOwner(ws *control.WorkspaceStatus, v volumeSpec) string {
-	l := ws.GetLease()
-	if l == nil || l.GetVolumeId() != v.VolumeID || l.GetReplicaId() == "" || l.GetEpoch() == 0 {
+	h := ws.GetCurrentHolder()
+	if h.GetVolumeId() != v.VolumeID || h.GetServerId() == "" || h.GetReplicaId() == "" || h.GetEpoch() == 0 {
 		return ""
 	}
-	owner := ""
+	if l := ws.GetLease(); l != nil && (l.GetEpoch() != h.GetEpoch() || l.GetReplicaId() != h.GetReplicaId()) {
+		return ""
+	}
 	for _, g := range ws.GetMoves() {
-		if !g.GetIssued() || g.GetVolumeId() != v.VolumeID || g.GetNewEpoch() != l.GetEpoch() || g.GetNewReplicaId() != l.GetReplicaId() {
-			continue
-		}
-		if g.GetNewHost() == "" || (owner != "" && owner != g.GetNewHost()) {
+		if g.GetIssued() && g.GetVolumeId() == v.VolumeID && g.GetNewEpoch() == h.GetEpoch() && (g.GetNewHost() != h.GetServerId() || g.GetNewReplicaId() != h.GetReplicaId()) {
 			return ""
 		}
-		owner = g.GetNewHost()
 	}
-	a := ws.GetRevocationAck().GetIdentity()
-	if a.GetVolumeId() == v.VolumeID && a.GetReplicaId() == l.GetReplicaId() && a.GetEpoch() == l.GetEpoch() {
-		if a.GetServerId() == "" || (owner != "" && owner != a.GetServerId()) {
-			return ""
-		}
-		owner = a.GetServerId()
-	}
-	return owner
+	return h.GetServerId()
 }
