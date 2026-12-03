@@ -535,7 +535,7 @@ func (p *DurableProvider) newChunkLayer(ctx context.Context, volumeID string, h 
 		// Its HEAD writes follow the holder's live format level, so a level
 		// adopted at a lease renewal reaches the next cut with no restart.
 		if src, ok := inner.(interface{ SetFormatLevelSource(func() uint8) }); ok {
-			src.SetFormatLevelSource(p.FormatLevel)
+			src.SetFormatLevelSource(p.liveFormatLevel)
 		}
 		p.mu.Lock()
 		h.layoutHolder, h.layoutHead, h.layoutRemote = me, st, inner
