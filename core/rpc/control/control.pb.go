@@ -4191,10 +4191,11 @@ type GetReplicaStoreResponse struct {
 	// store_id: the store recorded for this replica (16 bytes), when one is;
 	// empty for a volume or replica without a recorded store.
 	StoreId []byte `protobuf:"bytes,3,opt,name=store_id,json=storeId,proto3" json:"store_id,omitempty"`
-	// replicated: the volume has more than one replica slot. Its replica is
-	// rebuilt from its peers (the existing path), so the store admission
-	// above applies only to a single-replica volume, whose local store is
-	// its only copy.
+	// replicated: the volume has more than one replica slot and this replica
+	// is not its line's primary. Such a replica is rebuilt from its peers
+	// (the existing path). The store admission above applies to a
+	// single-replica volume, whose local store is its only copy, and to the
+	// line's primary of a replicated one.
 	Replicated bool `protobuf:"varint,4,opt,name=replicated,proto3" json:"replicated,omitempty"`
 }
 

@@ -595,9 +595,16 @@ func (s *services) GetReplicaStore(ctx context.Context, q *control.GetReplicaSto
 	if !listed {
 		return out, nil
 	}
+	// A replicated volume's non-primary replica is rebuilt from its peers (a
+	// fresh store answers no durable LSN and is not the recorded store, so it
+	// never counts as a survivor or a promotion candidate). The line's
+	// primary gets its own store's answer: a wiped primary must not serve.
 	if len(s.host.replicaSlotsFor(q.GetVolumeId())) > 1 {
-		out.Replicated = true
-		return out, nil
+		line, bound := s.host.Publisher().VolumeAuthorityLine(q.GetVolumeId())
+		if !bound || line.ReplicaID != q.GetReplicaId() {
+			out.Replicated = true
+			return out, nil
+		}
 	}
 	state, id := s.host.ReplicaStoreState(q.GetVolumeId(), q.GetReplicaId())
 	switch state {

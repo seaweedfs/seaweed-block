@@ -21,15 +21,16 @@ type storeAdmission struct {
 	id        storage.StoreID
 }
 
-// decideStoreAdmission decides how a single-replica plain walstore holder
-// may open its local store from the master's record (GetReplicaStore) and
-// whether a local store exists:
+// decideStoreAdmission decides how a plain walstore holder (a single-replica
+// volume's, or a replicated volume's line primary) may open its local store
+// from the master's record (GetReplicaStore) and whether a local store
+// exists:
 //
 //	answer                          store present        store absent
 //	error / timeout                 refuse 75            refuse 75
 //	older master (Unimplemented)    open as before       refuse 75 master_too_old
 //	not listed                      open as before       refuse 75 volume_not_listed
-//	listed, replicated              open or create (peer rebuild path, as before)
+//	listed, replicated, non-primary open or create (peer rebuild path, as before)
 //	listed, creating                open or create       create
 //	listed, ended, recorded id      open, must be id     refuse 78 store_lost
 //	listed, ended, no recorded id   open, must exist     refuse 78 store_lost
