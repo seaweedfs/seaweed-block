@@ -173,6 +173,10 @@ type Host struct {
 	// RPC registration/place/move/ACK/delete and product ticks serialize here.
 	// Order: workspaceMu -> publisher or lifecycle store locks (not reversed).
 	workspaceMu sync.Mutex
+	// specDesired is configured before Start; only spec-removed names retire.
+	specDesired map[string]bool
+	// noWork contains only post-lease, monotone deleting/deleted HEAD proofs.
+	noWork sync.Map
 	// bindingRetry: volumes whose binding reconcile failed, retried with the
 	// next call's own volume (workspaceMu held).
 	bindingRetry    map[string]bool

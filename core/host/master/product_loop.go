@@ -1,6 +1,7 @@
 package master
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 	"strings"
@@ -98,6 +99,9 @@ func (h *Host) SetPromotionEvidenceProvider(p PromotionEvidenceProvider) {
 // directive queue. It never calls Publisher.apply; Publisher remains the only
 // authority minter through its normal Run loop.
 func (h *Host) RunLifecycleProductTick() (LifecycleProductTickResult, error) {
+	if err := h.ReconcileDeletedSpecVolumes(context.Background()); err != nil {
+		return LifecycleProductTickResult{}, err
+	}
 	h.workspaceMu.Lock()
 	stores := h.Lifecycle()
 	if stores == nil {
@@ -1294,6 +1298,7 @@ func (h *Host) freshCurrentSlot(volumeID, replicaID string) (authority.ReplicaCa
 //     quorum ack every acknowledged write is on a survivor, so a volume
 //     that served and lost its primary before the master read a ready
 //     answer still ends creation and fails over),
+//
 // once every initial store is attested (stage 1 holds whatever is
 // answered). Nothing clears it. Besides, the current
 // primary's own answer, when one was read, holds the volume while its
