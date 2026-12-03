@@ -761,3 +761,21 @@ func authorityContextGuard(ctx map[string]string) error {
 	}
 	return nil
 }
+
+func TestControllerCreateVolume_RefusesReplicationFactorBeyondInt32(t *testing.T) {
+	prov := &stubProvisioner{}
+	s := NewControllerServerWithProvisioner(&stubLookup{}, prov)
+
+	_, err := s.CreateVolume(context.Background(), &csipb.CreateVolumeRequest{
+		Name:               "pvc-a",
+		CapacityRange:      &csipb.CapacityRange{RequiredBytes: 1 << 30},
+		Parameters:         map[string]string{"replicationFactor": "4294967298"},
+		VolumeCapabilities: []*csipb.VolumeCapability{testVolumeCapability()},
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("err=%v want InvalidArgument", err)
+	}
+	if len(prov.calls) != 0 {
+		t.Fatalf("provisioner calls=%d want 0: %+v", len(prov.calls), prov.calls)
+	}
+}
