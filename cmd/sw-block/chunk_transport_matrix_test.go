@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"google.golang.org/grpc"
 	"net"
@@ -136,7 +135,7 @@ func TestOpsChunkVerifyUnreachableCensusPreservesTransport(t *testing.T) {
 	previousCheck := checkSingleFiler
 	t.Cleanup(func() { checkSingleFiler = previousCheck })
 	checkSingleFiler = func(ctx context.Context, f chunkstore.Filer) error {
-		call, cancel := context.WithTimeoutCause(ctx, 50*time.Millisecond, errors.New("test census startup budget elapsed"))
+		call, cancel := context.WithTimeoutCause(ctx, 50*time.Millisecond, chunkstore.ErrSingleFilerWindowExpired)
 		defer cancel()
 		return previousCheck(call, f)
 	}

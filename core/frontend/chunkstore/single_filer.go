@@ -27,6 +27,10 @@ import (
 // fence: a filer added to the group later is not detected.
 var ErrNotSingleFiler = errors.New("chunkstore: block metadata needs exactly one filer")
 
+// ErrSingleFilerWindowExpired labels an internal startup/progress budget.
+// Callers must not use it for their own cancellation or absolute deadline.
+var ErrSingleFilerWindowExpired = errors.New("chunkstore: single-filer internal window elapsed")
+
 // singleFilerWait bounds the whole check; singleFilerRetry spaces the
 // rounds; singleFilerAttempt bounds one master call within the remaining
 // time (vars for tests). A filer registers with the master only some
@@ -44,21 +48,12 @@ var (
 // disagreement and an empty leader listing retry within the startup bound.
 // The leader listing another filer or several refuses immediately.
 func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
-	caller := ctx
-	ctx, cancel := context.WithTimeout(ctx, singleFilerWait)
+	ctx, cancel := context.WithTimeoutCause(ctx, singleFilerWait, ErrSingleFilerWindowExpired)
 	defer cancel()
 	// The dial is lazy and the filer may still be starting: wait for it, within the bound.
 	cfg, err := c.fc.GetFilerConfiguration(ctx, &filerpb.GetFilerConfigurationRequest{}, grpc.WaitForReady(true))
 	if err != nil {
-		// Explicit caller cancellation/deadline wins. If only the startup or
-		// progress window ended, this configuration RPC never answered: report
-		// the remote failure without racing a connection-state transition.
-		cause := context.Cause(caller)
-		if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
-			err = fmt.Errorf("%w: %v", cause, err)
-		} else if ctx.Err() != nil {
-			err = fmt.Errorf("%w: %v", status.Error(codes.Unavailable, "filer transport unavailable"), err)
-		}
+		err = singleFilerConfigurationError(ctx, err)
 		return fmt.Errorf("%w: filer %s configuration: %w", ErrNotSingleFiler, c.cfg.FilerGRPC, err)
 	}
 	if len(cfg.GetMasters()) == 0 {
@@ -273,4 +268,18 @@ func grpcAddress(a string) (string, error) {
 		return "", fmt.Errorf("bad server address %q", a)
 	}
 	return net.JoinHostPort(host, strconv.Itoa(p+10000)), nil
+}
+
+// Inspect one owned context's completion before its immutable winning cause.
+// Do not mix the parent's pre-expiry cause with the child's later Err.
+func singleFilerConfigurationError(ctx context.Context, err error) error {
+	done := ctx.Err()
+	if done == nil {
+		return err
+	}
+	cause := context.Cause(ctx)
+	if errors.Is(cause, ErrSingleFilerWindowExpired) {
+		return fmt.Errorf("%w: %w: %v", status.Error(codes.Unavailable, "filer transport unavailable"), cause, err)
+	}
+	return fmt.Errorf("%w: %w: %v", done, cause, err)
 }

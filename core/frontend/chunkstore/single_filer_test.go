@@ -513,7 +513,7 @@ func TestCheckSingleFilerKeepsTransportCause(t *testing.T) {
 
 // Use a real failed connection, not a health RPC returning a status code.
 func TestCheckSingleFilerTransientFailureKeepsCallerCause(t *testing.T) {
-	for _, mode := range []string{"cancel", "deadline", "custom window", "internal window"} {
+	for _, mode := range []string{"cancel", "deadline", "marked progress window", "internal window"} {
 		t.Run(mode, func(t *testing.T) {
 			c, err := DialSWFS(SWFSConfig{FilerGRPC: deadAddress(t)})
 			if err != nil {
@@ -545,9 +545,9 @@ func TestCheckSingleFilerTransientFailureKeepsCallerCause(t *testing.T) {
 				defer cancel()
 				ctx = next
 				want = context.DeadlineExceeded
-			case "custom window":
+			case "marked progress window":
 				next, cancel := context.WithCancelCause(ctx)
-				cancel(errors.New("no progress"))
+				cancel(ErrSingleFilerWindowExpired)
 				ctx = next
 			case "internal window":
 				old := singleFilerWait
@@ -594,7 +594,7 @@ func TestCheckSingleFilerSlowDialOrdering(t *testing.T) {
 	old := singleFilerWait
 	singleFilerWait = 40 * time.Millisecond
 	defer func() { singleFilerWait = old }()
-	for _, mode := range []string{"internal window", "progress window", "caller cancel", "caller deadline"} {
+	for _, mode := range []string{"internal window", "progress window", "caller cancel", "caller deadline", "caller custom deadline"} {
 		t.Run(mode, func(t *testing.T) {
 			started := make(chan struct{}, 1)
 			conn, err := grpc.NewClient("passthrough:///held-dial:1", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
@@ -621,8 +621,13 @@ func TestCheckSingleFilerSlowDialOrdering(t *testing.T) {
 			ctx, cancel := context.WithCancelCause(context.Background())
 			defer cancel(nil)
 			var want error
-			if mode == "caller deadline" {
-				next, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+			customDeadline := errors.New("caller-chosen absolute expiry")
+			if mode == "caller deadline" || mode == "caller custom deadline" {
+				cause := error(context.DeadlineExceeded)
+				if mode == "caller custom deadline" {
+					cause = customDeadline
+				}
+				next, stop := context.WithTimeoutCause(ctx, 20*time.Millisecond, cause)
 				defer stop()
 				ctx = next
 				want = context.DeadlineExceeded
@@ -631,7 +636,7 @@ func TestCheckSingleFilerSlowDialOrdering(t *testing.T) {
 			go func() { result <- c.CheckSingleFiler(ctx) }()
 			switch mode {
 			case "progress window":
-				cancel(errors.New("no progress"))
+				cancel(ErrSingleFilerWindowExpired)
 			case "caller cancel":
 				cancel(context.Canceled)
 				want = context.Canceled
@@ -654,6 +659,63 @@ func TestCheckSingleFilerSlowDialOrdering(t *testing.T) {
 			} else if status.Code(err) != codes.Unavailable {
 				t.Fatalf("internal expiry lost remote provenance: %v", err)
 			}
+			if mode == "caller custom deadline" && !errors.Is(err, customDeadline) {
+				t.Fatalf("lost custom deadline cause: %v", err)
+			}
 		})
+	}
+}
+
+// Advancing the deadline at Err reproduces Cause=nil followed by Err=deadline
+// without sleeps or a production hook. Both observations must not be mixed.
+type deadlineAtErr struct {
+	context.Context
+	finish context.CancelCauseFunc
+	cause  error
+	reads  *int
+}
+
+func (c deadlineAtErr) Err() error {
+	if c.reads != nil {
+		*c.reads = *c.reads + 1
+	}
+	c.finish(c.cause)
+	return context.DeadlineExceeded
+}
+func TestSingleFilerConfigurationErrorDeadlineBetweenReads(t *testing.T) {
+	custom := errors.New("caller absolute deadline")
+	base, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+	reads := 0
+	ctx := deadlineAtErr{Context: base, finish: cancel, cause: custom, reads: &reads}
+	err := singleFilerConfigurationError(ctx, status.Error(codes.Unknown, "configuration failed before expiry"))
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, custom) {
+		t.Fatalf("lost caller deadline/cause across observations: %v", err)
+	}
+	if reads != 1 {
+		t.Fatalf("completion read %d times, want one", reads)
+	}
+}
+
+func TestSingleFilerWindowWinsBeforeLaterCallerDeadline(t *testing.T) {
+	parent, stop := context.WithCancelCause(context.Background())
+	defer stop(nil)
+	ctx, cancel := context.WithTimeoutCause(parent, time.Millisecond, ErrSingleFilerWindowExpired)
+	defer cancel()
+	<-ctx.Done()
+	stop(context.DeadlineExceeded)
+	err := singleFilerConfigurationError(ctx, status.Error(codes.DeadlineExceeded, "RPC ended"))
+	if status.Code(err) != codes.Unavailable || !errors.Is(err, ErrSingleFilerWindowExpired) || errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("late caller expiry overwrote internal winner: %v", err)
+	}
+}
+
+func TestDialBCatalogKeepsCustomCallerDeadline(t *testing.T) {
+	custom := errors.New("caller-chosen catalog deadline")
+	ctx, stop := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), custom)
+	defer stop()
+	cat, client, err := DialBCatalog(ctx, SWFSConfig{FilerGRPC: deadAddress(t)})
+	if cat != nil || client != nil || !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, custom) {
+		t.Fatalf("lost direct caller deadline: cat=%v client=%v err=%v", cat, client, err)
 	}
 }
