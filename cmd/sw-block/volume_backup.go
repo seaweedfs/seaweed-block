@@ -141,9 +141,7 @@ type snapshotRefusal struct{ Code, Message string }
 // operation handle is read until it ends; timeout bounds each request and
 // deadline, when set, is the only total bound. The holder bounds a silent
 // snapshot cut by its progress window (the operation then ends stalled, and
-// the same command resumes it). An older holder's synchronous answer is
-// taken as before. The rest: volumeSnapshot is the holder's snapshot with a
-// fixed request id. Only a complete answer naming this volume and name is the snapshot; a
+// the same command resumes it). Only a complete answer naming this volume and name is the snapshot; a
 // refusal returns its code and message; anything else is an unknown outcome
 // that the same request resolves (a snapshot is one conditional HEAD write:
 // it exists or it does not, and a replay finds it).
@@ -200,7 +198,11 @@ func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requ
 		default:
 			return unknown("the snapshot operation " + op.State + "; run the same command to resume it")
 		}
-	} else if resp.StatusCode != http.StatusOK {
+	} else if resp.StatusCode == http.StatusOK {
+		// A holder without snapshot operations predates this release: the
+		// asynchronous operation replaced its synchronous answer.
+		return unknown("the holder answered without a snapshot operation; upgrade it to this release, then run the same command")
+	} else {
 		var eb struct{ Code, Message string }
 		if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" {
 			return unknown(fmt.Sprintf("http %d %s %s", resp.StatusCode, eb.Code, strings.TrimSpace(eb.Message)))

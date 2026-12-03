@@ -29,15 +29,32 @@ type scripted struct {
 	replies []scriptedReply
 	hold    time.Duration
 	status  func(n int, volume string) (int, string, time.Duration)
+	// sync answers a 200 reply as it is even to an asynchronous snapshot
+	// request (a holder older than this release). Otherwise such a reply is
+	// the snapshot operation's result: admitted (202), then read succeeded.
+	sync bool
 
 	mu    sync.Mutex
 	posts []postRecord
 	gets  int
+	ops   map[string]string // request id -> the operation's result
 }
 
 func (s *scripted) start(t *testing.T) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/chunk/operations" {
+			id := r.URL.Query().Get("request_id")
+			s.mu.Lock()
+			result, ok := s.ops[id]
+			s.mu.Unlock()
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			_, _ = io.WriteString(w, `{"operation_id":"`+id+`","state":"succeeded","result":`+result+`}`)
+			return
+		}
 		if r.Method != http.MethodPost {
 			s.mu.Lock()
 			n := s.gets
@@ -74,6 +91,18 @@ func (s *scripted) start(t *testing.T) *httptest.Server {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if id, _ := m["requestID"].(string); rep.status == http.StatusOK && !s.sync && r.Header.Get("Prefer") == "respond-async" {
+			s.mu.Lock()
+			if s.ops == nil {
+				s.ops = map[string]string{}
+			}
+			s.ops[id] = rep.body
+			s.mu.Unlock()
+			w.Header().Set("Location", "/chunk/operations?request_id="+id)
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = io.WriteString(w, `{"operation_id":"`+id+`","state":"accepted"}`)
+			return
+		}
 		w.WriteHeader(rep.status)
 		_, _ = io.WriteString(w, rep.body)
 	}))
@@ -458,5 +487,18 @@ func TestChunkDetachTimeoutHelpNamesTheGuestStop(t *testing.T) {
 	_, _, errs := runChunk("detach", "-h")
 	if !strings.Contains(errs, "a long --timeout can mean a guest stop that long") {
 		t.Fatalf("detach help %q", errs)
+	}
+}
+
+// A holder that answers a snapshot synchronously, without an operation, is
+// older than this release: the command ends unknown (exit 3) naming the
+// upgrade, and relays no snapshot.
+func TestChunkSnapshotSynchronousHolderIsUnsupported(t *testing.T) {
+	shortLoop(t, 200*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond)
+	s := &scripted{replies: []scriptedReply{{200, published}}, sync: true}
+	srv := s.start(t)
+	code, out, errs := runChunk("snapshot", "--volume", "v1", "--status-addr", srv.URL, "--name", "s1", "--request-id", "rid-1", "--timeout", "5s")
+	if code != chunkExitUnknown || strings.Contains(out, `"cutLSN"`) || !strings.Contains(out, "upgrade it") {
+		t.Fatalf("exit %d stdout %q stderr %q: want unknown naming the upgrade", code, out, errs)
 	}
 }

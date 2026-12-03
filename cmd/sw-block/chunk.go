@@ -202,6 +202,11 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		a.Accepted = true
 		return 0
 	}
+	if resp.StatusCode == http.StatusOK && len(admission) == 1 && admission[0] != nil {
+		// A holder without snapshot operations predates this release: the
+		// asynchronous operation replaced its synchronous answer.
+		return chunkFail(name, stdout, stderr, chunkExitUnknown, "outcome_unknown", "the holder answered without a snapshot operation; upgrade it to this release, then repeat the command", false)
+	}
 	if resp.StatusCode == http.StatusOK {
 		if err := writeAll(stdout, out); err != nil {
 			fmt.Fprintf(stderr, "sw-block ops chunk %s: write the result: %v\n", name, err)

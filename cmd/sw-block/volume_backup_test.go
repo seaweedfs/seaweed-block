@@ -34,7 +34,7 @@ type snapHolder struct {
 	mu    sync.Mutex
 	snaps map[string]string // name -> its backup label ("" for a snapshot without one)
 	posts int
-	mode  string // "", "lost" (taken, answer lost), "refuse", "unknown", "missing-<field>", "async", "async-stalled"
+	mode  string // "", "lost" (taken, answer lost), "refuse", "unknown", "missing-<field>", "async" (runs two reads), "async-stalled", "sync" (no operations)
 	srv   *httptest.Server
 	op    map[string]any // the asynchronous operation's result (modes async*)
 	reads int            // operation status reads
@@ -51,7 +51,7 @@ func newSnapHolder(t *testing.T) *snapHolder {
 			switch {
 			case h.op == nil:
 				http.NotFound(w, r)
-			case h.reads <= 2:
+			case h.reads <= 2 && strings.HasPrefix(h.mode, "async"):
 				_ = json.NewEncoder(w).Encode(map[string]any{"state": "running"})
 			case h.mode == "async-stalled":
 				_ = json.NewEncoder(w).Encode(map[string]any{"state": "stalled"})
@@ -105,7 +105,7 @@ func newSnapHolder(t *testing.T) *snapHolder {
 			}
 			return
 		}
-		if strings.HasPrefix(h.mode, "async") && r.Header.Get("Prefer") == "respond-async" {
+		if r.Header.Get("Prefer") == "respond-async" && h.mode != "sync" {
 			h.op, h.reads = answer, 0
 			w.Header().Set("Location", "/chunk/operations?volume=vol-a&request_id=op-1&verb=create")
 			w.WriteHeader(http.StatusAccepted)
@@ -1073,5 +1073,20 @@ func TestVolumeBackupStalledOperationIsUnknown(t *testing.T) {
 	code, out, errs := runBackup(env, "vol-a", "--name", "backup-async")
 	if code == 0 || !strings.Contains(errs, "unknown") || !strings.Contains(errs, "stalled") || strings.Contains(out, "snapshot backup-async of vol-a") {
 		t.Fatalf("stalled operation: %d\n%s\n%s", code, out, errs)
+	}
+}
+
+// A holder that answers synchronously, without a snapshot operation, is
+// older than this release: the backup reports an unknown outcome naming the
+// upgrade, and never reports the snapshot as taken.
+func TestVolumeBackupSynchronousHolderIsUnsupported(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	sh := newSnapHolder(t)
+	sh.setMode("sync")
+	sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(sh.srv.URL, "http://"), true)
+	code, out, errs := runBackup(env, "vol-a", "--name", "backup-sync")
+	if code == 0 || !strings.Contains(errs, "upgrade it") || strings.Contains(out, "snapshot backup-sync of vol-a") {
+		t.Fatalf("synchronous holder: %d %s %s", code, out, errs)
 	}
 }
