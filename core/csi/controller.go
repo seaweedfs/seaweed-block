@@ -101,6 +101,13 @@ func (s *ControllerServer) resolveKubernetesMetadata(ctx context.Context, spec *
 	return nil
 }
 
+// DeletePendingPrefix starts the answer to a delete blockmaster refuses for
+// the volume's state (a holder that has not released it, a pending move or
+// placement). In this release a Kubernetes volume's holder has no lease to
+// release, so an assigned volume's delete stays pending: the PV and the
+// volume's data on its node stay.
+const DeletePendingPrefix = "delete pending: the volume's holder has not released it, so blockmaster keeps the volume; the PV and the volume's data on its node stay"
+
 func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csipb.DeleteVolumeRequest) (*csipb.DeleteVolumeResponse, error) {
 	if req.GetVolumeId() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume ID is required")
@@ -109,6 +116,12 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csipb.DeleteVo
 		return nil, status.Error(codes.Unimplemented, "dynamic provisioning is not configured")
 	}
 	if err := s.provisioner.DeleteVolume(ctx, req.GetVolumeId()); err != nil {
+		// blockmaster refuses the delete of a volume whose holder has not
+		// released it (or whose move or placement is pending). That is a
+		// state, not a transient fault: answer it typed, never as Internal.
+		if status.Code(err) == codes.FailedPrecondition {
+			return nil, status.Errorf(codes.FailedPrecondition, "%s: %s", DeletePendingPrefix, status.Convert(err).Message())
+		}
 		return nil, status.Errorf(codes.Internal, "delete volume intent: %v", err)
 	}
 	return &csipb.DeleteVolumeResponse{}, nil
