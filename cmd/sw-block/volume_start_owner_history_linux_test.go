@@ -86,7 +86,7 @@ func TestVolumeStartPreparedTargetNeverBecomesTheLineOwner(t *testing.T) {
 				v.CtrlAddr = "127.0.0.1:29100"
 			}
 			code, _, errs := runStart(env, v, startOpts{Wait: time.Second})
-			if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") || strings.Contains(errs, "force-move") || strings.Contains(errs, "served by host-b") {
+			if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") || strings.Contains(errs, "sw-block ops workspace force-move") || strings.Contains(errs, "served by host-b") {
 				t.Fatalf("%s: code=%d enables=%d %s", host, code, h.called("enable"), errs)
 			}
 			after, e := rpc.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: "vol-a"})

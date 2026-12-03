@@ -9,6 +9,8 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/wsclient"
 )
 
+const unknownStartOwnerCost = "A line still at its first grant whose stop recorded no ACK has neither ownership proof. An operator who independently knows the correct host can use the force-move operation's --target-host option; START cannot choose or print that target."
+
 // A recorded release is final at its old epoch. Only the existing clean
 // move path can issue a new epoch; start never renews the released epoch.
 func prepareVolumeStart(ctx context.Context, v volumeSpec, stdout, stderr io.Writer) int {
@@ -17,11 +19,13 @@ func prepareVolumeStart(ctx context.Context, v volumeSpec, stdout, stderr io.Wri
 	ws, err := releaseQuery(setup, v.Master, v.VolumeID)
 	if err != nil {
 		fmt.Fprintf(stderr, "sw-block volume start: volume_start_owner_unknown: %v; the unit was not started\n", err)
+		fmt.Fprintln(stderr, unknownStartOwnerCost)
 		return wsExitRefusedLocally
 	}
 	owner := startLineOwner(ws, v)
 	if owner == "" {
 		fmt.Fprintln(stderr, "sw-block volume start: volume_start_owner_unknown: the current authority holder is unknown or inconsistent; the unit was not started")
+		fmt.Fprintln(stderr, unknownStartOwnerCost)
 		return wsExitRefusedLocally
 	}
 	if owner != v.ServerID || ws.GetLease().GetReplicaId() != v.ReplicaID {

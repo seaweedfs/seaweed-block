@@ -204,7 +204,7 @@ func TestVolumeStartMovedAwayNeverPrintsAForceCommand(t *testing.T) {
 			t.Cleanup(func() { releaseQuery = old })
 			v := h.spec(true)
 			code, _, errs := runStart(env, v, startOpts{Wait: time.Second})
-			if code != 2 || h.called("enable") != 0 || (fromMove && !strings.Contains(errs, "served by host-b")) || (!fromMove && !strings.Contains(errs, "volume_start_owner_unknown")) || strings.Contains(errs, "force-move") {
+			if code != 2 || h.called("enable") != 0 || (fromMove && !strings.Contains(errs, "served by host-b")) || (!fromMove && !strings.Contains(errs, "volume_start_owner_unknown")) || strings.Contains(errs, "sw-block ops workspace force-move") {
 				t.Fatalf("code=%d enable=%d %s", code, h.called("enable"), errs)
 			}
 		})
@@ -224,7 +224,7 @@ func TestVolumeStartConflictingOwnerFactsNeverSuggestForce(t *testing.T) {
 	}
 	t.Cleanup(func() { releaseQuery = old })
 	code, _, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second})
-	if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") || strings.Contains(errs, "force-move") {
+	if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") || strings.Contains(errs, "sw-block ops workspace force-move") {
 		t.Fatalf("code=%d %s", code, errs)
 	}
 }
@@ -235,7 +235,30 @@ func TestVolumeStartUnreadableOwnerHasNoForceAdvice(t *testing.T) {
 	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
 	h.lease.set(func(m *fakeLeaseMaster) { m.queryErr = fmt.Errorf("master unavailable") })
 	code, _, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second})
-	if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") || strings.Contains(errs, "force-move") {
+	if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") || strings.Contains(errs, "sw-block ops workspace force-move") {
 		t.Fatalf("code=%d %s", code, errs)
+	}
+}
+
+func TestVolumeStartUnknownOwnerExplainsTheFirstGrantCostWithoutChoosingAHost(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+	h.lease.set(func(m *fakeLeaseMaster) { m.revoking = true })
+	old := releaseQuery
+	releaseQuery = func(ctx context.Context, a, b string) (*control.WorkspaceStatus, error) {
+		ws, e := old(ctx, a, b)
+		ws.Moves = nil
+		return ws, e
+	}
+	t.Cleanup(func() { releaseQuery = old })
+	code, _, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second})
+	for _, want := range []string{"volume_start_owner_unknown", "first grant", "no ACK", "operator who independently knows", "force-move", "--target-host"} {
+		if !strings.Contains(errs, want) {
+			t.Fatalf("missing %q: code=%d %s", want, code, errs)
+		}
+	}
+	if code != 2 || h.called("enable") != 0 || strings.Contains(errs, "sw-block ops workspace force-move") || strings.Contains(errs, "--target-host s7") {
+		t.Fatalf("chose a target: code=%d %s", code, errs)
 	}
 }
