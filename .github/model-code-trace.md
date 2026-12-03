@@ -8,6 +8,12 @@ path and `Module.Action`. Repeat a path to list alternative actions that
 cover it. Paths are case-sensitive; directories and glob patterns are not
 expanded. Missing, empty or malformed mappings refuse the check.
 
+Source line numbers are not part of this file-wide mapping. Moving a function
+or test within its file does not change its model obligations or rewrite the
+table. The time-bound registry separately keys individual bounds by file,
+function, bound kind and occurrence; CI scans current source locations for
+diagnostics rather than committing those locations.
+
 The reviewed map uses the neutral public module names: `SnapshotRemoval`,
 `RestoreTarget`, `HolderInterface`, `EngineAdapter`, `StopAndRestart`,
 `MoveAdmission`, `Promotion`, `ProbeRound`, `FencingRound`, `VolumeCreate`,

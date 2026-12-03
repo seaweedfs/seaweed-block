@@ -35,6 +35,19 @@ class ModelTraceTests(unittest.TestCase):
     def test_unmapped_files_keep_existing_policy(self):
         self.assertEqual(checker.check("existing prose", ["docs/a.md", "core/a.go.bak"], self.mapping), [])
 
+    def test_line_only_rebase_keeps_committed_mapping_and_obligations(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "a.go"
+            mapping = Path(tmp) / "model-code-trace.tsv"
+            mapping.write_text("core/a.go\tEngineAdapter.Begin\n", encoding="utf-8")
+            committed = mapping.read_bytes()
+            for padding in ("", "// unrelated rebase\n\n\n"):
+                source.write_text(padding + "package a\nfunc begin() {}\n", encoding="utf-8")
+                actual = checker.read_mapping(mapping)
+                self.assertEqual(checker.check("EngineAdapter.Begin", ["core/a.go"], actual), [])
+                self.assertEqual(len(checker.check("Other.Begin", ["core/a.go"], actual)), 1)
+                self.assertEqual(mapping.read_bytes(), committed)
+
     def test_repository_map_covers_claimed_head_create(self):
         mapping = checker.read_mapping(SCRIPT.parent.parent / "model-code-trace.tsv")
         paths = ["core/frontend/chunkstore/layout/create.go"]
