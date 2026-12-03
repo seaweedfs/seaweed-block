@@ -405,7 +405,7 @@ func TestCutCLIOlderClientRefusesNewerHolder(t *testing.T) {
 			})
 			code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
 			answer := chunkErrorOut(t, out)
-			if code != chunkExitFailed || calls != 1 || answer.Code != "unsupported_api_version" || !strings.Contains(answer.Message, fmt.Sprintf("server cut API version %d", version)) || !strings.Contains(answer.Message, "CLI version 1") {
+			if code != chunkExitUnknown || calls != 1 || answer.Code != "unsupported_api_version" || !strings.Contains(answer.Message, fmt.Sprintf("server cut API version %d", version)) || !strings.Contains(answer.Message, "CLI version 1") {
 				t.Fatalf("version=%d code=%d calls=%d out=%s", version, code, calls, out)
 			}
 		})
@@ -424,6 +424,9 @@ func TestCutCLIUnsupportedVersionNeverStartsAnotherCut(t *testing.T) {
 		{"string", `"1"`, 202, false},
 		{"negative", `-1`, 202, false},
 		{"missing poll", ``, 202, true},
+		{"unversioned terminal poll", ``, 200, true},
+		{"unsupported refusal before admission", `99`, 409, false},
+		{"unsupported refusal after admission", `99`, 409, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls, posts := 0, 0
@@ -447,8 +450,37 @@ func TestCutCLIUnsupportedVersionNeverStartsAnotherCut(t *testing.T) {
 			if tc.admitted {
 				wantCalls = 2
 			}
-			if code != chunkExitFailed || posts != 1 || calls != wantCalls || answer.Code != "unsupported_api_version" || !strings.Contains(answer.Message, "CLI version 1") {
+			wantExit := chunkExitUnknown
+			if !tc.admitted && tc.status >= 400 {
+				wantExit = chunkExitFailed
+			}
+			if code != wantExit || posts != 1 || calls != wantCalls || answer.Code != "unsupported_api_version" || !strings.Contains(answer.Message, "CLI version 1") || !strings.Contains(answer.Message, "cut outcome not established") {
 				t.Fatalf("code=%d posts=%d calls=%d out=%s", code, posts, calls, out)
+			}
+		})
+	}
+}
+
+func TestCutCLIInvalidUnversionedInitialTerminalAnswerIsUnknown(t *testing.T) {
+	for _, tc := range []struct{ name, raw string }{
+		{"missing frontier", `{"volumeID":"v1","headGen":3}`},
+		{"missing generation", `{"volumeID":"v1","cutLSN":7}`},
+		{"wrong volume", `{"volumeID":"other","cutLSN":7,"headGen":3}`},
+		{"unexpected handle", `{"volumeID":"v1","cutID":"one-cut","cutLSN":7,"headGen":3}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			posts, calls := 0, 0
+			installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+				calls++
+				if r.Method == http.MethodPost {
+					posts++
+				}
+				return cutPollReply(200, tc.raw), nil
+			})
+			code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
+			answer := chunkErrorOut(t, out)
+			if code != chunkExitUnknown || calls != 1 || posts != 1 || answer.Code != "unsupported_api_version" || !strings.Contains(answer.Message, "cut outcome not established") {
+				t.Fatalf("code=%d calls=%d posts=%d out=%s", code, calls, posts, out)
 			}
 		})
 	}
