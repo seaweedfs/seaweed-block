@@ -775,10 +775,9 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		Frozen            bool   `json:"frozen,omitempty"`
 		FreezeStartedAtNs int64  `json:"freezeStartedAtNs,omitempty"`
 		AllowOverBudget   bool   `json:"allowOverBudget,omitempty"`
-		// Observe asks a plain detach for a handle (CutTime r7): the answer
-		// within timeoutMs, else in_progress with its id to poll at
-		// /chunk/cut?cutID=. Without it the plain detach keeps its total
-		// timeoutMs bound, as an older client expects.
+		// Observe is required with plain (CutTime r7): the answer within
+		// timeoutMs, else in_progress with the handle's id to poll at
+		// /chunk/cut?cutID=.
 		Observe    bool   `json:"observe,omitempty"`
 		DeadlineNs *int64 `json:"deadlineNs,omitempty"`
 	}
@@ -824,12 +823,17 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		executor.writeManualCut(w, h)
 		return
 	}
-	ctx, cancel := chunkContext(r, req.TimeoutMs)
-	if req.Plain { // M5 PlainStop -> Quiesce: offline work is bounded by its caller.
-		cancel()
-		const maxTimeoutMs = int64((1<<63 - 1) / time.Millisecond)
-		ctx, cancel = context.WithTimeout(r.Context(), time.Duration(min(req.TimeoutMs, maxTimeoutMs))*time.Millisecond)
+	if req.Plain {
+		// The observed handle (startPlainDetach) replaced the one-request
+		// plain detach.
+		if !req.Observe {
+			writeChunkErr(w, http.StatusBadRequest, codeBadRequest, false, "plain detach requires observe")
+			return
+		}
+		writeChunkErr(w, http.StatusConflict, "plain_detach_unsupported", false, "plain detach unsupported")
+		return
 	}
+	ctx, cancel := chunkContext(r, req.TimeoutMs)
 	defer cancel()
 	var res ChunkDetachResponse
 	var err error
@@ -839,15 +843,6 @@ func (s *StatusServer) handleChunkDetach(w http.ResponseWriter, r *http.Request)
 		// answering this typed refusal rather than an unknown-field 400.
 		writeChunkErr(w, http.StatusConflict, "frozen_detach_unsupported", false, "frozen detach is not supported in this release; stop the guest and send a plain detach")
 		return
-	} else if req.Plain {
-		plain, ok := ctl.(interface {
-			DetachPlain(context.Context, string) (ChunkDetachResponse, error)
-		})
-		if !ok {
-			writeChunkErr(w, http.StatusConflict, "plain_detach_unsupported", false, "plain detach unsupported")
-			return
-		}
-		res, err = plain.DetachPlain(ctx, req.VolumeID)
 	} else {
 		res, err = ctl.Detach(ctx, req.VolumeID)
 	}
