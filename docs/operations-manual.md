@@ -39,10 +39,12 @@ systemd and root access.
 
    ```sh
    # Ubuntu / Debian
-   sudo apt-get install -y nvme-cli chrony git curl         # iSCSI guests: also open-iscsi
+   sudo apt-get update && sudo apt-get install -y nvme-cli chrony git curl   # iSCSI guests: also open-iscsi
    # RHEL 9 / AlmaLinux 9 / Rocky 9
    sudo dnf install -y nvme-cli chrony git curl tar         # iSCSI guests: also iscsi-initiator-utils
+   # both
    sudo modprobe nvme_tcp
+   echo nvme_tcp | sudo tee /etc/modules-load.d/nvme_tcp.conf   # load it at every boot
    ```
 
    Lease safety needs bounded clock skew between hosts. chrony's default `makestep 1 3` is fine
@@ -54,6 +56,8 @@ systemd and root access.
 
    ```sh
    curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/4.53/linux_amd64.tar.gz
+   curl -fsSLO https://github.com/seaweedfs/seaweedfs/releases/download/4.53/linux_amd64.tar.gz.md5
+   md5sum linux_amd64.tar.gz; cat linux_amd64.tar.gz.md5          # the two sums must match
    tar -xzf linux_amd64.tar.gz                       # extracts ./weed
    sudo install -m 0755 weed /usr/local/bin/weed
    sudo mkdir -p /data/weed                          # SeaweedFS data: put it on a disk with room for the chunks
@@ -96,7 +100,7 @@ systemd and root access.
 
    ```sh
    TAG=v1.1.0
-   git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block
+   git clone --depth 1 --branch $TAG https://github.com/seaweedfs/seaweed-block && cd seaweed-block   # a tag warning here is harmless
    curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
    curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
    sha256sum -c --ignore-missing SHA256SUMS     # sw-block-<TAG>-linux-amd64.tar.gz: OK
@@ -191,7 +195,7 @@ with its size and home placement. A volume's record comes from the cluster spec:
      -e 's|^SWB_MASTER_WORKSPACE_RPC=.*|SWB_MASTER_WORKSPACE_RPC=true|' \
      -e 's|^SWB_MASTER_EXTRA_ARGS=.*|SWB_MASTER_EXTRA_ARGS=--cluster-spec /etc/sw-block/cluster-spec.yaml --lifecycle-store /var/lib/sw-block-master/lifecycle --chunk-filer 127.0.0.1:18888 --chunk-path /swblock/chunks|' \
      /etc/sw-block/blockmaster.env
-   grep -E '^SWB_MASTER_(TOPOLOGY|EXPECTED_SLOTS|WORKSPACE_RPC|EXTRA_ARGS)=' /etc/sw-block/blockmaster.env
+   sudo grep -E '^SWB_MASTER_(TOPOLOGY|EXPECTED_SLOTS|WORKSPACE_RPC|EXTRA_ARGS)=' /etc/sw-block/blockmaster.env
    ```
 
    The lifecycle store must be under `/var/lib/sw-block-master`, the unit's state directory. Any other path is
@@ -212,7 +216,9 @@ blockmaster reads the cluster spec only when it starts. After editing the spec, 
 ## 3. Create and attach a volume
 
 1. **Add the volume to the cluster spec** with its `size_bytes`, and restart blockmaster (section 2). Check it with
-   `sw-block ops workspace show --master 127.0.0.1:9180 --volume <volume>` (exit 0).
+   `sw-block ops workspace show --master 127.0.0.1:9180 --volume <volume>` (exit 0). (For a restore target, which has
+   no `size_bytes`, the same command exits 1 with `workspace move requires an existing RF1 volume` until the restore.
+   That is expected.)
 2. **Start it.** It needs root, and `--size` must equal the spec's `size_bytes`:
 
    ```sh
@@ -222,13 +228,19 @@ blockmaster reads the cluster spec only when it starts. After editing the spec, 
    ```
 
    For an **iSCSI** guest, add `--iscsi-listen 127.0.0.1:3260 --iqn iqn.2026-12.io.seaweedfs:v1`.
-   `--nvme-listen` stays required: the volume serves both protocols.
+   `--nvme-listen` stays required: the volume serves both protocols. With SELinux enforcing, `iscsid` may connect
+   only to ports labeled `iscsi_port_t` (3260 by default). For any other iSCSI port, label it **before discovery**:
+
+   ```sh
+   sudo dnf install -y policycoreutils-python-utils
+   sudo semanage port -a -t iscsi_port_t -p tcp <port>
+   ```
 
    The command does four things:
    - writes `/etc/sw-block/volumes/v1.env`;
    - starts `sw-blockvolume@v1.service`;
    - waits until the volume is Healthy (2 minutes by default);
-   - prints the attach command.
+   - prints the attach command. (Its hints say `sudo sw-block ...`; on RHEL, use `sudo /usr/local/bin/sw-block ...`.)
 
    Running it again with the same flags answers `unchanged`. Different flags are refused
    (`exists with other settings ... pass --replace`).
@@ -236,7 +248,7 @@ blockmaster reads the cluster spec only when it starts. After editing the spec, 
 3. **Attach the guest.** For NVMe/TCP, use the command the start printed:
 
    ```sh
-   sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n nqn.2026-05.io.seaweedfs:v1
+   sudo nvme connect -t tcp -a 127.0.0.1 -s 4420 -n nqn.2026-05.io.seaweedfs:v1 --ctrl-loss-tmo=180 --reconnect-delay=2
    lsblk -o NAME,SIZE,MODEL                  # the new 4G device, model "SeaweedFS V3 BlockVol"
    ```
 
@@ -247,6 +259,15 @@ blockmaster reads the cluster spec only when it starts. After editing the spec, 
    sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 127.0.0.1:3260 --login
    lsblk -o NAME,SIZE,VENDOR,MODEL           # the new 4G sd device, vendor "SeaweedF", model "BlockVol"
    ```
+
+   - **iscsid and the initiator name.** `iscsid` starts on first use, and it creates `/etc/iscsi/initiatorname.iscsi`
+     then. You don't need to enable or configure either.
+   - **Boot.** Discovery records the target with `node.startup = automatic`, so the initiator logs in again at boot,
+     possibly before the volume serves. To log in yourself once the volume serves, set it to manual:
+     `sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -p 127.0.0.1:3260 --op update -n node.startup -v manual`.
+   - **Telling volumes apart.** With several volumes attached, find each device by its name instead of by order.
+     For iSCSI, run `ls -l /dev/disk/by-path/ | grep <iqn>` (for example `...:3261-iscsi-iqn...:v2-lun-0 -> ../../sdc`).
+     For NVMe/TCP, run `sudo nvme list-subsys`, which shows each NQN with its controller.
 
 4. **Make a filesystem and mount it.** Run `mkfs` only the first time: it erases the volume.
 
@@ -350,13 +371,8 @@ product loop, which this setup does not run.)
 3. **Attach it** as in section 3, but do **not** run `mkfs`: the data is the snapshot's.
    - **XFS next to its source.** The restored filesystem has its source's UUID, so mount it with
      `sudo mount -o nouuid /dev/<device> /mnt/v2`.
-   - **SELinux and iSCSI.** `iscsid` may connect only to ports labeled `iscsi_port_t` (3260 by default). Label the
-     new port before logging in:
-
-     ```sh
-     sudo dnf install -y policycoreutils-python-utils
-     sudo semanage port -a -t iscsi_port_t -p tcp 3261
-     ```
+   - **SELinux and iSCSI.** Label the new port (3261 here) before discovery, as in section 3:
+     `sudo semanage port -a -t iscsi_port_t -p tcp 3261`.
 
 **Verify a store** read-only:
 
@@ -385,6 +401,9 @@ sw-block ops chunk snapshot-delete --master 127.0.0.1:9180 --volume v1 --chunk-f
 ```
 
 A snapshot that a restored volume depends on cannot be deleted until that volume is deleted (section 6).
+
+One snapshot delete per volume at a time: a second delete answers `no_progress ... another transaction is open` until
+the first one's cleaning pass (up to `--chunk-maintenance-interval`, 1 h). Keep retrying it with the same request id.
 
 ## 6. Delete a volume
 
@@ -417,7 +436,11 @@ A deleted name is never created again. To delete the restored volume `v2`:
    - It answers `{"volume":"v2-<id8>","state":"deleted"}`.
    - Before the horizon it answers `not_admitted ... live until <time>` and deletes nothing. Run the same command,
      with the same request id, after that time.
-   - The delete removes the store and blockmaster's placement of the volume.
+   - The delete removes the volume's data and snapshots. A small tombstone stays (`HEAD`, `VOLUME` and empty
+     directories under `/swblock/chunks/v2-<id8>/`): it keeps the name from being created again. Do not remove it.
+   - In v1.1.0, blockmaster keeps the deleted volume's authority record. After step 4, cluster status stays
+     `degraded` for it (`observed_replicas_below_desired`), and `ops workspace show --volume v2` answers
+     `workspace: volume is being deleted`. Both are expected, and they do not affect other volumes.
 
 4. **Remove the volume from the cluster spec**, restart blockmaster, and remove the settings file:
 
@@ -425,8 +448,9 @@ A deleted name is never created again. To delete the restored volume `v2`:
    sudo rm /etc/sw-block/volumes/v2.env
    ```
 
-5. **(v1.1.0) Remove the leftover list pages** (section 11). The `v2-<id8>` value is the directory from the delete's
-   answer:
+5. **(v1.1.0) Remove the leftover list pages** (section 11). This step is needed only if a snapshot of the volume
+   was deleted; otherwise there is nothing to remove, and the command answers the same way (HTTP 204). The `v2-<id8>`
+   value is the directory from the delete's answer:
 
    ```sh
    curl -X DELETE 'http://127.0.0.1:8888/swblock/chunks/v2-<id8>/lists/?recursive=true'
@@ -438,8 +462,17 @@ remove it from the spec, blockmaster keeps its placement: cluster status stays `
 
 ## 7. Upgrade and finalize the v1.1 format
 
-This section starts from a v1.0.x cluster installed as in sections 1 and 2, with the v1.0.x tag. Get the new
-release as in section 1, step 1, and run the commands below from that directory. After the upgrade, the cluster keeps
+This section starts from a v1.0.2 cluster installed as in sections 1 and 2 with `TAG=v1.0.2`. Two differences apply
+to v1.0.x:
+
+- **No tarball.** v1.0.x releases have no tarball and no `SHA256SUMS`, so take the binaries from the release image
+  (or build them), as in section 1's alternatives. To check them, `./blockvolume --version` must print the same commit
+  as `git rev-parse HEAD` in the tag's clone (v1.0.2 is `2a91bfee...`).
+- **No format-level checks.** Section 2's format-level checks do not exist on v1.0.x: skip the `journalctl` line and
+  `sw-block cluster format-level`. `sw-block ops workspace show` works.
+
+Get the new release as in section 1, step 1, **in a new, empty directory** (the v1.0.2 clone already has the name
+`seaweed-block`), and run the commands below from there. After the upgrade, the cluster keeps
 writing the v1.0 format until you finalize. Until then you can go back.
 
 1. **The CLI first.** Install the new `sw-block`:
@@ -579,7 +612,8 @@ Each `FAIL` names its section in [Troubleshooting](troubleshooting.md).
   404`.
 - **A stopped volume** fails its holder checks (`host.heartbeat`, `volume.lease`, `volume.frontend`,
   `volume.chunkstore`, `volume.cut`, `versions.equal`, and others). Some of the printed cures do not apply. Cluster
-  status shows the cluster `blocked` until the volume runs again or is deleted (section 6).
+  status shows the cluster `blocked` or `degraded` until the volume runs again. A volume deleted in v1.1.0 stays
+  `degraded` (section 6).
 
 Two FAILs do not mean a fault in v1.1.0:
 
@@ -602,7 +636,7 @@ without it the answer is HTTP 400 `missing volume query param`. Every field is i
 
 | Route | What it shows |
 |---|---|
-| `curl -s '127.0.0.1:9203/status?volume=v1'` | health, `FormatLevel`, `NotReadyReason`, `MasterWait`, `RecoveryWait` |
+| `curl -s '127.0.0.1:9203/status?volume=v1'` | health and `FormatLevel`; `NotReadyReason`, `MasterWait` and `RecoveryWait` only while the volume is not ready |
 | `curl -s '127.0.0.1:9203/status/recovery-progress?volume=v1'` | `CounterProgressAt`, `LastProgress`, `Stalled`, `AwaitingAuthority`, `FenceBytes`, `ReplayRecords` |
 | `curl -s '127.0.0.1:9203/status/durable?volume=v1'` | `CheckpointPersistence` with the reclaim progress (`ReclaimedBytes`, `FlusherPhase`, `LastExtentWrite`) and the fence counters (`FenceZeroed`, `FenceSkips`) |
 | `curl -s '127.0.0.1:9203/status/peers?volume=v1'` | replication |
@@ -621,7 +655,7 @@ Volume status (`/status?volume=<id>`, heartbeats, cluster status):
 
 | What you see | Meaning | What to do |
 |---|---|---|
-| `NotReadyReason: lease_not_held`, `MasterWait.Reason: unreachable` | The holder cannot reach blockmaster, so it has no lease and serves nothing. After about 20 s it exits 75 and systemd restarts it 5 s later: the status page is gone for those seconds, and the guest reconnects by itself. | Start or reach blockmaster. The volume serves again by itself. |
+| `NotReadyReason: lease_not_held`, `MasterWait.Reason: unreachable` | The holder cannot reach blockmaster, so it has no lease and serves nothing. Until its lease expires (about 15-20 s after its last renewal) the old process still reports `Healthy: true`. Then it exits 75 and systemd restarts it 5 s later: the status page is gone for those seconds, the restarted process shows these fields, and the guest reconnects by itself. | Start or reach blockmaster. The volume serves again by itself. |
 | `RecoveryWait: awaiting_authority` (recovery-progress `AwaitingAuthority: true`) | Recovery finished, and the volume waits for blockmaster's assignment. The startup window is paused. | As above. |
 | `recovery_stalled` | No recovery step completed for a whole startup window. | Look for disk starvation (section 8). The volume serves no I/O and continues once the disk serves it. |
 | `binary_too_old` | The holder's binary reads an older format than the cluster's, so it gets no assignment. | Upgrade that host to v1.1 (section 7). |
@@ -646,17 +680,17 @@ says otherwise.
 | `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
 | `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | Restart the holder (section 7). |
-| `no_progress` (retryable) | snapshot, snapshot-delete | Either (a) a snapshot stalled: retrying with the same request id settles it, which can take several minutes (for example right after a finalize, section 7); or (b) a snapshot delete is blocked by a restored volume that depends on the snapshot, and retrying does not help until that volume is deleted. | (a) Keep retrying with the same id. (b) Delete the dependent volume first (section 6), or keep the snapshot. |
+| `no_progress` (retryable) | snapshot, snapshot-delete | Either (a) a snapshot stalled: retrying with the same request id settles it, which can take several minutes (for example right after a finalize, section 7); or (b) a snapshot delete is blocked by a restored volume that depends on the snapshot, and retrying does not help until that volume is deleted; or (c) `another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | (a) Keep retrying with the same id. (b) Delete the dependent volume first (section 6), or keep the snapshot. (c) Keep retrying with the same id; it settles after that pass. |
 | `outcome_unknown` | various | The request may or may not have taken effect. | See below. |
 | `snapshot_exists`, `snapshot_limit` | snapshot | The name is taken, or there are too many snapshots. | Use another name, or delete old snapshots. |
-| `snapshot_not_found` | restore | No snapshot has that name. | Check `ops chunk snapshots`. |
+| `snapshot_not_found` | restore | No snapshot has that name. (To see it, you need a target in the spec; there is no need to provoke it.) | Check `ops chunk snapshots`. |
 | `not_found` | snapshot-delete | No snapshot has that name. | Nothing to delete. |
 | `snapshot_deleting` | snapshot, restore | The snapshot is being deleted. | Wait for the delete. |
 | `target_exists` | restore | The target already exists: an entry with `size_bytes`, or another restore request's target. | Use a new target name (a deleted name is never created again). |
 | `volume_not_found` | volume-delete | No volume has that name. | Check the name. (A spec entry backed out before a restore, section 6.) |
 | `geometry_mismatch`, `not_chunk_volume`, `invalid_name` | restore, snapshot | The target or the name does not fit. | Correct the command. |
 | guests refusal (exit 2) | `volume stop` | A guest is still connected. | Unmount, disconnect (NVMe or iSCSI), and stop again (section 4). |
-| `exists with other settings ... pass --replace` (exit 1) | `volume start` | The volume's settings file has other flags. | Use the same flags, or add `--replace` to change them. |
+| `exists with other settings` and `pass --replace` (exit 1) | `volume start` | The volume's settings file has other flags. | Use the same flags, or add `--replace` to change them. |
 
 **After an unknown outcome.**
 
