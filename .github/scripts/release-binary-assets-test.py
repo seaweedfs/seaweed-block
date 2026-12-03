@@ -7,16 +7,24 @@ REV = "a" * 40
 DIGEST = "example.invalid/block@sha256:" + "b" * 64
 
 class ReleaseAssets(unittest.TestCase):
-    def run_case(self, bad=None, existing=True, tag="v1.1.1"):
+    def run_case(self, bad=None, mode="revision", existing=True, tag="v1.1.1",
+                 docker_rm_rc=0, rm_rc=0, publish_rc=0):
         with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp); tools=root/"tools"; tools.mkdir(); image=root/"image"; image.mkdir()
+            root=Path(tmp); tools=root/"tools"; tools.mkdir(); image=root/"image"; image.mkdir()
             expected={}
             for name in ("blockmaster", "blockvolume", "sw-block"):
-                revision = "c"*40 if bad == name else REV
-                data = (f"#!/bin/sh\necho '{name} revision={revision} modified=false'\n").encode()
+                revision=REV; modified="false"; suffix=""; status=0
+                if bad == name:
+                    if mode == "revision": revision="c"*40
+                    elif mode == "dirty": modified="true"
+                    elif mode == "unknown": revision="unknown"
+                    elif mode == "lab": suffix=" LAB BUILD(example)"
+                    elif mode == "provenance-failure": status=17
+                    else: self.fail("invalid fixture mode")
+                data=(f"#!/bin/sh\necho '{name} revision={revision} modified={modified}{suffix}'\nexit {status}\n").encode()
                 (image/name).write_bytes(data); (image/name).chmod(0o755); expected[name]=data
-            log=root/"calls.jsonl"
-            common = """#!/usr/bin/env python3
+            log=root/"calls.jsonl"; state=root/"release.json"; state.write_text(json.dumps({"prerelease":"-" not in tag}))
+            common="""#!/usr/bin/env python3
 import json,os,pathlib,shutil,sys
 args=sys.argv[1:]
 with open(os.environ['CALLS'],'a') as f: f.write(json.dumps([pathlib.Path(sys.argv[0]).name,*args])+chr(10))
@@ -24,22 +32,33 @@ with open(os.environ['CALLS'],'a') as f: f.write(json.dumps([pathlib.Path(sys.ar
             (tools/"docker").write_text(common+"""
 if args[0]=='create': print('owned-container')
 elif args[0]=='cp': shutil.copy2(pathlib.Path(os.environ['IMAGE'])/args[1].rsplit('/',1)[1],args[2])
+elif args[0]=='rm': sys.exit(int(os.environ['DOCKER_RM_RC']))
+""")
+            (tools/"rm").write_text(common+"""
+if os.environ['RM_RC']!='0': sys.exit(int(os.environ['RM_RC']))
+shutil.rmtree(args[-1])
 """)
             (tools/"gh").write_text(common+"""
 if args[:2]==['release','view']: sys.exit(0 if os.environ['EXISTING']=='1' else 1)
+if args[1] in ('edit','create'):
+    flag=next((a for a in args if a.startswith('--prerelease')), '--prerelease=false')
+    pathlib.Path(os.environ['STATE']).write_text(json.dumps({'prerelease':flag in ('--prerelease','--prerelease=true')}))
+if args[1] in ('upload','create'): sys.exit(int(os.environ['PUBLISH_RC']))
 """)
             for tool in tools.iterdir(): tool.chmod(0o755)
             out=root/"assets"
-            env=dict(os.environ,PATH=str(tools)+os.pathsep+os.environ['PATH'],CALLS=str(log),IMAGE=str(image),EXISTING=str(int(existing)),GITHUB_REPOSITORY='example/block')
-            result=subprocess.run(['bash',str(HERE/'release-binary-assets.sh'),DIGEST,REV,tag,str(out)],env=env,capture_output=True,text=True,timeout=15)
+            env=dict(os.environ,PATH=str(tools)+os.pathsep+os.environ['PATH'],CALLS=str(log),IMAGE=str(image),
+                     EXISTING=str(int(existing)),STATE=str(state),GITHUB_REPOSITORY='example/block',
+                     DOCKER_RM_RC=str(docker_rm_rc),RM_RC=str(rm_rc),PUBLISH_RC=str(publish_rc))
+            result=subprocess.run(['bash',str(HERE/'release-binary-assets.sh'),DIGEST,REV,tag,str(out)],
+                                  env=env,capture_output=True,text=True,timeout=15)
             calls=[json.loads(line) for line in log.read_text().splitlines()] if log.exists() else []
+            primary=(17 if mode=='provenance-failure' else 1) if bad else publish_rc
+            self.assertEqual(result.returncode,primary or docker_rm_rc or rm_rc,result.stderr)
             if bad:
-                self.assertNotEqual(result.returncode,0,result.stdout)
-                self.assertIn('revision mismatch',result.stderr)
                 self.assertFalse(any(c[0]=='gh' for c in calls),calls)
                 self.assertFalse((out/'SHA256SUMS').exists())
-            else:
-                self.assertEqual(result.returncode,0,result.stderr)
+            elif not publish_rc:
                 archive=out/f'sw-block-{tag}-linux-amd64.tar.gz'
                 with tarfile.open(archive) as tar:
                     self.assertEqual(set(tar.getnames()),set(expected))
@@ -47,15 +66,27 @@ if args[:2]==['release','view']: sys.exit(0 if os.environ['EXISTING']=='1' else 
                 subprocess.run(['sha256sum','--check','SHA256SUMS'],cwd=out,check=True,capture_output=True)
                 command='upload' if existing else 'create'
                 self.assertTrue(any(c[:3]==['gh','release',command] for c in calls),calls)
-                if '-rc' in tag: self.assertIn('--prerelease',next(c for c in calls if c[:3]==['gh','release','create']))
+                self.assertEqual(json.loads(state.read_text())['prerelease'],'-' in tag)
             self.assertEqual(calls[0],['docker','pull',DIGEST])
             self.assertIn(['docker','create',DIGEST],calls)
-            self.assertEqual(calls[-1],['docker','rm','owned-container'])
+            self.assertEqual(calls[-2],['docker','rm','owned-container'])
+            self.assertEqual(calls[-1][:4],['rm','-rf','--',calls[-1][-1]])
+            if not rm_rc: self.assertFalse(Path(calls[-1][-1]).exists())
 
-    def test_upload_unchanged_bytes_and_checksums(self): self.run_case()
-    def test_create_prerelease(self): self.run_case(existing=False,tag='v1.1.1-rc1')
-    def test_each_binary_must_match_revision(self):
+    def test_release_kind_on_create_and_existing(self):
+        for existing in (False,True):
+            for tag in ('v1.1.1','v1.1.1-rc1'):
+                with self.subTest(existing=existing,tag=tag): self.run_case(existing=existing,tag=tag)
+
+    def test_every_binary_refuses_invalid_provenance(self):
         for name in ('blockmaster','blockvolume','sw-block'):
-            with self.subTest(binary=name): self.run_case(bad=name)
+            for mode in ('revision','dirty','unknown','lab','provenance-failure'):
+                with self.subTest(binary=name,mode=mode): self.run_case(bad=name,mode=mode)
+
+    def test_cleanup_preserves_primary_error_and_tries_both(self):
+        self.run_case(publish_rc=37,docker_rm_rc=41,rm_rc=43)
+        self.run_case(bad='blockmaster',mode='provenance-failure',docker_rm_rc=41,rm_rc=43)
+        self.run_case(docker_rm_rc=41)
+        self.run_case(rm_rc=43)
 
 if __name__=='__main__': unittest.main()

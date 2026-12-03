@@ -9,8 +9,17 @@ image=$1; revision=$2; tag=$3; out=$4
 work=$(mktemp -d)
 container=
 cleanup() {
-  if [ -n "$container" ]; then docker rm "$container" >/dev/null; fi
-  rm -rf -- "${work:?}"
+  local status=$? cleanup_status=0 next_status=0
+  trap - EXIT
+  if [ -n "$container" ]; then
+    docker rm "$container" >/dev/null || cleanup_status=$?
+  fi
+  rm -rf -- "${work:?}" || {
+    next_status=$?
+    if [ "$cleanup_status" = 0 ]; then cleanup_status=$next_status; fi
+  }
+  if [ "$status" = 0 ]; then status=$cleanup_status; fi
+  exit "$status"
 }
 trap cleanup EXIT
 mkdir -p "$work/bin"
@@ -28,10 +37,13 @@ mkdir -p "$out"
 asset="sw-block-${tag}-linux-amd64.tar.gz"
 tar -C "$work/bin" -czf "$out/$asset" blockmaster blockvolume sw-block
 (cd "$out" && sha256sum "$asset" >SHA256SUMS)
+prerelease=false
+if [[ "$tag" == *-* ]]; then prerelease=true; fi
 if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+  gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --prerelease="$prerelease"
   gh release upload "$tag" "$out/$asset" "$out/SHA256SUMS" --repo "$GITHUB_REPOSITORY" --clobber
 else
   args=(--repo "$GITHUB_REPOSITORY" --verify-tag --title "Seaweed Block $tag" --generate-notes)
-  if [[ "$tag" == *-* ]]; then args+=(--prerelease); fi
+  args+=(--prerelease="$prerelease")
   gh release create "$tag" "$out/$asset" "$out/SHA256SUMS" "${args[@]}"
 fi
