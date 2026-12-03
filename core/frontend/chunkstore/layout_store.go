@@ -101,13 +101,6 @@ func DecodeLayoutHeadEntry(e *filerpb.Entry, id layout.VolumeID) (layout.Head, e
 
 func (s *LayoutStore) UpdateHead(ctx context.Context, expectedGen uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	started := time.Now()
-	if s.publicationAdmission != nil {
-		done, err := s.publicationAdmission.publisher(ctx)
-		if err != nil {
-			return err
-		}
-		defer done()
-	}
 	if !cause.Known() {
 		return fmt.Errorf("chunkstore: HEAD update with cause %q, not a census row", cause)
 	}

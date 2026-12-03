@@ -141,11 +141,22 @@ func releaseInitialCleanAdmission(ctx context.Context) {
 	}
 }
 
-// publishingStore scopes admission to each conditional HEAD write, never the
+// publishingStore scopes admission to each read/compute/CAS transition, never the
 // surrounding enumeration, object copying, receipt settlement, or delete loop.
 // The clone shares counters/backends; the plain Store remains a low-level view.
 func (c *BCatalog) publishingStore(v VolumeRef, s *LayoutStore) *LayoutStore {
 	view := *s
 	view.publicationAdmission = &c.cleaningCursor(v).admission
 	return &view
+}
+
+// BeginHeadPublication is the kernel's optional scheduling hook, called before
+// reading the HEAD of one transition and released after its CAS/no-op/error.
+// Plain low-level and authority stores do not register. UpdateHead itself must
+// not acquire: runTransition already owns the interest and prepared generation.
+func (s *LayoutStore) BeginHeadPublication(ctx context.Context) (func(), error) {
+	if s.publicationAdmission == nil {
+		return func() {}, nil
+	}
+	return s.publicationAdmission.publisher(ctx)
 }

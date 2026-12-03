@@ -16,17 +16,21 @@ publication, never for the surrounding multi-step operation.
 | `LayoutRemote.beginSessionLocked` | session acquisition, after cancelling and joining its own cleaner |
 | `BCatalog.Retain` | each individual `RunRetireSnapshot`; planning and other retirements hold no interest |
 | `BCatalog.DeleteSnapshot` | one legacy delete transition |
-| `BCatalog.RunSnapshotDeleteOperation` | its publishing store registers each conditional HEAD write; receipt reads, receipt settlement, callbacks and intent staging hold no interest |
-| `BCatalog.Restore` | publishing store views register each source or target HEAD write; root copying and dependency enumeration hold no interest |
-| `BCatalog.ReleaseTarget` | each source/target conditional HEAD write |
-| `BCatalog.DeleteVolume` | each target or discovered source conditional HEAD write; object enumeration and reclamation hold no interest |
+| `BCatalog.RunSnapshotDeleteOperation` | its publishing store registers each read/compute/CAS transition; receipt reads, receipt settlement, callbacks and intent staging hold no interest |
+| `BCatalog.Restore` | publishing store views register each source or target transition; root copying and dependency enumeration hold no interest |
+| `BCatalog.ReleaseTarget` | each source/target transition |
+| `BCatalog.DeleteVolume` | each target or discovered source transition; object enumeration and reclamation hold no interest |
 | `BCatalog.CleanSnapshotDeletePage` | one bounded intent-page continuation |
 | `LayoutRemote.Clean` intent loop | one bounded intent-page continuation at a time, before opening clean activity |
 
-`publishingStore` is a shallow view with shared backends and counters. Its
-`UpdateHead` acquires admission around one conditional write; it does not reread,
-retry, or change the expected generation. If cleaning moved HEAD while it waited,
-the original CAS refuses stale preparation. Plain `Store` views remain unchanged
+`publishingStore` is a shallow view with shared backends and counters. Its optional
+`BeginHeadPublication` hook is called by `runTransition` before reading HEAD and
+released after the single compute/CAS, no-op or error. `UpdateHead` does not
+register again. Waiting only at CAS would make the read generation stale when
+the preceding clean batch closes. The hook does not retry or change an externally
+supplied expected base; an already prepared intent can still refuse a stale base
+and must be resumed through its original caller protocol.
+Plain `Store` views remain unchanged
 for low-level/authority users. Multi-volume operations never hold several
 admissions while copying or enumerating; each publication releases before the
 next one. The scheduling state per volume is O(1).
@@ -72,7 +76,13 @@ retirement after it registers: a real new `LayoutRemote.Clean` must let it publi
 first, then transfer initial admission to real catalog page batches.
 `TestMaintenanceRetainPlanningDoesNotRegister` proves planning does not hold the
 mark. `TestMaintenancePublishingStoreScopesOneConditionalWrite` proves reads and
-plain stores remain unregistered, a conditional publication waits and registers,
+plain stores remain unregistered, a read/compute/CAS publication waits and registers,
 and its interest ends on return. Existing delete-during-clean and released-token
 controls preserve A3 and the original kernel semantics. These native controls do
 not claim Linux/race or scale qualification.
+
+`TestMaintenanceReleasePublicationReadsAfterBatchClose` opens a real clean
+activity, then starts the real dependent-release kernel transition. It must
+wait before reading HEAD, survive the close's generation advance, and remove
+the dependent successfully. The old CAS-only registration fails this control
+with ErrPrecondition. No stale-proposal retry is introduced.

@@ -508,7 +508,7 @@ func TestMaintenancePublishingStoreScopesOneConditionalWrite(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		h, found, err := view.ReadHead(ctx)
+		_, found, err := view.ReadHead(ctx)
 		if err != nil || !found {
 			t.Fatalf("read: %v %v", found, err)
 		}
@@ -519,7 +519,19 @@ func TestMaintenancePublishingStoreScopesOneConditionalWrite(t *testing.T) {
 			t.Fatal("read or plain low-level store registered")
 		}
 		result := make(chan error, 1)
-		go func() { result <- view.UpdateHead(ctx, h.Gen, h, layout.CauseDependentRelease) }()
+		go func() {
+			done, err := view.BeginHeadPublication(ctx)
+			if err != nil {
+				result <- err
+				return
+			}
+			defer done()
+			fresh, _, err := view.ReadHead(ctx)
+			if err == nil {
+				err = view.UpdateHead(ctx, fresh.Gen, fresh, layout.CauseDependentRelease)
+			}
+			result <- err
+		}()
 		synctest.Wait()
 		g.mu.Lock()
 		pending = g.publishers
@@ -562,4 +574,54 @@ func TestMaintenanceRetainReleasesBetweenRetirements(t *testing.T) {
 	if err != nil || len(result.Deleted) != 2 || reports != 2 {
 		t.Fatalf("retirements: %+v reports=%d err=%v", result, reports, err)
 	}
+}
+
+func TestMaintenanceReleasePublicationReadsAfterBatchClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cat, ref, st, _ := cleanFixture(t)
+		target := newRef(t, "dependent")
+		h, _, err := st.ReadHead(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sn := h.Snapshots["s"]
+		sn.Dependents = []layout.Dependent{{Target: target.Name, TargetID: target.ID, Root: sn.Root}}
+		h.Snapshots["s"] = sn
+		if err := st.UpdateHead(ctx, h.Gen, h, layout.CauseDependentAdd); err != nil {
+			t.Fatal(err)
+		}
+		g := &cat.cleaningCursor(ref).admission
+		release, err := g.batch(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := layout.RunBeginClean(ctx, st, cleanHolder, "publication-wait"); err != nil {
+			t.Fatal(err)
+		}
+		result := make(chan error, 1)
+		go func() {
+			_, err := layout.RunReleaseDependent(ctx, cat.publishingStore(ref, st), target.ID)
+			result <- err
+		}()
+		synctest.Wait()
+		g.mu.Lock()
+		pending := g.publishers
+		g.mu.Unlock()
+		if pending != 1 {
+			t.Fatalf("release did not register: %d", pending)
+		}
+		if _, err := layout.RunEndClean(ctx, st, cleanHolder, "publication-wait", layout.CauseCleanEnd); err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if err := <-result; err != nil {
+			t.Fatalf("release prepared against batch generation instead of waiting before its read: %v", err)
+		}
+		h, _, err = st.ReadHead(ctx)
+		if err != nil || h.Activity.Kind != layout.ActIdle || len(h.Snapshots["s"].Dependents) != 0 {
+			t.Fatalf("release did not publish after batch close: %+v %v", h, err)
+		}
+	})
 }
