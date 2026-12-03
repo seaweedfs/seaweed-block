@@ -5,11 +5,11 @@ import (
 	"errors"
 	"log"
 	"strconv"
-	"strings"
 	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
 	"github.com/seaweedfs/seaweed-block/core/geometry"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -106,10 +106,6 @@ func (s *ControllerServer) resolveKubernetesMetadata(ctx context.Context, spec *
 // the volume's state (FailedPrecondition): blockmaster's reason follows it.
 const DeletePendingPrefix = "delete pending: blockmaster keeps the volume"
 
-// holderNotReleased is the part of blockmaster's refusal that names a
-// holder which has not released the volume.
-const holderNotReleased = "live authority requires clean revocation ACK"
-
 // HolderNotReleasedNote follows a live-holder refusal: in this release a
 // Kubernetes volume's holder has no lease to release, so its delete stays
 // pending, and the note says how long the data stays.
@@ -128,7 +124,7 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csipb.DeleteVo
 		// store): answer it typed with its reason, never as Internal.
 		if status.Code(err) == codes.FailedPrecondition {
 			reason := status.Convert(err).Message()
-			if strings.Contains(reason, holderNotReleased) {
+			if lifecycleclient.Reason(err) == lifecycleclient.ReasonHolderNotReleased {
 				return nil, status.Errorf(codes.FailedPrecondition, "%s (%s): %s", DeletePendingPrefix, HolderNotReleasedNote, reason)
 			}
 			return nil, status.Errorf(codes.FailedPrecondition, "%s: %s", DeletePendingPrefix, reason)
