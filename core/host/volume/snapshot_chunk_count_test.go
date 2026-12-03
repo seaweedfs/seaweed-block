@@ -40,9 +40,18 @@ func TestSnapshotAfter200MiBWritesOmitsUncomputedChunkCount(t *testing.T) {
 		}
 	}
 	ctl := NewChunkControl(dp, f.Catalog, f.Ref)
+	c := ctl.(*chunkControl)
+	// Registered after the provider's Close, so it runs first on every path:
+	// the operation worker is joined, bounded, before storage closes.
+	t.Cleanup(func() {
+		jctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := c.closeSnapshotOperations(jctx); err != nil {
+			t.Errorf("join the snapshot operation worker: %v", err)
+		}
+	})
 	server := chunkServer(t, ctl, true)
 	// A snapshot is an operation: its succeeded result is the public answer.
-	c := ctl.(*chunkControl)
 	request := ChunkSnapshotRequest{Name: "daily", RequestID: "count-regression"}
 	for _, label := range []string{"create", "replay"} {
 		admitted, err := c.startSnapshotOperation(ctx, "v1", request)
@@ -69,9 +78,6 @@ func TestSnapshotAfter200MiBWritesOmitsUncomputedChunkCount(t *testing.T) {
 			t.Fatalf("%s did not snapshot all 200 MiB of writes: %v %s", label, err, result)
 		}
 		assertNoSnapshotChunkCount(t, result)
-	}
-	if err := c.closeSnapshotOperations(ctx); err != nil {
-		t.Fatal(err)
 	}
 	w := serve(t, server, http.MethodGet, "/chunk/snapshots?volume=v1", "", "")
 	if w.Code != http.StatusOK {
