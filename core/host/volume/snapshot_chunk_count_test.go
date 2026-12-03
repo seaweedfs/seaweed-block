@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"os"
 	"testing"
 	"time"
 
@@ -43,14 +45,15 @@ func TestSnapshotAfter200MiBWritesOmitsUncomputedChunkCount(t *testing.T) {
 	c := ctl.(*chunkControl)
 	// Registered after the provider's Close, so it runs first on every path:
 	// it cancels the operation worker and joins it, bounded, before storage
-	// closes. A worker still alive after the bound stops the test binary
-	// (panic), so no storage close, TempDir cleanup or later test runs
-	// beside it.
+	// closes. A worker still alive after the bound exits the test binary at
+	// once (a panic would still run the later cleanups), so no storage
+	// close, TempDir cleanup or later test runs beside it.
 	t.Cleanup(func() {
 		jctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		if err := c.closeSnapshotOperations(jctx); err != nil {
-			panic("snapshot operation worker still running after its 30 s join bound (" + err.Error() + "); stopping the test binary rather than closing storage under it")
+			fmt.Fprintln(os.Stderr, "FAIL: snapshot operation worker still running after its 30 s join bound ("+err.Error()+"); exiting the test binary rather than closing storage under it")
+			os.Exit(1)
 		}
 	})
 	server := chunkServer(t, ctl, true)
