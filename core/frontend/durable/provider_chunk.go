@@ -2024,7 +2024,9 @@ func (p *DurableProvider) retryUnknownDetach(volumeID string, h *volHandle, laye
 				how, _, err = layer.SettleDetach(ctx)
 			}
 			cancel()
-			if err == nil {
+			// A completed read-back of this holder's HEAD is one step; a foreign
+			// HEAD (fenced) is terminal and renews nothing (CutTime r8c).
+			if err == nil && how != storage.DetachFenced {
 				h.readBacks.Add(1)
 			}
 			switch {

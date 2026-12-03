@@ -383,8 +383,9 @@ type volHandle struct {
 	// settling is the single automatic retry of an unknown stop outcome.
 	// It is guarded by attachMu; no second stop may race its HEAD decision.
 	settling bool
-	// readBacks counts the settlement loop's completed read-backs (any
-	// decided outcome); a waiting detach handle reports each as one step.
+	// readBacks counts the settlement loop's completed read-backs of this
+	// holder's HEAD (not a fenced one); a waiting detach handle reports
+	// each as one step.
 	readBacks atomic.Uint64
 	chunkStop context.CancelFunc
 	chunkDone chan struct{}
