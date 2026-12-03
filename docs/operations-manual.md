@@ -370,8 +370,8 @@ sw-block ops chunk snapshots --volume v1 --master 127.0.0.1:9180 --chunk-filer 1
 `sudo /usr/local/bin/sw-block volume backup v1 --name bk1` takes the same kind of snapshot through the volume's unit.
 
 - **Scheduled snapshots.** Holders take them by default, so a `sched-...` snapshot also appears.
-- **`chunkCount`.** v1.1.0 does not fill this field of the answer; it is always 0. To count a volume's chunks, run
-  verify (below).
+- **`chunkCount`.** v1.1.0 does not fill this field of the answer; it is always 0. v1.1.1 omits the field. To count
+  a volume's chunks, run verify (below).
 - **Repeating a request.** The same name with a new request id is refused (`snapshot_exists`, exit 1). The same
   request id replays the first answer.
 
@@ -491,8 +491,9 @@ A deleted name is never created again. To delete the restored volume `v2`:
    sudo rm /etc/sw-block/volumes/v2.env
    ```
 
-5. **(v1.1.0) Remove the leftover list pages** (section 11). This step is needed only if a snapshot of the volume
-   was deleted; otherwise there is nothing to remove, and the command answers the same way (HTTP 204). The `v2-<id8>`
+5. **(v1.1.0 only) Remove the leftover list pages** (section 11). From v1.1.1 the delete removes them itself. On
+   v1.1.0 this step is needed only if a snapshot of the volume was deleted; otherwise there is nothing to remove,
+   and the command answers the same way (HTTP 204). The `v2-<id8>`
    value is the directory from the delete's answer:
 
    ```sh
@@ -721,18 +722,18 @@ says otherwise.
 | `BINARY_TOO_OLD` | move preview | The move target runs an older binary. | Upgrade the target, or choose another. |
 | `SIZE_REQUIRES_FORMAT_LEVEL_1` (exit 78) | `ops volume create` | A volume above 256 GiB before the finalize. | Finalize (section 7), or use a smaller volume. (From the cluster spec, this is a blockmaster log line, section 3.) |
 | `deadline_exceeded` (retryable) | verify and others | The window or deadline passed: a verify pass stopped without progress. | Retry. If it repeats, look for a slow filer or a starved disk. |
-| `remote_unavailable` (retryable) | holder calls | The filer or master could not be reached. | Retry once it is reachable. |
-| `internal` | `ops chunk` commands with `--chunk-filer` | In v1.1.0, also what an unreachable filer gives (not yet typed `remote_unavailable`). `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. | Check the filer address and that the filer runs, then retry. |
+| `remote_unavailable` (retryable) | holder calls; from v1.1.1 every `ops chunk` command that contacts a filer or master | The filer or master could not be reached. From v1.1.1 the CLI exits 75. | Retry once it is reachable, with the same request id. |
+| `internal` | `ops chunk` commands with `--chunk-filer` | v1.1.0 only: also what an unreachable filer gives, and `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. From v1.1.1 these are `remote_unavailable`. | Check the filer address and that the filer runs, then retry. |
 | `not_admitted` | restore | The target is not in the cluster spec. The printed cure (`--lifecycle-product-loop-interval`) does not apply to this setup. | Add the target without `size_bytes` and restart blockmaster (section 5). |
 | `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. | Repeat with the same request id after that time (section 6). |
 | `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
-| `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | Restart the holder (section 7). |
+| `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
 | `no_progress` (retryable) | snapshot, snapshot-delete | Either (a) a snapshot stalled: retrying with the same request id settles it, which can take several minutes (for example right after a finalize, section 7); or (b) a snapshot delete is blocked by a restored volume that depends on the snapshot, and retrying does not help until that volume is deleted; or (c) `another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | (a) Keep retrying with the same id. (b) Delete the dependent volume first (section 6), or keep the snapshot. (c) Keep retrying with the same id; it settles after that pass. |
 | `outcome_unknown` | various | The request may or may not have taken effect. | See below. |
 | `snapshot_exists`, `snapshot_limit` | snapshot | The name is taken, or there are too many snapshots. | Use another name, or delete old snapshots. |
 | `snapshot_not_found` | restore | No snapshot has that name. (To see it, you need a target in the spec; there is no need to provoke it.) | Check `ops chunk snapshots`. |
-| `not_found` | snapshot-delete | No snapshot has that name. | Nothing to delete. |
+| `not_found` (v1.1.0), `snapshot_not_found` (v1.1.1) | snapshot-delete | No snapshot has that name. | Nothing to delete. |
 | `snapshot_deleting` | snapshot, restore | The snapshot is being deleted. | Wait for the delete. |
 | `target_exists` | restore | The target already exists: an entry with `size_bytes`, or another restore request's target. | Use a new target name (a deleted name is never created again). |
 | `volume_not_found` | volume-delete | No volume has that name. | Check the name. (A spec entry backed out before a restore, section 6.) |
@@ -760,20 +761,24 @@ Exit codes differ per command, and each command's `--help` states them. Most com
 
 ## 11. Known limitations
 
-As released in v1.1.0 ([release notes](https://github.com/seaweedfs/seaweed-block/releases/tag/v1.1.0)). A later
-v1.1.x may lift them:
+As released in v1.1.0 ([release notes](https://github.com/seaweedfs/seaweed-block/releases/tag/v1.1.0)); the items
+marked "v1.1.0 only" are lifted in v1.1.1 ([v1.1.1 notes](releases/v1.1.1.md)):
 
-- **Long manual cuts.** A manual cut whose upload runs longer than about five minutes ends `cut_aborted`. The chunks
-  it uploaded are kept: repeat the cut, which reuses them, or give it a longer `--timeout`.
+- **Long manual cuts (v1.1.0 only).** A manual cut whose upload runs longer than about five minutes ends
+  `cut_aborted`. The chunks it uploaded are kept: repeat the cut, which reuses them, or give it a longer `--timeout`.
+  In v1.1.1 a cut runs while it makes progress, and ends `cut_stalled` only after its no-progress window.
 - **Stopping right after a fill.** Stopping a large volume soon after it was filled can answer that the cut's outcome
   is unknown, with the unit left running. Run the same `sudo /usr/local/bin/sw-block volume stop` again.
-- **Cleaning near 1 TiB.** On volumes near 1 TiB, a cleaning pass may not finish.
-- **List pages after a volume delete.** The snapshot-delete list pages under the deleted volume's directory
-  (`lists/`) may remain: up to about 21 MB per deleted snapshot of a fully written 1 TiB volume. Nothing reads them,
-  so they are data-safe, and `verify --orphans` does not list them. Remove them as in section 6, step 5.
+- **Cleaning near 1 TiB (v1.1.0 only).** On volumes near 1 TiB, a cleaning pass may not finish. In v1.1.1 a pass runs
+  while it advances and ends `no_progress` only after a minute without progress.
+- **List pages after a volume delete (v1.1.0 only).** The snapshot-delete list pages under the deleted volume's
+  directory (`lists/`) may remain: up to about 21 MB per deleted snapshot of a fully written 1 TiB volume. Nothing
+  reads them, so they are data-safe, and `verify --orphans` does not list them. Remove them as in section 6, step 5.
+  In v1.1.1 the delete removes them, and the layout verifier reports pages left by earlier deletes.
 - **CLI first.** The manual cut API changes in v1.1.1. Use the newest `sw-block` CLI, and upgrade it first
   (section 1).
-- **After the finalize**, restart each holder (section 7).
+- **After the finalize (v1.1.0 holders only)**, restart each holder; a v1.1.1 holder adopts the finalized level at its
+  next lease renewal (section 7).
 - **Backing out an unused restore target** leaves its placement behind (section 6).
 - **`cluster.check` FAILs** that are not faults (section 9).
 
