@@ -23,6 +23,8 @@ cmd/blockvolume/main.go	runVolume	context.WithTimeout	14	per-call	NONE: no model
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	15	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	16	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	17	per-call	NONE: no model row maps this file yet	one shutdown or startup step
+cmd/blockvolume/main.go	runVolume	context.WithTimeout	18	per-call	NONE: no model row maps this file yet	one shutdown or startup step
+cmd/blockvolume/main.go	runVolume	context.WithTimeout	19	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	waitFaultedDurableRecovery	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/process_exit.go	superviseProcess	time.NewTimer	1	availability-contract	NONE: no model row maps this file yet	exit drain bounded by the workspace drain timeout
 cmd/blockvolume/process_exit.go	finishWorkspaceLease	time.After	1	availability-contract	NONE: no model row maps this file yet	lease closeout on exit, bounded
@@ -34,7 +36,7 @@ cmd/sparrow/s5_bootstrap.go	runS5Bootstrap	context.WithTimeout	1	per-call	NONE: 
 cmd/sparrow/s7_restart_smoke.go	runS7RestartSmoke	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	test-harness binary: one bounded step
 cmd/sparrow/s7_restart_smoke.go	runS7RestartSmoke	time.Now().Add	1	per-call	NONE: no model row maps this file yet	test-harness binary: one bounded wait
 cmd/sw-block/catalog_snapshot_operation.go	chunkCatalogSnapshotDeleteAnswer	time.After	1	control-timer	NONE: no model row maps this file yet	retry pause inside the snapshot-delete command's window
-cmd/sw-block/chunk.go	refuseUnlessSingleFilerWithin	context.WithTimeout	1	per-call	CutTime.Poll	the single-filer start check, bounded by --timeout and by its caller's pass
+cmd/sw-block/chunk.go	refuseUnlessSingleFilerWithin	context.WithTimeoutCause	1	per-call	CutTime.Poll	the single-filer start check, bounded by --timeout and by its caller's pass
 cmd/sw-block/chunk.go	chunkPost	time.Now().Add	1	pending-fix	CutTime.Poll	remaining snapshot/detach HTTP waiter bound; fix #979 (manual cuts use chunkObserveCut)
 cmd/sw-block/chunk.go	chunkPostUntil	context.WithDeadline	1	pending-fix	CutTime.Poll	remaining snapshot/detach HTTP waiter bound; fix #979 (manual cuts use chunkObserveCut)
 cmd/sw-block/chunk.go	chunkSnapshot	time.Now().Add	1	control-timer	CutTime.Poll	snapshot expiry: a timestamp (validity, expiry or due time), not a wait
@@ -146,8 +148,8 @@ core/frontend/chunkstore/layout_remote.go	headStep	context.WithTimeout	1	per-cal
 core/frontend/chunkstore/maintenance_request.go	maintenanceCall	context.WithTimeout	1	per-call	CutTime.CallTimeout	one maintenance read request
 core/frontend/chunkstore/maintenance_request.go	maintenanceCall	time.After	1	control-timer	CutTime.CallTimeout	retry pause after a timed-out maintenance read
 core/frontend/chunkstore/maintenance_request.go	maintenanceMutation	context.WithTimeout	1	per-call	CutTime.CallTimeout	one maintenance mutation request
-core/frontend/chunkstore/single_filer.go	SWFS.CheckSingleFiler	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
-core/frontend/chunkstore/single_filer.go	SWFS.CheckSingleFiler	time.After	1	control-timer	NONE: no model row maps this file yet	single-filer check retry pause
+core/frontend/chunkstore/single_filer.go	SWFS.CheckSingleFiler	context.WithTimeoutCause	1	per-call	NONE: no model row maps this file yet	one RPC or request
+core/frontend/chunkstore/single_filer.go	SWFS.checkSingleFiler	time.After	1	control-timer	NONE: no model row maps this file yet	single-filer check retry pause
 core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	1	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	2	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	3	per-call	NONE: no model row maps this file yet	one RPC or request
@@ -182,6 +184,7 @@ core/frontend/durable/provider_chunk.go	DurableProvider.detachVolume	time.AfterF
 core/frontend/durable/provider_chunk.go	DurableProvider.detachVolume	context.WithDeadline	1	availability-contract	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach freeze and settle budget: the guest-visible freeze is bounded by contract
 core/frontend/durable/provider_chunk.go	DurableProvider.retryUnknownDetach	time.After	1	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach retry backoff
 core/frontend/durable/provider_chunk.go	DurableProvider.retryUnknownDetach	context.WithTimeout	1	per-call	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	one detach retry attempt
+core/frontend/durable/provider_projection_flight.go	DurableProvider.joinProjectionReader	time.After	1	per-call	NONE: no model row maps this file yet	one shutdown step: Close joins the capture admissions' projection read for at most projectionReaderCloseWait (5 s), then proceeds and logs a read still blocked on the replica adapter's lock
 core/frontend/durable/storage_adapter.go	StorageBackend.admitAfterAttachUnqueued	context.WithTimeout	1	per-call	EngineAdapter.GuestWrite; HolderInterface.Write; WALHold.Resubmit	one RPC or request
 core/frontend/iscsi/session.go	Session.collectWriteData	SetReadDeadline	1	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/frontend/memback/provider.go	Provider.Open	time.After	1	control-timer	NONE: no model row maps this file yet	open poll

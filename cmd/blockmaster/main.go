@@ -127,7 +127,7 @@ func parseFlags(args []string) (flags, error) {
 	fs.IntVar(&f.launcherISCSIPortBase, "launcher-iscsi-port-base", 3260, "G15d iSCSI port base for generated blockvolume workloads")
 	fs.IntVar(&f.launcherNVMePortBase, "launcher-nvme-port-base", 4420, "G15d NVMe/TCP port base for generated blockvolume workloads")
 	fs.UintVar(&f.launcherNVMeMaxH2CDataLength, "launcher-nvme-max-h2c-data-length", 0, "G15d NVMe/TCP MaxH2CDataLength passed to generated blockvolume workloads. 0 preserves target default")
-	fs.BoolVar(&f.launcherPVCOwnerRef, "launcher-pvc-owner-ref", false, "render generated blockvolume Deployments in the source PVC namespace with a PVC ownerReference; disabled by default for alpha harness compatibility")
+	fs.BoolVar(&f.launcherPVCOwnerRef, "launcher-pvc-owner-ref", false, "name the source PVC (namespace, name, uid) in annotations on generated blockvolume Deployments; they stay in --launcher-namespace with their node TLS Secret, and the launcher removes them when the volume is gone")
 	fs.BoolVar(&f.launcherStatus, "launcher-status", false, "render loopback-only blockvolume status endpoints in generated workload manifests; intended for TestOps/diagnostics")
 	fs.BoolVar(&f.launcherKubernetesApply, "launcher-kubernetes-apply", false, "apply/delete generated blockvolume Deployments through the in-cluster Kubernetes API; scoped to app=sw-blockvolume and generated volume/replica labels")
 	fs.BoolVar(&f.launcherExternalISCSI, "launcher-external-iscsi", false, "render generated iSCSI frontends on node addresses instead of loopback; requires --launcher-iscsi-chap-secret-name")
@@ -212,7 +212,23 @@ func parseFlags(args []string) (flags, error) {
 	if f.launcherExternalISCSI && f.launcherCHAPSecretName == "" {
 		return flags{}, fmt.Errorf("cannot enable --launcher-external-iscsi without --launcher-iscsi-chap-secret-name")
 	}
+	if err := productLoopWithinFreshness(f.lifecycleLoop, f.freshnessWindow); err != nil {
+		return flags{}, err
+	}
 	return f, nil
+}
+
+// productLoopWithinFreshness refuses a product-loop interval of more than
+// half the freshness window: the promotion gate reads a loop gap longer than
+// the window as the master's own pause and restarts every primary's silence
+// clock, so with such an interval every tick would read as a pause and a
+// dead primary would never be replaced.
+func productLoopWithinFreshness(loop, freshness time.Duration) error {
+	window := authority.FreshnessConfig{FreshnessWindow: freshness}.EffectiveFreshnessWindow()
+	if loop > 0 && loop > window/2 {
+		return fmt.Errorf("--lifecycle-product-loop-interval %v is more than half of --freshness-window %v: every product-loop tick would read as the master's own pause, and a dead primary would never be replaced; set the interval to at most %v", loop, window, window/2)
+	}
+	return nil
 }
 
 func main() {
@@ -258,6 +274,7 @@ func run(f flags) int {
 		fmt.Fprintln(os.Stderr, "blockmaster: dynamic lifecycle topology enabled by cluster-spec node inventory; assignments will be derived from verified placement intents")
 	}
 	cfg := master.Config{
+		EphemeralLauncherState:           (f.launcherManifestDir != "" || f.launcherKubernetesApply) && f.launcherStateHostPath == "",
 		AuthorityStoreDir:                f.authorityStore,
 		LifecycleStoreDir:                f.lifecycleStore,
 		Listen:                           f.listen,
