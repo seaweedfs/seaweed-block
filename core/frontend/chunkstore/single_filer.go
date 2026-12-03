@@ -45,15 +45,19 @@ var (
 // disagreement and an empty leader listing retry within the startup bound.
 // The leader listing another filer or several refuses immediately.
 func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
+	caller := ctx
 	ctx, cancel := context.WithTimeout(ctx, singleFilerWait)
 	defer cancel()
 	// The dial is lazy and the filer may still be starting: wait for it, within the bound.
 	cfg, err := c.fc.GetFilerConfiguration(ctx, &filerpb.GetFilerConfigurationRequest{}, grpc.WaitForReady(true))
 	if err != nil {
-		// A WaitForReady call can finish as Canceled/DeadlineExceeded while
-		// the connection has a known transport failure. Preserve that local
-		// connectivity fact; callers separately retain their own context cause.
-		if c.conn != nil && c.conn.GetState() == connectivity.TransientFailure {
+		// Explicit caller cancellation/deadline wins over the connection state.
+		// Internal startup expiry and a custom no-progress cause still expose
+		// the observed transport failure, rather than a synthetic RPC timeout.
+		cause := context.Cause(caller)
+		if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
+			err = fmt.Errorf("%w: %v", cause, err)
+		} else if c.conn != nil && c.conn.GetState() == connectivity.TransientFailure {
 			err = fmt.Errorf("%w: %v", status.Error(codes.Unavailable, "filer transport unavailable"), err)
 		}
 		return fmt.Errorf("%w: filer %s configuration: %w", ErrNotSingleFiler, c.cfg.FilerGRPC, err)

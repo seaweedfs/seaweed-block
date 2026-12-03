@@ -3,10 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -30,11 +32,11 @@ func TestChunkErrorFamilyAnswerTable(t *testing.T) {
 			advice string
 			only   string
 		}{
-			{"remote", status.Error(codes.Unavailable, "connection refused"), "remote_unavailable", 75, true, "retry", ""},
-			{"caller timeout", context.DeadlineExceeded, "deadline_exceeded", 1, true, "deadline", ""},
-			{"caller cancel", context.Canceled, "canceled", 1, false, "interrupted", ""},
-			{"dependents", layout.ErrHasDependents, "snapshot_has_dependents", 1, false, "dependents", ""},
-			{"lease barrier", authorityErr(status.Error(codes.FailedPrecondition, "live until T")), "not_admitted", 75, true, "retry", "volume-delete"},
+			{"remote", status.Error(codes.Unavailable, "connection refused"), "remote_unavailable", 75, true, "rpc error: code = Unavailable desc = connection refused; retry the same operation when the remote is reachable", ""},
+			{"caller timeout", context.DeadlineExceeded, "deadline_exceeded", 1, true, context.DeadlineExceeded.Error(), ""},
+			{"caller cancel", context.Canceled, "canceled", 1, false, "operation interrupted by its caller", ""},
+			{"dependents", layout.ErrHasDependents, "snapshot_has_dependents", 1, false, layout.ErrHasDependents.Error(), ""},
+			{"lease barrier", authorityErr(status.Error(codes.FailedPrecondition, "live until T")), "not_admitted", 75, true, "retry the same --request-id after the authority barrier clears: " + chunkstore.ErrNotAdmitted.Error() + ": rpc error: code = FailedPrecondition desc = live until T", "volume-delete"},
 		} {
 			if tc.only != "" && command != tc.only {
 				continue
@@ -43,7 +45,7 @@ func TestChunkErrorFamilyAnswerTable(t *testing.T) {
 				var out, diag bytes.Buffer
 				exit := chunkResult(command, nil, tc.err, &out, &diag)
 				answer := chunkErrorOut(t, out.String())
-				if exit != tc.exit || answer.Code != tc.code || answer.Retryable != tc.retry || !strings.Contains(answer.Message, tc.advice) {
+				if exit != tc.exit || answer.Code != tc.code || answer.Retryable != tc.retry || answer.Message != tc.advice {
 					t.Fatalf("exit=%d answer=%+v; want %d/%s/retry=%v/advice=%q", exit, answer, tc.exit, tc.code, tc.retry, tc.advice)
 				}
 			})
@@ -155,5 +157,22 @@ func TestSnapshotDeleteWorkTransportUsesSharedClassifier(t *testing.T) {
 	retained, err := st.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence)
 	if err != nil || retained.State != "stalled" {
 		t.Fatalf("lost resumability: %+v %v", retained, err)
+	}
+}
+
+func TestVerifyIncompleteTransportPreservesPartialProgress(t *testing.T) {
+	partial := layout.VerifyResult{Roots: 2, Segments: 3, Chunks: 7, ChunksZero: 1, Incomplete: "payload read interrupted", OrphansChecked: true, MasterIdentityChecked: true}
+	var out, diag bytes.Buffer
+	exit := verifyIncomplete(partial, status.Error(codes.Unavailable, "filer stopped"), &out, &diag)
+	var answer struct {
+		chunkErrBody
+		Verify layout.VerifyResult `json:"verify"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &answer); err != nil {
+		t.Fatal(err)
+	}
+	const message = "rpc error: code = Unavailable desc = filer stopped; retry the same operation when the remote is reachable"
+	if exit != 75 || answer.Code != "remote_unavailable" || !answer.Retryable || answer.Message != message || !reflect.DeepEqual(answer.Verify, partial) || diag.String() != "sw-block ops chunk verify: remote_unavailable: "+message+" (incomplete)\n" {
+		t.Fatalf("exit=%d answer=%+v stderr=%q", exit, answer, diag.String())
 	}
 }

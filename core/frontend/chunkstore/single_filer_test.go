@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
@@ -507,4 +508,81 @@ func TestCheckSingleFilerKeepsTransportCause(t *testing.T) {
 			t.Fatalf("lost master failure provenance: %v", err)
 		}
 	})
+}
+
+// Use a real failed connection, not a health RPC returning a status code.
+func TestCheckSingleFilerTransientFailureKeepsCallerCause(t *testing.T) {
+	for _, mode := range []string{"cancel", "deadline", "custom window", "internal window"} {
+		t.Run(mode, func(t *testing.T) {
+			c, err := DialSWFS(SWFSConfig{FilerGRPC: deadAddress(t)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			wait, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			c.conn.Connect()
+			for {
+				state := c.conn.GetState()
+				if state == connectivity.TransientFailure {
+					break
+				}
+				if !c.conn.WaitForStateChange(wait, state) {
+					t.Fatalf("connection never failed: %v", wait.Err())
+				}
+			}
+			ctx := context.Background()
+			var want error
+			switch mode {
+			case "cancel":
+				next, cancel := context.WithCancel(ctx)
+				cancel()
+				ctx = next
+				want = context.Canceled
+			case "deadline":
+				next, cancel := context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+				ctx = next
+				want = context.DeadlineExceeded
+			case "custom window":
+				next, cancel := context.WithCancelCause(ctx)
+				cancel(errors.New("no progress"))
+				ctx = next
+			case "internal window":
+				old := singleFilerWait
+				singleFilerWait = time.Millisecond
+				defer func() { singleFilerWait = old }()
+			}
+			err = c.CheckSingleFiler(ctx)
+			if !errors.Is(err, ErrNotSingleFiler) {
+				t.Fatalf("lost census refusal: %v", err)
+			}
+			if want != nil {
+				if !errors.Is(err, want) {
+					t.Fatalf("lost caller cause %v: %v", want, err)
+				}
+			} else if status.Code(err) != codes.Unavailable {
+				t.Fatalf("lost transport: %v", err)
+			}
+		})
+	}
+}
+
+func TestDialBCatalogKeepsCallerCause(t *testing.T) {
+	for _, deadline := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(context.Background())
+		want := context.Canceled
+		if deadline {
+			cancel()
+			ctx, cancel = context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			want = context.DeadlineExceeded
+		} else {
+			cancel()
+		}
+		cat, client, err := DialBCatalog(ctx, SWFSConfig{FilerGRPC: deadAddress(t)})
+		cancel()
+		if cat != nil || client != nil || !errors.Is(err, want) {
+			t.Fatalf("deadline=%v cat=%v client=%v cause=%v want=%v", deadline, cat, client, err, want)
+		}
+	}
 }
