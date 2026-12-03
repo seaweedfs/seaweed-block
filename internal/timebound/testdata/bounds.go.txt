@@ -42,7 +42,10 @@ func timeouts(ctx context.Context) {
 func timers() {
 	t := time.NewTimer(time.Second)
 	t.Stop()
-	time.AfterFunc(time.Second, func() {})
+	time.AfterFunc(time.Second, func() {
+		end := time.Now().Add(time.Minute) // a callback's own deadline: its own site
+		_ = end
+	})
 	<-time.After(time.Second)
 	deadline := time.Now().Add(time.Second) // a loop deadline: its own site
 	_ = deadline

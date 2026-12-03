@@ -33,8 +33,10 @@ func (s site) key() string {
 }
 
 // Package-qualified calls that set a bound, by import path. A time.Now().Add
-// value is a deadline too (a loop or wait deadline), unless it is an argument
-// of a call recorded here (its deadline is that call's).
+// value is a deadline too (a loop or wait deadline), unless it lies in the
+// deadline argument of a recorded WithDeadline or Set*Deadline call (then it
+// is that call's deadline). One inside a callback, such as an AfterFunc's, is
+// its own site.
 var pkgCalls = map[string]map[string]bool{
 	"context": {"WithTimeout": true, "WithDeadline": true, "WithTimeoutCause": true, "WithDeadlineCause": true},
 	"time":    {"NewTimer": true, "AfterFunc": true, "After": true},
@@ -161,7 +163,7 @@ func scanFile(path, rel string) ([]site, error) {
 	// the declaration's (body; nil for an initializer outside any literal).
 	visit := func(fn string, root ast.Node, declBody *ast.BlockStmt) {
 		var lits []*ast.FuncLit // enclosing function literals, innermost last
-		var covered []ast.Node  // calls already recorded: a deadline value inside one is part of it
+		var covered []ast.Node  // deadline arguments of recorded calls: a time.Now().Add inside one is that call's
 		ast.Inspect(root, func(n ast.Node) bool {
 			if n == nil {
 				return true
@@ -183,7 +185,9 @@ func scanFile(path, rel string) ([]site, error) {
 					if id, ok := fun.X.(*ast.Ident); ok {
 						if names := pkgCalls[imports[id.Name]]; names[fun.Sel.Name] {
 							add(fn, imports[id.Name]+"."+fun.Sel.Name, x, body)
-							covered = append(covered, x)
+							if (fun.Sel.Name == "WithDeadline" || fun.Sel.Name == "WithDeadlineCause") && len(x.Args) >= 2 {
+								covered = append(covered, x.Args[1]) // the deadline argument only
+							}
 							return true
 						}
 					}
@@ -192,7 +196,9 @@ func scanFile(path, rel string) ([]site, error) {
 							return true // clears the deadline: no bound
 						}
 						add(fn, fun.Sel.Name, x, body)
-						covered = append(covered, x)
+						for _, a := range x.Args { // the deadline argument only
+							covered = append(covered, a)
+						}
 					} else if fun.Sel.Name == "Add" && isTimeNow(fun.X, imports) && !inside(x, covered) {
 						add(fn, "time.Now().Add", x, body) // a deadline value (a loop or wait deadline)
 					} else if budgetCalls[fun.Sel.Name] {
