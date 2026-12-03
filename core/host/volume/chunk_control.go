@@ -308,7 +308,40 @@ const codeHostSlotBusy = "host_slot_busy"
 // progress; status reports it as Chunk.Stats.UpgradePass).
 const codeInProgress = "in_progress"
 
+// Marks the cut route, including its shared admission/decoding errors, so
+// every JSON answer identifies the same protocol without an opt-in field.
+type cutAPIResponseWriter struct{ http.ResponseWriter }
+
+func cutAPIAnswer(v any) (map[string]json.RawMessage, error) {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		return nil, errors.New("cut answer must be an object")
+	}
+	version, err := json.Marshal(chunkstore.CutAPIVersion)
+	if err != nil {
+		return nil, err
+	}
+	fields["apiVersion"] = version
+	return fields, nil
+}
+
 func writeChunkJSON(w http.ResponseWriter, status int, v any) {
+	if _, cut := w.(cutAPIResponseWriter); cut {
+		answer, err := cutAPIAnswer(v)
+		if err != nil {
+			status = http.StatusInternalServerError
+			v = map[string]any{"apiVersion": chunkstore.CutAPIVersion, "code": codeInternal, "message": "encode cut answer", "retryable": false}
+		} else {
+			v = answer
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
@@ -539,6 +572,7 @@ func chunkContext(r *http.Request, timeoutMs int64) (context.Context, context.Ca
 }
 
 func (s *StatusServer) handleChunkCut(w http.ResponseWriter, r *http.Request) {
+	w = cutAPIResponseWriter{w}
 	if r.Method == http.MethodGet {
 		s.handleManualCutStatus(w, r)
 		return

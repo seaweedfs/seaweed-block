@@ -15,6 +15,9 @@ import (
 // its final write (spec §2.3).
 const DefaultOpDeadline = 5 * time.Minute
 
+// CutAPIVersion is the response protocol of the v1.1 manual cut endpoints.
+const CutAPIVersion = "v1.1"
+
 // ErrNotAdmitted marks a delete admission error that is a definite refusal
 // (nothing was recorded). Any other admission error leaves the outcome
 // unknown.
@@ -50,7 +53,7 @@ const (
 	CodeDeadlineExceeded  = "deadline_exceeded"
 	CodeRemoteUnavailable = "remote_unavailable"
 	CodeRemoteFull        = "remote_full" // the chunk store has no space; retry after adding capacity
-	CodeQueueFull         = "queue_full" // pending reclamation work must drain before another producer publishes
+	CodeQueueFull         = "queue_full"  // pending reclamation work must drain before another producer publishes
 	CodeOutcomeUnknown    = "outcome_unknown"
 	CodeInvalidLabel      = "invalid_label"
 )

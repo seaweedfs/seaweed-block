@@ -371,3 +371,23 @@ func TestCutCLILegacyTerminalAnswerNeedsNoPolling(t *testing.T) {
 		t.Fatalf("code=%d calls=%d out=%s", code, calls, out)
 	}
 }
+
+func TestCutCLIUsesTheAnswerAPIVersion(t *testing.T) {
+	for _, version := range []string{"v1.1", "v2"} {
+		t.Run(version, func(t *testing.T) {
+			calls := 0
+			installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+				calls++
+				return cutPollReply(200, fmt.Sprintf(`{"apiVersion":%q,"volumeID":"v1","cutLSN":7,"headGen":3}`, version)), nil
+			})
+			code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
+			want := 0
+			if version != "v1.1" {
+				want = chunkExitUnknown
+			}
+			if code != want || calls != 1 {
+				t.Fatalf("version=%s code=%d calls=%d out=%s", version, code, calls, out)
+			}
+		})
+	}
+}

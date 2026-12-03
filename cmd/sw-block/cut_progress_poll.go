@@ -10,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 )
 
 const cutObservationSlack = 5 * time.Second
@@ -91,6 +93,15 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 			return unknown("cut observation window or explicit deadline expired")
 		}
 		if err == nil {
+			var protocol struct {
+				Version json.RawMessage `json:"apiVersion"`
+			}
+			if json.Unmarshal(raw, &protocol) == nil && len(protocol.Version) > 0 {
+				var version string
+				if json.Unmarshal(protocol.Version, &version) != nil || version != chunkstore.CutAPIVersion {
+					return unknown("unsupported or invalid cut API version")
+				}
+			}
 			if resp.StatusCode == http.StatusOK {
 				var result struct {
 					VolumeID string  `json:"volumeID"`

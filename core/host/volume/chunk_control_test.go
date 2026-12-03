@@ -180,7 +180,7 @@ func TestStatusServer_ChunkSuccessBodiesUseSpecFields(t *testing.T) {
 		t.Fatalf("overflowed cut window: %d %s", w.Code, w.Body)
 	}
 	// The chunk layer fills the cut statistics (§3.1), so the body carries them.
-	wantKeys(t, "cut", jsonKeys(t, w.Body.Bytes()), "cutID", "volumeID", "cutLSN", "headGen", "headEpoch", "holder", "noop", "fullHash", "stats")
+	wantKeys(t, "cut", jsonKeys(t, w.Body.Bytes()), "apiVersion", "cutID", "volumeID", "cutLSN", "headGen", "headEpoch", "holder", "noop", "fullHash", "stats")
 
 	w = serve(t, s, http.MethodPost, "/chunk/snapshot", `{"volumeID":"v1","name":"s1","requestID":"r","labels":{"agent.step":"x"},"consistency":"app","expiresAtNs":9}`, "")
 	if w.Code != 200 || ctl.lastSnap.Name != "s1" || ctl.lastSnap.RequestID != "r" || ctl.lastSnap.Consistency != "app" || ctl.lastSnap.Labels["agent.step"] != "x" || ctl.lastSnap.ExpiresAtNs != 9 {

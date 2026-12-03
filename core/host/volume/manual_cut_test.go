@@ -473,3 +473,40 @@ func TestManualCutRealPostGetReportsPromptOwnProgress(t *testing.T) {
 		}
 	})
 }
+
+func TestManualCutAPIVersionCoversEveryCutAnswer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const frontier = uint64(1<<53 + 1)
+		p := &handleCutProvider{work: func(ctx context.Context) (storage.ChunkCutResult, error) {
+			storage.ReportCutObjectVerified(ctx)
+			time.Sleep(100 * time.Millisecond)
+			return storage.ChunkCutResult{H: frontier}, nil
+		}}
+		c := cutControlForHandles(p)
+		defer c.closeSnapshotOperations(context.Background())
+		server := chunkServer(t, c, true)
+		check := func(w *httptest.ResponseRecorder, status int) {
+			t.Helper()
+			var reply struct {
+				Version string `json:"apiVersion"`
+			}
+			if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil || w.Code != status || reply.Version != "v1.1" {
+				t.Fatalf("HTTP=%d body=%s err=%v", w.Code, w.Body.String(), err)
+			}
+		}
+		first := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
+		check(first, http.StatusAccepted)
+		terminal := awaitManualCutAnswer(t, server, first)
+		check(terminal, http.StatusOK)
+		var result ChunkCutResponse
+		if err := json.Unmarshal(terminal.Body.Bytes(), &result); err != nil || result.CutLSN != frontier {
+			t.Fatalf("version envelope changed the frontier: %s err=%v", terminal.Body.String(), err)
+		}
+		check(serve(t, server, http.MethodGet, "/chunk/cut?volumeID=v1&cutID=missing", "", ""), http.StatusNotFound)
+		check(serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","observe":true}`, ""), http.StatusBadRequest)
+		for i := 0; i < 3; i++ {
+			check(awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")), http.StatusOK)
+		}
+		check(serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, ""), http.StatusConflict)
+	})
+}

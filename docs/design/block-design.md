@@ -445,7 +445,7 @@ window; observation adds five seconds of slack. `--deadline` is an optional
 absolute RFC3339 timestamp. A stalled terminal answer exits 1; unanswered or
 unchanging observation expires as `outcome_unknown`, exit 3. An unknown ID
 after holder restart also exits unknown. Immediate admission `cut_busy` exits
-4 (retryable); it never re-POSTs the CLI's own cut. Replies use JSON HTTP.
+4 (retryable); it never re-POSTs the CLI's own cut. Replies use JSON HTTP. Every v1.1 cut-route answer includes `apiVersion: "v1.1"`; the version identifies the response protocol, without an opt-in or persisted-format change. An unsupported response version leaves the outcome unknown.
 
 ```mermaid
 stateDiagram-v2
