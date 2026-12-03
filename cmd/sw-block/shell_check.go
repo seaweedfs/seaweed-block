@@ -88,6 +88,7 @@ type inspectedVolume struct {
 	holder                holderInspection
 	durable               durableInspection
 	holderErr, durableErr error
+	notServed             string // a local volume no given -status-addr serves
 	local                 bool
 }
 type inspectionObservation struct {
@@ -141,11 +142,19 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 				iv.lease, iv.leaseErr = client.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: v.VolumeID})
 				iv.local = primaryInspectionHost(v) != "" && primaryInspectionHost(v) == s.serverID
 				if iv.local {
-					iv.holderErr = s.readHolder(ctx, "/status", v.VolumeID, &iv.holder)
-					if iv.holderErr == nil && (iv.holder.VolumeID != v.VolumeID || iv.holder.ReplicaID != v.PrimaryReplica || iv.holder.Epoch != v.Epoch) {
-						iv.holderErr = errors.New("holder status identity differs from master's primary")
+					addr, err := s.holderAddress(ctx, v.VolumeID, &iv.holder)
+					switch {
+					case errors.Is(err, errVolumeNotServedHere):
+						// Another holder on this host serves it; its address was not given.
+						iv.notServed = "no given -status-addr serves " + v.VolumeID + "; add its holder's status address"
+					case err != nil:
+						iv.holderErr, iv.durableErr = err, err
+					default:
+						if iv.holder.VolumeID != v.VolumeID || iv.holder.ReplicaID != v.PrimaryReplica || iv.holder.Epoch != v.Epoch {
+							iv.holderErr = errors.New("holder status identity differs from master's primary")
+						}
+						iv.durableErr = s.readHolderAt(ctx, addr, "/status/durable", v.VolumeID, &iv.durable)
 					}
-					iv.durableErr = s.readHolder(ctx, "/status/durable", v.VolumeID, &iv.durable)
 				}
 				o.volumes = append(o.volumes, iv)
 			}
@@ -194,11 +203,46 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 	return code
 }
 
+// errHolderStatusNotFound is a holder's 404: it does not serve that volume.
+var errHolderStatusNotFound = errors.New("holder does not serve this volume")
+
+// errVolumeNotServedHere: none of the given status addresses serves the volume.
+var errVolumeNotServedHere = errors.New("no given status address serves this volume")
+
+// holderAddress finds which given status address serves volume (one holder
+// per volume) and reads its /status into dst.
+func (s inspectionShell) holderAddress(ctx context.Context, volume string, dst any) (string, error) {
+	return s.holderRead(ctx, "/status", volume, dst)
+}
+
+// readHolder reads path for volume from whichever given status address
+// serves it.
 func (s inspectionShell) readHolder(ctx context.Context, path, volume string, dst any) error {
-	if s.statusAddr == "" {
-		return errors.New("status page is off: start blockvolume with --status-addr 127.0.0.1:<port>")
+	_, err := s.holderRead(ctx, path, volume, dst)
+	return err
+}
+
+// holderRead tries the given status addresses in order and returns the first
+// that answers path for volume. Every address answering 404 is
+// errVolumeNotServedHere; any other failure is returned as it is.
+func (s inspectionShell) holderRead(ctx context.Context, path, volume string, dst any) (string, error) {
+	if len(s.statusAddrs) == 0 {
+		return "", errors.New("status page is off: start blockvolume with --status-addr 127.0.0.1:<port>")
 	}
-	base := s.statusAddr
+	for _, addr := range s.statusAddrs {
+		err := s.readHolderAt(ctx, addr, path, volume, dst)
+		if err == nil {
+			return addr, nil
+		}
+		if !errors.Is(err, errHolderStatusNotFound) {
+			return "", err
+		}
+	}
+	return "", errVolumeNotServedHere
+}
+
+func (s inspectionShell) readHolderAt(ctx context.Context, addr, path, volume string, dst any) error {
+	base := addr
 	if !strings.Contains(base, "://") {
 		base = "http://" + base
 	}
@@ -224,6 +268,9 @@ func (s inspectionShell) readHolder(ctx context.Context, path, volume string, ds
 		return err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		return fmt.Errorf("%s returned HTTP 404: %w", path, errHolderStatusNotFound)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("%s returned HTTP %d", path, resp.StatusCode)
 	}
@@ -263,6 +310,8 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 				host = "unknown holder host"
 			}
 			f = checkElsewhere("run on " + host)
+		} else if local && v.notServed != "" {
+			f = checkElsewhere(v.notServed)
 		} else {
 			f = run(v)
 		}

@@ -19,6 +19,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -92,6 +93,13 @@ func (s inspectionControlServer) GetClusterStatus(ctx context.Context, q *contro
 	for _, event := range r.Events {
 		event.NodeName = "host-b"
 	}
+	if s.mode == "second-volume-elsewhere" {
+		// A second volume on the same host, served by a holder whose status
+		// address is not given.
+		v2 := proto.Clone(r.Volumes[0]).(*control.VolumeEvidence)
+		v2.VolumeId = "v2"
+		r.Volumes = append(r.Volumes, v2)
+	}
 	return r, err
 }
 func (s inspectionControlServer) QueryWorkspace(_ context.Context, q *control.WorkspaceVolume) (*control.WorkspaceStatus, error) {
@@ -119,7 +127,7 @@ func (s inspectionControlServer) QueryWorkspace(_ context.Context, q *control.Wo
 }
 func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 	for _, tc := range []struct{ mode, id string }{
-		{"healthy", ""}, {"disabled", "master.lifecycle"}, {"store-missing", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
+		{"healthy", ""}, {"first-addr-unrelated", ""}, {"second-volume-elsewhere", "volume.frontend"}, {"disabled", "master.lifecycle"}, {"store-missing", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
 		{"frontend-false", "volume.frontend"}, {"cut-pending", "volume.cut"}, {"snapshot-overdue", "volume.cut"}, {"missing-cut-fields", "volume.cut"}, {"version-missing", "versions.equal"}, {"version-mismatch", "versions.equal"},
 		{"cleaning-error", "volume.cleaning"}, {"cleaning-not-run", "volume.cleaning"}, {"cleaning-running", "volume.cleaning"}, {"cleaning-missing", "volume.cleaning"},
 		{"missing-cleaning-head-gen", "volume.cleaning"}, {"null-cleaning-head-gen", "volume.cleaning"}, {"missing-cleaning-breakdown", "volume.cleaning"}, {"retention-only", "volume.cleaning"}, {"missing-cleaning-error", "volume.cleaning"}, {"null-cleaning-error", "volume.cleaning"}, {"completed-empty", ""}, {"completed-head-gen-note", ""}, {"failed-head-gen-note", "volume.cleaning"}, {"no-chunk-store", "volume.cut"},
@@ -137,6 +145,10 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			defer srv.Stop()
 			defer ln.Close()
 			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.mode == "second-volume-elsewhere" && r.URL.Query().Get("volume") == "v2" {
+					http.NotFound(w, r) // this holder serves v1 only
+					return
+				}
 				if r.URL.Path == "/status" {
 					body := map[string]any{"VolumeID": "v1", "ReplicaID": "r2", "Epoch": 2, "FrontendPrimaryReady": tc.mode != "frontend-false", "Version": "test-rev"}
 					if tc.mode == "version-missing" {
@@ -207,7 +219,23 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			}))
 			defer h.Close()
 			var out, errout bytes.Buffer
-			code := run([]string{"shell", "-master", ln.Addr().String(), "-server-id", "host-b", "-status-addr", h.URL, "-c", "cluster.check -o json"}, &out, &errout)
+			args := []string{"shell", "-master", ln.Addr().String(), "-server-id", "host-b"}
+			if tc.mode == "first-addr-unrelated" {
+				// -status-addr repeats: an unrelated holder first (it serves no
+				// v1), then v1's own.
+				other := httptest.NewServer(http.NotFoundHandler())
+				defer other.Close()
+				args = append(args, "-status-addr", other.URL)
+			}
+			args = append(args, "-status-addr", h.URL)
+			if tc.mode == "first-addr-unrelated" {
+				// And another after it: every address counts, not only the last.
+				last := httptest.NewServer(http.NotFoundHandler())
+				defer last.Close()
+				args = append(args, "-status-addr", last.URL)
+			}
+			args = append(args, "-c", "cluster.check -o json")
+			code := run(args, &out, &errout)
 			rows := requireInspectionOutput(t, out.Bytes())
 			for _, r := range rows {
 				if r.Status == "FAIL" && (r.See != "docs/troubleshooting.md#"+strings.ReplaceAll(r.ID, ".", "") || r.Cure == "") {
@@ -216,7 +244,14 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			}
 			if tc.id != "" {
 				want := "FAIL"
-				if tc.mode == "cleaning-running" || tc.mode == "cleaning-missing" || tc.mode == "retention-only" || tc.mode == "missing-cleaning-error" || tc.mode == "null-cleaning-error" || tc.mode == "missing-cleaning-head-gen" || tc.mode == "null-cleaning-head-gen" || tc.mode == "missing-cleaning-breakdown" || tc.mode == "no-chunk-store" {
+				if tc.mode == "second-volume-elsewhere" {
+					for _, id := range []string{"volume.frontend", "volume.chunkstore", "volume.cut", "volume.cleaning"} {
+						if r := rows[id]; r.Status == "FAIL" || !strings.Contains(r.Finding, "no given -status-addr serves v2") {
+							t.Fatalf("a volume whose status address was not given: %+v, want not checked here, never FAIL", r)
+						}
+					}
+				}
+				if tc.mode == "second-volume-elsewhere" || tc.mode == "cleaning-running" || tc.mode == "cleaning-missing" || tc.mode == "retention-only" || tc.mode == "missing-cleaning-error" || tc.mode == "null-cleaning-error" || tc.mode == "missing-cleaning-head-gen" || tc.mode == "null-cleaning-head-gen" || tc.mode == "missing-cleaning-breakdown" || tc.mode == "no-chunk-store" {
 					want = "not checked here"
 				}
 				if tc.mode == "no-chunk-store" {

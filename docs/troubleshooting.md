@@ -10,6 +10,9 @@ begins with the same one-sentence cure the command prints, then says what you se
   host for them. They never print `ok` off the host.
 - On a volume host whose `blockvolume` runs with `--status-addr` empty (the default), the holder's checks fail with
   the cure: start `blockvolume` with `--status-addr 127.0.0.1:<port>`.
+- On the volume host, give `sw-block shell` the host's `-server-id` and one `-status-addr` per volume it serves,
+  for example `-server-id s1 -status-addr 127.0.0.1:9203 -status-addr 127.0.0.1:9213`. A volume whose holder's
+  status address is not given prints `not checked here: no given -status-addr serves <volume>`, never `FAIL`.
 
 This page and the command come from one list; a test keeps them equal.
 
