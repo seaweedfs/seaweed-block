@@ -526,7 +526,7 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 	state := s.host.Publisher().WorkspaceState(q.GetVolumeId())
 	if state == nil {
 		out.NeverPublished = !hasLine
-		return out, nil
+		return readableWorkspaceStatus(out)
 	}
 	if lease, ok := s.host.Publisher().WorkspaceLeaseReply(q.GetVolumeId()); ok {
 		out.Lease = leaseFact(s.host.Publisher(), q.GetVolumeId(), lease) // granted expiry, not the durable horizon
@@ -538,6 +538,14 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 		out.Moves = append(out.Moves, s.grantWithLostRange(r))
 	}
 	out.NeverPublished = !hasLine && state.Lease == nil && state.Ack == nil && len(state.Moves) == 0
+	return readableWorkspaceStatus(out)
+}
+
+// Never leave an ambiguous modern reply that looks like an older protocol.
+func readableWorkspaceStatus(out *control.WorkspaceStatus) (*control.WorkspaceStatus, error) {
+	if out.GetCurrentHolder() == nil && !out.GetNeverPublished() {
+		return nil, status.Error(codes.FailedPrecondition, "workspace_owner_unknown: current authority holder cannot be read")
+	}
 	return out, nil
 }
 

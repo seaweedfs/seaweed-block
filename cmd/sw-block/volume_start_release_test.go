@@ -201,6 +201,9 @@ func TestVolumeStartMovedAwayNeverPrintsAForceCommand(t *testing.T) {
 					ws.CurrentHolder = &control.WorkspaceIdentity{VolumeId: "vol-a", ServerId: "host-b", ReplicaId: "r3", Epoch: 3}
 					ws.Moves = []*control.WorkspaceGrant{{VolumeId: "vol-a", NewReplicaId: "r3", NewEpoch: 3, OldEpoch: 2, Issued: true, NewHost: "host-b"}}
 				}
+				if !fromMove {
+					return nil, status.Error(codes.FailedPrecondition, "workspace_owner_unknown")
+				}
 				return ws, e
 			}
 			t.Cleanup(func() { releaseQuery = old })
@@ -242,31 +245,27 @@ func TestVolumeStartUnreadableOwnerHasNoForceAdvice(t *testing.T) {
 	}
 }
 
-func TestVolumeStartUnknownOwnerExplainsTheOlderMasterCostWithoutChoosingAHost(t *testing.T) {
+func TestVolumeStartUnknownOwnerRefusesWithoutChoosingAHost(t *testing.T) {
 	h := newFakeHost(t)
 	env := h.env(t)
 	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
-	h.lease.set(func(m *fakeLeaseMaster) { m.revoking = true })
 	old := releaseQuery
-	releaseQuery = func(ctx context.Context, a, b string) (*control.WorkspaceStatus, error) {
-		ws, e := old(ctx, a, b)
-		ws.CurrentHolder = nil
-		ws.Moves = nil
-		return ws, e
+	releaseQuery = func(context.Context, string, string) (*control.WorkspaceStatus, error) {
+		return nil, status.Error(codes.FailedPrecondition, "workspace_owner_unknown")
 	}
 	t.Cleanup(func() { releaseQuery = old })
 	code, _, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second})
-	for _, want := range []string{"volume_start_owner_unknown", "older master", "current-holder field", "operator who independently knows", "force-move", "--target-host"} {
+	for _, want := range []string{"volume_start_owner_unknown", "could not prove", "operator who independently knows", "--target-host"} {
 		if !strings.Contains(errs, want) {
-			t.Fatalf("missing %q: code=%d %s", want, code, errs)
+			t.Fatalf("missing %q: %d %s", want, code, errs)
 		}
 	}
-	if code != 2 || h.called("enable") != 0 || strings.Contains(errs, "sw-block ops workspace force-move") || strings.Contains(errs, "--target-host s7") {
-		t.Fatalf("chose a target: code=%d %s", code, errs)
+	if code != 2 || h.called("enable") != 0 || strings.Contains(errs, "sw-block ops workspace force-move") {
+		t.Fatalf("chose a target: %d %s", code, errs)
 	}
 }
 
-func TestVolumeStartOlderMasterWithoutCurrentHolderNeverGuesses(t *testing.T) {
+func TestVolumeStartOlderMasterUsesLegacyWithoutMoving(t *testing.T) {
 	h := newFakeHost(t)
 	env := h.env(t)
 	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
@@ -285,15 +284,15 @@ func TestVolumeStartOlderMasterWithoutCurrentHolderNeverGuesses(t *testing.T) {
 	f.status.Moves = []*control.WorkspaceGrant{{VolumeId: v.VolumeID, Issued: true, NewEpoch: 3, NewReplicaId: "r3", NewHost: "s7"}}
 	releaseQuery = workspaceQuery // Nil field is omitted by the real gRPC/protobuf reply.
 	t.Cleanup(func() { releaseQuery = old })
-	// An older reply has issued move and recorded ACK facts but no owner field.
+	// An older reply has move and ACK facts but no modern owner observation; no new move is issued.
 	code, _, errs := runStart(env, v, startOpts{Wait: time.Second})
-	if code != 2 || h.called("enable") != 0 || f.n("MoveWorkspace") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") || strings.Contains(errs, "sw-block ops workspace force-move") {
+	if code != 0 || h.called("enable") != 1 || f.n("MoveWorkspace") != 0 || strings.Contains(errs, "sw-block ops workspace force-move") {
 		t.Fatalf("older master: code=%d enable=%d moves=%d %s", code, h.called("enable"), f.n("MoveWorkspace"), errs)
 	}
 }
 
-// Empty older replies are not proof that no authority line has ever existed.
-func TestVolumeStartNeverPublishedRequiresPositiveMasterProof(t *testing.T) {
+// Modern fresh replies use positive proof; older replies use the legacy path.
+func TestVolumeStartNewFreshAndOlderMasterUseTheirOwnPaths(t *testing.T) {
 	for _, proof := range []bool{false, true} {
 		t.Run(fmt.Sprintf("proof-%v", proof), func(t *testing.T) {
 			h := newFakeHost(t)
@@ -304,13 +303,13 @@ func TestVolumeStartNeverPublishedRequiresPositiveMasterProof(t *testing.T) {
 				return &control.WorkspaceStatus{NeverPublished: proof}, nil
 			}
 			t.Cleanup(func() { releaseQuery = old })
-			code, _, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second})
+			code, out, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second})
 			if proof {
-				if code != 0 || h.called("enable") != 1 {
+				if code != 0 || h.called("enable") != 1 || !strings.Contains(out, "first start") {
 					t.Fatalf("first launch: code=%d enable=%d %s", code, h.called("enable"), errs)
 				}
-			} else if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") {
-				t.Fatalf("unproven: code=%d enable=%d %s", code, h.called("enable"), errs)
+			} else if code != 0 || h.called("enable") != 1 || !strings.Contains(out, "legacy start") {
+				t.Fatalf("legacy: code=%d enable=%d %s", code, h.called("enable"), errs)
 			}
 		})
 	}

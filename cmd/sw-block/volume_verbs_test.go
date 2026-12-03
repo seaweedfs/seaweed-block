@@ -920,3 +920,61 @@ func TestVolumeStopAcceptsOnlyItsOwnCutInItsProtocol(t *testing.T) {
 		})
 	}
 }
+
+func TestVolumeStopDisablesBootStartAndStartEnablesItAgain(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+	enabled := false
+	env.Systemctl = func(ctx context.Context, args ...string) (string, error) {
+		if args[0] == "enable" {
+			enabled = true
+		}
+		if args[0] == "disable" {
+			enabled = false
+		}
+		return h.systemctl(ctx, args...)
+	}
+	v := h.spec(false)
+	if c, _, er := runStart(env, v, startOpts{Wait: time.Second}); c != 0 || !enabled {
+		t.Fatalf("start=%d enabled=%v %s", c, enabled, er)
+	}
+	if c, _, er := runStop(env, stopOpts{Volume: v.VolumeID, NoCut: true, Timeout: time.Second}); c != 0 || enabled {
+		t.Fatalf("stop=%d enabled=%v %s", c, enabled, er)
+	}
+	enabled = true // An already inactive but enabled unit must also be disabled.
+	if c, _, er := runStop(env, stopOpts{Volume: v.VolumeID, NoCut: true, Timeout: time.Second}); c != 0 || enabled {
+		t.Fatalf("inactive stop=%d enabled=%v %s", c, enabled, er)
+	}
+	// Reboot starts only enabled units. The stop must have removed that setting.
+	if enabled {
+		t.Fatal("stopped unit would restart at boot")
+	}
+	if c, _, er := runStart(env, v, startOpts{Wait: time.Second}); c != 0 || !enabled {
+		t.Fatalf("restart=%d enabled=%v %s", c, enabled, er)
+	}
+}
+
+func TestVolumeStopReportsDisableFailureAndRerunRepairsIt(t *testing.T) {
+	h := newFakeHost(t)
+	env := h.env(t)
+	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+	v := h.spec(false)
+	if c, _, er := runStart(env, v, startOpts{Wait: time.Second}); c != 0 {
+		t.Fatal(c, er)
+	}
+	fail := true
+	env.Systemctl = func(ctx context.Context, args ...string) (string, error) {
+		if args[0] == "disable" && fail {
+			return "denied", errors.New("disable failed")
+		}
+		return h.systemctl(ctx, args...)
+	}
+	if c, _, er := runStop(env, stopOpts{Volume: v.VolumeID, NoCut: true, Timeout: time.Second}); c != 1 || !strings.Contains(er, "stopped but could not disable boot start") {
+		t.Fatalf("disable failure=%d %s", c, er)
+	}
+	fail = false
+	if c, _, er := runStop(env, stopOpts{Volume: v.VolumeID, NoCut: true, Timeout: time.Second}); c != 0 || h.called("disable") != 1 {
+		t.Fatalf("repair=%d %s", c, er)
+	}
+}

@@ -337,7 +337,9 @@ first`). Otherwise it:
 2. stops the unit;
 3. ends with `recovery point in the object store: the cut at <time>` (exit 0).
 
-A stop prints its mode. With this host's live binding, it performs a clean release and retains that binding; `sudo /usr/local/bin/sw-block volume start v1 ...` with the same flags obtains epoch+1 through a same-host clean move before enabling the unit. No admin preparation is needed between stop and start. A direct unit restart cannot reuse the released old epoch (exit 79). A lost-answer rerun uses the master's visible grant without resending the move. Without a binding for this host, stop uses the v1.1.0 path (cut, unit stop, no revoke), and start uses the existing line after checking the master-reported owner. START reads the master's current-holder fact, never infers ownership from prepared bindings. An unknown/inconsistent owner or a volume served elsewhere is refused without force advice. A revoked bound line without its recorded ACK is refused with exit 2; only a proven local owner gets an explicit force-move command and the warning that it may lose writes after the last published HEAD. Start never forces automatically. An older master without the current-holder field is refused as owner unknown, even if it reports a move or ACK. Upgrade the master to provide the owner fact. An operator who independently knows the correct host must select any forced move's `--target-host`; START does not select it. See [ownership observation](design/volume-start-ownership.md).
+A stop prints its mode. With this host's live binding, it performs a clean release and retains that binding; `sudo /usr/local/bin/sw-block volume start v1 ...` with the same flags obtains epoch+1 through a same-host clean move before enabling the unit. No admin preparation is needed between stop and start. A direct unit restart cannot reuse the released old epoch (exit 79). A lost-answer rerun uses the master's visible grant without resending the move. Without a binding for this host, stop uses the v1.1.0 path (cut, unit stop, no revoke), and start uses the existing line after checking the master-reported owner. START reads the master's current-holder fact, never infers ownership from prepared bindings. An unknown/inconsistent owner or a volume served elsewhere is refused without force advice. A revoked bound line without its recorded ACK is refused with exit 2; only a proven local owner gets an explicit force-move command and the warning that it may lose writes after the last published HEAD. Start never forces automatically. During a CLI-first upgrade, a successful reply from the preceding master version omits both current-holder and never-published facts. Start and stop use the legacy path then: cut and unit stop without a new revoke, and start on the existing authority path. A new master returns one fact or an error, so an unreadable current owner is still refused. An operator who independently knows the correct host must select any forced move's `--target-host`; START does not select it. See [ownership observation](design/volume-start-ownership.md).
+
+A successful `volume stop` disables the unit so it stays stopped across reboot. `volume start` enables it again. If disabling fails after the unit stops, stop returns an error and asks for a rerun.
 
 Running the stop again on a stopped volume answers `not running (inactive): nothing to cut or stop` (exit 0). When
 you know no guest uses the volume (for example, a killed VM), add `--force`.
@@ -789,7 +791,7 @@ already running before this manual (skip step 3's SeaweedFS lines then; that Sea
    names and run it again; do not go on. `disable` alone does not stop a running holder.
 
    ```sh
-   sudo /usr/local/bin/sw-block volume stop v1 && sudo systemctl disable sw-blockvolume@v1
+   sudo /usr/local/bin/sw-block volume stop v1
    #   iSCSI guests: sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -o delete
    ```
 

@@ -9,7 +9,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/wsclient"
 )
 
-const unknownStartOwnerCost = "An older master may omit the current-holder field; START refuses rather than guessing from issued moves, ACKs or prepared bindings. Upgrade the master to provide this owner fact. An operator who independently knows the correct host can use the force-move operation's --target-host option; START cannot choose or print that target."
+const unknownStartOwnerCost = "The master could not prove the current authority holder. START refuses rather than guessing from issued moves, ACKs or prepared bindings. An operator who independently knows the correct host can use the force-move operation's --target-host option; START cannot choose or print that target."
 
 // A recorded release is final at its old epoch. Only the existing clean
 // move path can issue a new epoch; start never renews the released epoch.
@@ -22,8 +22,12 @@ func prepareVolumeStart(ctx context.Context, v volumeSpec, stdout, stderr io.Wri
 		fmt.Fprintln(stderr, unknownStartOwnerCost)
 		return wsExitRefusedLocally
 	}
-	// Only a positive master fact admits first launch; absence of an owner
-	// alone is also how older masters or an unreadable existing line reply.
+	// Modern masters answer with one owner observation or an error. Older
+	// successful replies omit both fields and retain their legacy behavior.
+	if legacyWorkspaceMaster(ws) {
+		fmt.Fprintln(stdout, "legacy start: master predates owner observation; use the existing authority path")
+		return 0
+	}
 	if ws.GetNeverPublished() && ws.GetCurrentHolder() == nil && ws.GetLease() == nil && ws.GetRevocationAck() == nil && len(ws.GetMoves()) == 0 {
 		fmt.Fprintln(stdout, "first start: no published authority line or workspace history")
 		return 0

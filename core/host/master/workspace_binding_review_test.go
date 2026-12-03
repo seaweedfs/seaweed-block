@@ -11,7 +11,9 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -449,5 +451,21 @@ func TestWorkspaceBindingInFlightPublicationRechecksOwnershipAndLifetime(t *test
 			}
 			waitAuthorityLine(t, h.Publisher(), "owner")
 		})
+	}
+}
+
+// A modern unreadable owner must not look like a legacy master's absent fields.
+func TestWorkspaceQueryUnreadablePublishedOwnerReturnsError(t *testing.T) {
+	h, c, ctx := reviewBindingHost(t)
+	reviewLegacyBind(t, h, c, ctx, "unreadable")
+	if err := h.Lifecycle().Placements.DeletePlacement("unreadable"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := h.Publisher().PublishedAuthorityLine("unreadable"); !ok {
+		t.Fatal("fixture has no published line")
+	}
+	reply, err := control.NewWorkspaceServiceClient(c).QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: "unreadable"})
+	if status.Code(err) != codes.FailedPrecondition || reply != nil {
+		t.Fatalf("unreadable line looked legacy: %v %v", reply, err)
 	}
 }
