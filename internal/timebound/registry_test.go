@@ -70,8 +70,8 @@ func TestTheTimeBoundRegistryNamesEveryBound(t *testing.T) {
 
 // The scanner finds every kind of bound the registry covers, in functions and
 // in package-level var initializers, including a catalog command's budget;
-// it skips a deadline clear and sees a loop over chunks after a bound in the
-// same function.
+// it skips a deadline clear and sees a sized loop after a bound in the same
+// function, a package-level function literal's included.
 func TestTheScannerFindsEveryKindOfBound(t *testing.T) {
 	sites, err := scanFile(filepath.Join("testdata", "bounds.go.txt"), "testdata/bounds.go")
 	if err != nil {
@@ -90,6 +90,7 @@ func TestTheScannerFindsEveryKindOfBound(t *testing.T) {
 		"httpBounds http.Client.Timeout": 1, "httpBounds http.Server.ReadHeaderTimeout": 1,
 		"httpBounds set.Timeout": 1, "passes boundedPass": 2, "S.sized context.WithTimeout": 1,
 		"var defaultClient http.Client.Timeout": 1, "var initCtx context.WithTimeout": 1, "catalog newBCommand": 1,
+		"var load context.WithTimeout": 1,
 	}
 	for k, n := range want {
 		if got[k] != n {
@@ -101,8 +102,8 @@ func TestTheScannerFindsEveryKindOfBound(t *testing.T) {
 			t.Errorf("unexpected site %s (%d)", k, n)
 		}
 	}
-	if len(loops) != 1 || !strings.Contains(loops[0], "chunks") {
-		t.Errorf("loops over chunks after a bound: %v, want the one in S.sized", loops)
+	if len(loops) != 2 || !strings.Contains(strings.Join(loops, " "), "chunks") || !strings.Contains(strings.Join(loops, " "), "objects") {
+		t.Errorf("sized loops after a bound: %v, want the chunk loop in S.sized and the object loop in var load's literal", loops)
 	}
 }
 
@@ -144,6 +145,10 @@ func TestTheRegistryCheckRefusesEachDrift(t *testing.T) {
 		{"a package-level initializer bound with no row", func(s []site, r []row) ([]site, []row) {
 			return append(s, site{Path: "core/a.go", Func: "var client", Kind: "http.Client.Timeout", Ordinal: 1, Line: 5}), r
 		}, "is not in"},
+		{"a per-call bound in an initializer's function literal around an object loop", func(s []site, r []row) ([]site, []row) {
+			s = append(s, site{Path: "core/a.go", Func: "var load", Kind: "context.WithTimeout", Ordinal: 1, Line: 6, Loops: []string{"8: objects"}})
+			return s, append(r, row{site: s[len(s)-1], Class: "per-call", Model: "NONE: no model row maps this file yet", Note: "one step"})
+		}, "loops over chunks or objects"},
 		{"a row for a vanished bound", func(s []site, r []row) ([]site, []row) { return s[1:], r }, "no such bound"},
 		{"a moved bound with a stale line", func(s []site, r []row) ([]site, []row) {
 			s = append([]site(nil), s...)

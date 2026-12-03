@@ -153,8 +153,25 @@ func scanFile(path, rel string) ([]site, error) {
 		}
 		out = append(out, s)
 	}
-	visit := func(fn string, root ast.Node, body *ast.BlockStmt) {
+	// visit finds the bounds under root. A bound's loop check runs over its
+	// innermost enclosing function body: a function literal's own body, else
+	// the declaration's (body; nil for an initializer outside any literal).
+	visit := func(fn string, root ast.Node, declBody *ast.BlockStmt) {
+		var lits []*ast.FuncLit // enclosing function literals, innermost last
 		ast.Inspect(root, func(n ast.Node) bool {
+			if n == nil {
+				return true
+			}
+			for len(lits) > 0 && n.Pos() >= lits[len(lits)-1].End() {
+				lits = lits[:len(lits)-1] // left the innermost literal
+			}
+			if lit, ok := n.(*ast.FuncLit); ok {
+				lits = append(lits, lit)
+			}
+			body := declBody
+			if len(lits) > 0 {
+				body = lits[len(lits)-1].Body
+			}
 			switch x := n.(type) {
 			case *ast.CallExpr:
 				switch fun := x.Fun.(type) {

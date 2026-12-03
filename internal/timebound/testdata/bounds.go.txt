@@ -12,6 +12,14 @@ var defaultClient = &http.Client{Timeout: time.Second}
 
 var initCtx, initCancel = context.WithTimeout(context.Background(), time.Second)
 
+var load = func(ctx context.Context, objects []string) {
+	step, cancel := context.WithTimeout(ctx, time.Second)
+	defer cancel()
+	for range objects {
+		_ = step
+	}
+}
+
 func catalog() {
 	newBCommand("usage", time.Minute, nil, nil)
 }
