@@ -4,6 +4,7 @@ package main_test
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/masterpb"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 )
@@ -108,12 +110,11 @@ func listedBy(t *testing.T, master, group string, port int) {
 func TestWeedClustersSideBySideKeepTheirOwnFilerCensus(t *testing.T) {
 	a := startWorkspaceWeed(t)
 	b := startWorkspaceWeed(t)
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
 
 	port := strayFiler(t, b, "stray-b-filer", a.master, "")
 	listedBy(t, a.master, filerGroupOf(b), port)
-	if err := a.client(t, "/swblock/vols/census-a").CheckSingleFiler(ctx); err != nil {
+	requireLive(t, a, b)
+	if err := census(t, a, "/swblock/vols/census-a"); err != nil {
 		t.Fatalf("A's census with B's filer registered at A's master: %v", err)
 	}
 
@@ -123,7 +124,35 @@ func TestWeedClustersSideBySideKeepTheirOwnFilerCensus(t *testing.T) {
 	}
 	port = strayFiler(t, b, "stray-a-filer", a.master, own)
 	listedBy(t, a.master, own, port)
-	if err := a.client(t, "/swblock/vols/census-a2").CheckSingleFiler(ctx); err == nil {
-		t.Fatal("A's census passed with a second filer in A's own group")
+	requireLive(t, a, b)
+	err := census(t, a, "/swblock/vols/census-a2")
+	if !errors.Is(err, chunkstore.ErrNotSingleFiler) || !strings.Contains(err.Error(), fmt.Sprintf("filer group %q has 2 filers", own)) {
+		t.Fatalf("A's census with a second filer in A's own group: %v; want the refusal naming 2 filers in group %q", err, own)
+	}
+}
+
+// census runs A's single-filer census with its own bounded context, so one
+// census never inherits another's waits; a cancellation is reported as such,
+// never as a census verdict.
+func census(t *testing.T, c *w4WeedCluster, assignPath string) error {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 75*time.Second)
+	defer cancel()
+	err := c.client(t, assignPath).CheckSingleFiler(ctx)
+	if ctx.Err() != nil {
+		t.Fatalf("the census ran out of its own time: %v", err)
+	}
+	return err
+}
+
+// requireLive fails unless every weed server of the clusters still runs.
+func requireLive(t *testing.T, clusters ...*w4WeedCluster) {
+	t.Helper()
+	for _, c := range clusters {
+		for name := range c.procs {
+			if err := c.exitedEarly(name); err != nil {
+				t.Fatalf("cluster at %s: %v", c.master, err)
+			}
+		}
 	}
 }
