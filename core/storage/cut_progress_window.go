@@ -107,6 +107,11 @@ func CutWindowError(ctx context.Context, err error) error {
 	if errors.Is(err, ErrChunkCASOutcomeUnknown) || errors.Is(err, ErrChunkLayerFenced) {
 		return err
 	}
+	// A joined worker may observe the COW abort before the caller's deadline
+	// callback records its cause. Preserve the caller's already-known deadline.
+	if errors.Is(err, context.Canceled) && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		err = errors.Join(err, context.DeadlineExceeded)
+	}
 	if err != nil && !errors.Is(err, ErrCutStalled) && errors.Is(context.Cause(ctx), ErrCutStalled) {
 		return errors.Join(err, ErrCutStalled)
 	}

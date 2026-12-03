@@ -1,20 +1,20 @@
 ------------------------------ MODULE CutTime ------------------------------
 (***************************************************************************)
-(* CutTime r8c (claude06, 2026-12-03; codex01's #964 questions): (1) a    *)
+(* CutTime r8c: (1) a    *)
 (* settlement read that sees a FOREIGN HEAD (owner changed) is terminal    *)
 (* and not progress: landed -> published, else typed fenced (a definite    *)
 (* failure); never renew and retry (NoRetryAfterFence). (2) an INHERITED   *)
 (* pending proposal is settled before this call's own work and is never    *)
 (* this call's result (OwnResult). Mutants "fence_renews",                 *)
 (* "inherited_as_own".                                                     *)
-(* CutTime r8 (claude06, 2026-12-02; r2.942): the publish (HEAD write)     *)
+(* CutTime r8: the publish (HEAD write)     *)
 (* answer can be lost; it may or may not have landed. The worker settles   *)
 (* it itself (read-back) inside the window: landed -> published; not       *)
 (* landed -> the publish is retried, the uploads kept. Only a settlement   *)
 (* with no progress for W ends typed unknown. Never a failure once a       *)
 (* publish may have landed (NoFalseFailure). Mutants "settle_as_failed",   *)
 (* "settle_skip".                                                          *)
-(* CutTime r7 (claude06, 2026-12-02; r2.938, r2.939): Kind = "detach", a   *)
+(* CutTime r7: Kind = "detach", a   *)
 (* plain detach waiting on its final cut. It is never refused cut_busy.    *)
 (*  - A running SCHEDULED cut is PREEMPTED: cancelled, its completed       *)
 (*    uploads stay staged and the detach's final cut reuses them.          *)
@@ -26,15 +26,15 @@
 (*  A reserved detach slot (N = 4 cuts + 1 detach) is projection, not      *)
 (*  state. Mutants: "queued_no_renew" (no rise while waiting),             *)
 (*  "preempt_manual", "preempt_loses_uploads".                             *)
-(* CutTime r6 (claude06, 2026-12-02; codex03's #964 question): the poll's *)
+(* CutTime r6: the poll's *)
 (* cut handle. A manual cut's handle is kept by cut id from admission;     *)
 (* once the cut ended it is retired ONLY when it has aged Wc (the          *)
 (* request's own CLI window), never on sending the terminal answer (a      *)
 (* reply can be lost and the CLI polls again) and never by a later cut.    *)
 (* At a per-volume cap a new manual cut is refused, retryable; nothing is  *)
 (* evicted (cap not modelled: refusals touch no state here).               *)
-(* CutTime r5 (claude06, 2026-12-02; r2.931 correcting r2.928; r2.929,    *)
-(* r2.926; after CutWindow r1, r2.924). r5: cuts have no request id or     *)
+(* CutTime r5: read-only polling replaces resubmission.    *)
+(* After CutWindow r1, cuts have no request id or     *)
 (* receipt, so the CLI POLLS a read-only status by the cut's in-memory id  *)
 (* (never re-POSTs: a re-POST would meet its own cut's lock as cut_busy).  *)
 (* A holder restart loses the id: the poll answers "unknown cut id" and    *)
@@ -42,11 +42,11 @@
 (* a later cut). The V3 time contract for a cut and for the CLI            *)
 (* that waits on it. A cut works through U per-object steps of its own     *)
 (* set, fixed at the barrier (a payload upload, or a verification lookup   *)
-(* or adoption of one object: r2.929 (1)), one request at a time, then     *)
+(* or adoption of one object), one request at a time, then     *)
 (* publishes.                                                              *)
 (*  - A MANUAL cut that finds another cut holding the volume's capture     *)
 (*    lock does not queue: it is refused at once, typed cut_busy {running  *)
-(*    cut id}, retryable (r2.929 (2)). Otherwise it is admitted, and its   *)
+(*    cut id}, retryable. Otherwise it is admitted, and its   *)
 (*    window starts at admission. Internal scheduled cuts keep their       *)
 (*    queue (not modelled).                                                *)
 (*  - Each request has its own per-call deadline P: a request that does    *)
@@ -65,7 +65,7 @@
 (*    Wc = W + slack suffices. FALSE needs Wc = 2W + slack.                *)
 (*  - After the CLI answered, the background schedule retries a failed or  *)
 (*    cancelled cut with the steps already done kept.                      *)
-(*  - P is the bound VolDelSweep's resweep window (r2.879) derives from.   *)
+(*  - P is the bound VolDelSweep's resweep window derives from.   *)
 (*                                                                         *)
 (*  Break = "none", or ONE of:                                             *)
 (*   "total_cap"             a total bound around the cut (today's 5 min)  *)
@@ -126,7 +126,7 @@ Waiting  == cli = "waiting"
 Seq      == Cardinality(done) + (IF Break = "queued_no_renew" THEN 0 ELSE otherSteps)
             + (IF Break = "settle_no_rise" THEN 0 ELSE settleSteps)   \* (r8 BFS) a completed read-back renews AND rises
             + (IF inhSettled THEN 1 ELSE 0)                            \* (r8c) settling an inherited proposal is a step too
-DetachQ  == Kind = "detach" /\ phase = "admitting" /\ other = "manual"    \* a detach waiting behind a running MANUAL cut (r2.939)
+DetachQ  == Kind = "detach" /\ phase = "admitting" /\ other = "manual"    \* a detach waiting behind a running MANUAL cut
 OtherDue == DetachQ /\ osince >= W                                         \* the blocking cut's own window ran out
 CliWin   == IF Break = "cli_no_slack" THEN W ELSE Wc
 Terminal == phase \in {"published", "failed", "busy", "lost", "unknownOutcome", "fenced"}
@@ -166,7 +166,7 @@ Busy == /\ phase = "admitting" /\ Break # "queued_stalls" /\ Kind = "cut"
         /\ phase' = "busy" /\ busyFalse' = (busyFalse \/ other = "none")
         /\ UNCHANGED <<done, ever, inflight, hung, age, since, real, total, attempts, other,
                        early, timedOutOnce, failedOnce, stallQueued>> /\ UNCHANGED cliVars
-\* (r7, r2.939) a detach admission cancels a running SCHEDULED cut; its completed uploads stay staged and are reused
+\* (r7) a detach admission cancels a running SCHEDULED cut; its completed uploads stay staged and are reused
 \* (mutants: the preempted cut's uploads are lost; a running MANUAL cut is preempted)
 Preempt == /\ Kind = "detach" /\ phase = "admitting"
            /\ other = "scheduled" \/ (Break = "preempt_manual" /\ other = "manual")
@@ -230,7 +230,7 @@ Publish == /\ phase = "uploading" /\ inflight = 0 /\ done = Ups /\ inherited = "
                           handle, hAge, lostOnce, otherSteps, osince, queuedOnce, otherDone, manualPreempted,
                           landed, landedEver, settleStalled, falseFail, settleSteps, foreign, fencedSeen, inherited, inheritedLanded, inhSettled>>
 
-\* (r8, r2.942) the HEAD write's answer is lost: it may or may not have landed. The worker settles it itself
+\* (r8) the HEAD write's answer is lost: it may or may not have landed. The worker settles it itself
 \* (mutants: report it failed at once; report unknown without settling)
 PublishLost == /\ phase = "uploading" /\ inflight = 0 /\ done = Ups /\ settleSteps < 2   \* bounded: at most 2 lost answers
                /\ inherited = "none"
