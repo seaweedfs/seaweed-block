@@ -23,13 +23,21 @@ func TestControllerDeleteOfAServedVolumeAnswersDeletePending(t *testing.T) {
 	if st.Code() != codes.FailedPrecondition {
 		t.Fatalf("code=%v (%v), want FailedPrecondition: a served volume's delete is pending, not an internal fault", st.Code(), err)
 	}
-	for _, want := range []string{"delete pending", "the PV stays", "only as long as its generated pod", "holder: unknown"} {
+	for _, want := range []string{"delete pending: blockmaster keeps the volume", "has not released it", "the PV stays", "only as long as its generated pod", "holder: unknown"} {
 		if !strings.Contains(st.Message(), want) {
 			t.Fatalf("message %q lacks %q", st.Message(), want)
 		}
 	}
 	if client.deleteReq.GetVolumeId() != "pvc-a" {
 		t.Fatalf("delete sent %+v", client.deleteReq)
+	}
+
+	// Another state refusal shares the code: it keeps the neutral prefix and
+	// its own reason, and claims nothing about a holder.
+	client.deleteErr = status.Error(codes.FailedPrecondition, "lifecycle store is not configured")
+	_, err = s.DeleteVolume(context.Background(), &csipb.DeleteVolumeRequest{VolumeId: "pvc-a"})
+	if st := status.Convert(err); st.Code() != codes.FailedPrecondition || st.Message() != "delete pending: blockmaster keeps the volume: lifecycle store is not configured" {
+		t.Fatalf("a non-holder state refusal: %v", err)
 	}
 
 	client.deleteErr = status.Error(codes.Unavailable, "connection refused")

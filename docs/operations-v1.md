@@ -473,8 +473,8 @@ iscsiadm: No active sessions.
 
 In this release a volume whose holder served it is not removed by the PVC delete. blockmaster refuses
 the delete while the holder has not released the volume (a Kubernetes holder has no lease to release),
-and the CSI delete answers `delete pending: the volume's holder has not released it, so blockmaster keeps
-the volume; ...` with blockmaster's reason (FailedPrecondition; `kubectl describe pv` shows it). The PV stays.
+and the CSI delete answers `delete pending: blockmaster keeps the volume (the volume's holder has not released
+it; ...): <blockmaster's reason>` (FailedPrecondition; `kubectl describe pv` shows it). The PV stays.
 Where the volume's data is decides how long it stays:
 
 - With the default restart persistence (`ephemeral`), the generated pod's state directory is an emptyDir

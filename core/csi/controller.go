@@ -5,6 +5,7 @@ import (
 	"errors"
 	"log"
 	"strconv"
+	"strings"
 	"time"
 
 	csipb "github.com/container-storage-interface/spec/lib/go/csi"
@@ -102,13 +103,17 @@ func (s *ControllerServer) resolveKubernetesMetadata(ctx context.Context, spec *
 }
 
 // DeletePendingPrefix starts the answer to a delete blockmaster refuses for
-// the volume's state (a holder that has not released it, a pending move or
-// placement). In this release a Kubernetes volume's holder has no lease to
-// release, so an assigned volume's delete stays pending: the PV stays, and
-// the volume's data stays only as long as its generated pod (the default
-// ephemeral state is the pod's emptyDir; with hostpath restart persistence it
-// stays on the node).
-const DeletePendingPrefix = "delete pending: the volume's holder has not released it, so blockmaster keeps the volume; the PV stays, and the volume's data stays only as long as its generated pod (ephemeral, the default) or on its node (hostpath restart persistence)"
+// the volume's state (FailedPrecondition): blockmaster's reason follows it.
+const DeletePendingPrefix = "delete pending: blockmaster keeps the volume"
+
+// holderNotReleased is the part of blockmaster's refusal that names a
+// holder which has not released the volume.
+const holderNotReleased = "live authority requires clean revocation ACK"
+
+// HolderNotReleasedNote follows a live-holder refusal: in this release a
+// Kubernetes volume's holder has no lease to release, so its delete stays
+// pending, and the note says how long the data stays.
+const HolderNotReleasedNote = "the volume's holder has not released it; the PV stays, and the volume's data stays only as long as its generated pod (ephemeral, the default) or on its node (hostpath restart persistence)"
 
 func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csipb.DeleteVolumeRequest) (*csipb.DeleteVolumeResponse, error) {
 	if req.GetVolumeId() == "" {
@@ -118,11 +123,15 @@ func (s *ControllerServer) DeleteVolume(ctx context.Context, req *csipb.DeleteVo
 		return nil, status.Error(codes.Unimplemented, "dynamic provisioning is not configured")
 	}
 	if err := s.provisioner.DeleteVolume(ctx, req.GetVolumeId()); err != nil {
-		// blockmaster refuses the delete of a volume whose holder has not
-		// released it (or whose move or placement is pending). That is a
-		// state, not a transient fault: answer it typed, never as Internal.
+		// blockmaster refuses a delete for the volume's state (a holder that
+		// has not released it, a pending move or placement, no lifecycle
+		// store): answer it typed with its reason, never as Internal.
 		if status.Code(err) == codes.FailedPrecondition {
-			return nil, status.Errorf(codes.FailedPrecondition, "%s: %s", DeletePendingPrefix, status.Convert(err).Message())
+			reason := status.Convert(err).Message()
+			if strings.Contains(reason, holderNotReleased) {
+				return nil, status.Errorf(codes.FailedPrecondition, "%s (%s): %s", DeletePendingPrefix, HolderNotReleasedNote, reason)
+			}
+			return nil, status.Errorf(codes.FailedPrecondition, "%s: %s", DeletePendingPrefix, reason)
 		}
 		return nil, status.Errorf(codes.Internal, "delete volume intent: %v", err)
 	}
