@@ -16,24 +16,24 @@ expect() { # expect RC NAME
 }
 echo "plain line" >> a.txt; git commit -q -am "add a plain line"
 expect 0 "clean change" "$mb" HEAD title body
-# Shapes copied from accidentally committed model-checker output.
+# Synthetic equivalents exercise private-path and run-metadata signatures.
 for leaked in \
-  'Parsing file /home/swtest/c01-tlc-ct6/CutTime.tla' \
-  'Running breadth-first search Model-Checking with fp 9 and seed 338827297138807345 with 4 workers on 8 cores with 14288MB heap and 64MB offheap memory [pid: 401720]' \
-  '[pid: 401720]' \
-  'pid=401720' \
-  '8 cores with 14288MB heap'; do
+  'Parsing file /home/example/run-1/Example.tla' \
+  'Synthetic model run with 1 worker on 2 cores with 123MB heap [pid: 12345]' \
+  '[pid: 12345]' \
+  'pid=12345' \
+  '2 cores with 123MB heap'; do
   echo "$leaked" >> a.txt; git commit -q -am "model output"
   expect 1 "raw run metadata in added text" "$mb" HEAD title body
   git reset -q --hard HEAD~1
 done
-echo '/home/swtest/c01-tlc-ct6' > body
+echo '/home/example/run-1' > body
 expect 1 "home path in description" "$mb" HEAD title body; : > body
-echo 'docs/spec/cuttime/recorded-r6/RESULT.txt' > body
+echo 'docs/spec/example/recorded-example/RESULT.txt' > body
 expect 1 "artifact reference in description" "$mb" HEAD title body; : > body
-echo '[pid: 401720]' > title
+echo '[pid: 12345]' > title
 expect 1 "run metadata in title" "$mb" HEAD title body; : > title
-for artifact in docs/spec/cuttime/recorded-r6/RESULT.txt docs/spec/recorded-new.txt; do
+for artifact in docs/spec/example/recorded-example/RESULT.txt docs/spec/recorded-example.txt; do
   mkdir -p "$(dirname "$artifact")"; echo 'all checks passed' > "$artifact"
   git add "$artifact"; git commit -q -m "add model artifact"
   expect 1 "artifact path even with clean contents" "$mb" HEAD title body
