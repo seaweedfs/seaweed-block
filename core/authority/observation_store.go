@@ -611,6 +611,20 @@ func (ss storeSnapshot) SlotSilentSince(serverID, volumeID, replicaID string) ti
 	return t
 }
 
+// LastReceipt is when the store last accepted a report from any server, on
+// its own clock, and never earlier than the store's start: a master whose
+// ingest stopped (its heartbeat handler blocked, or every server unheard)
+// sees every slot age alike, which is not one primary's silence.
+func (ss storeSnapshot) LastReceipt() time.Time {
+	last := ss.startedAt
+	for _, t := range ss.receivedAt {
+		if t.After(last) {
+			last = t
+		}
+	}
+	return last
+}
+
 // EvaluatedAt is the store's clock when this snapshot was taken.
 func (ss storeSnapshot) EvaluatedAt() time.Time { return ss.evaluatedAt }
 

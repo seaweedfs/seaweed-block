@@ -66,3 +66,27 @@ func TestGCKeepsARecentReceiptOfASkewedHolder(t *testing.T) {
 		t.Fatalf("after GC: silent since %v, want the recent receipt %v", got, received)
 	}
 }
+
+// LastReceipt is the newest receipt from any server on the store's clock,
+// never earlier than the store's start: a store that has heard nothing
+// answers its start, and any accepted report moves it.
+func TestLastReceiptIsTheNewestReportFromAnyServer(t *testing.T) {
+	start := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	now := start
+	s := NewObservationStore(FreshnessConfig{FreshnessWindow: 2 * time.Second}, func() time.Time { return now })
+	if got := s.Snapshot().LastReceipt(); !got.Equal(start) {
+		t.Fatalf("nothing heard: %v, want the store's start %v", got, start)
+	}
+	now = start.Add(3 * time.Second)
+	if err := s.Ingest(Observation{ServerID: "s1", ObservedAt: now.Add(-time.Hour), Slots: []SlotFact{{VolumeID: "v1", ReplicaID: "r1"}}}); err != nil {
+		t.Fatal(err)
+	}
+	now = start.Add(5 * time.Second)
+	if err := s.Ingest(Observation{ServerID: "s2", ObservedAt: now, Slots: []SlotFact{{VolumeID: "v1", ReplicaID: "r2"}}}); err != nil {
+		t.Fatal(err)
+	}
+	now = start.Add(9 * time.Second)
+	if got := s.Snapshot().LastReceipt(); !got.Equal(start.Add(5 * time.Second)) {
+		t.Fatalf("last receipt %v, want the newest one, %v", got, start.Add(5*time.Second))
+	}
+}

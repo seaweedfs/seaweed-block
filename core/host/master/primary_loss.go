@@ -1,6 +1,7 @@
 package master
 
 import (
+	"fmt"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/authority"
@@ -10,8 +11,9 @@ import (
 // recorded, the loss of its primary: no report of the primary's own slot
 // reached the master for a freshness window, measured on the master's
 // receipt clock from max(last receipt, store start, when the master first
-// saw this line) - a line the master has just seen, or a master that just
-// started, has heard nothing yet, which is not silence. Like a lease end the
+// saw this line, the master's last resume) - a line the master has just
+// seen, or a master that just started or resumed, has heard nothing yet,
+// which is not silence. Like a lease end the
 // loss is not revoked within its epoch (a report that returns after it is
 // recorded does not clear it: the fencing round it enables fences a live old
 // primary too); a line with another primary or epoch starts afresh.
@@ -24,13 +26,23 @@ type primaryLoss struct {
 	at      time.Time // when the loss was recorded (lost only)
 }
 
-// primaryLosses holds each volume's recorded primaryLoss.
-type primaryLosses map[string]primaryLoss
+// primaryLosses holds each volume's primaryLoss and the master's own clock
+// for them. A resume restarts every silence clock: the master's own loop
+// paused longer than the window (a process pause), or no report from any
+// server was accepted for the window (its ingest blocked, or every server
+// unheard); either leaves every primary's last receipt old at once, and
+// that is the master's silence, not the primaries'.
+type primaryLosses struct {
+	lines    map[string]primaryLoss
+	lastTick time.Time // the previous product-loop tick's evaluation
+	resume   time.Time // the master's last resume (zero: none since start)
+}
 
 // primaryReceipts is the observation store's receipt clock
 // (authority.ObservationStore's snapshot).
 type primaryReceipts interface {
 	SlotSilentSince(serverID, volumeID, replicaID string) time.Time
+	LastReceipt() time.Time
 	EvaluatedAt() time.Time
 }
 
@@ -51,9 +63,17 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 	}
 	var logs []recorded
 	h.primaryLossMu.Lock()
-	if h.primaryLoss == nil {
-		h.primaryLoss = primaryLosses{}
+	L := &h.primaryLoss
+	if L.lines == nil {
+		L.lines = map[string]primaryLoss{}
 	}
+	prevTick := L.lastTick
+	paused := !prevTick.IsZero() && now.Sub(prevTick) > window
+	deaf := now.Sub(receipts.LastReceipt()) >= window
+	if paused || deaf {
+		L.resume = now
+	}
+	L.lastTick = now
 	for _, vol := range snap.Volumes {
 		if len(vol.Slots) < 2 || !vol.Authority.Assigned {
 			continue
@@ -63,10 +83,10 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 			continue
 		}
 		cur := vol.Authority
-		l, ok := h.primaryLoss[vol.VolumeID]
+		l, ok := L.lines[vol.VolumeID]
 		if !ok || l.replica != cur.ReplicaID || l.epoch != cur.Epoch {
 			l = primaryLoss{replica: cur.ReplicaID, epoch: cur.Epoch, seen: now} // an older line's loss never acts on this one
-			h.primaryLoss[vol.VolumeID] = l
+			L.lines[vol.VolumeID] = l
 		}
 		if l.lost {
 			continue
@@ -75,14 +95,26 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 		if silent.Before(l.seen) {
 			silent = l.seen
 		}
+		if silent.Before(L.resume) {
+			silent = L.resume
+		}
 		if now.Sub(silent) < window {
 			continue
 		}
 		l.lost, l.silent, l.at = true, silent, now
-		h.primaryLoss[vol.VolumeID] = l
+		L.lines[vol.VolumeID] = l
 		logs = append(logs, recorded{vol.VolumeID, l})
 	}
 	h.primaryLossMu.Unlock()
+	if paused {
+		h.log.Printf("blockmaster: promotion gate: the master's own loop paused %v (longer than the freshness window %v): every primary's silence counts afresh", now.Sub(prevTick), window)
+	}
+	switch {
+	case deaf:
+		h.noteGate(gateNoteIngest, fmt.Sprintf("no report accepted from any server for %v or more: every primary's silence counts afresh", window))
+	default:
+		h.noteGate(gateNoteIngest, "")
+	}
 	for _, r := range logs {
 		h.log.Printf("blockmaster: promotion gate volume=%s current=%s epoch=%d: primary lost: no report of its slot received for %v (since %s); the gate replaces it (a fencing round, or too-few)",
 			r.volume, r.loss.replica, r.loss.epoch, r.loss.at.Sub(r.loss.silent).Round(time.Millisecond), r.loss.silent.UTC().Format(time.RFC3339Nano))
@@ -94,6 +126,6 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 func (h *Host) primaryLostAt(volume, replica string, epoch uint64) bool {
 	h.primaryLossMu.Lock()
 	defer h.primaryLossMu.Unlock()
-	l, ok := h.primaryLoss[volume]
+	l, ok := h.primaryLoss.lines[volume]
 	return ok && l.lost && l.replica == replica && l.epoch == epoch
 }

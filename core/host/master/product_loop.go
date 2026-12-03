@@ -814,8 +814,9 @@ func gateAcceptance(slot authority.ReplicaCandidate, servers map[string]authorit
 // volumes), and how the tick ended when it did not submit (the gate not run,
 // or its decisions dropped).
 const (
-	gateNoteBound = "bound"
-	gateNoteTick  = "tick"
+	gateNoteBound  = "bound"
+	gateNoteTick   = "tick"
+	gateNoteIngest = "ingest" // no report accepted from any server for the window (primary_loss.go)
 )
 
 // noteGate logs, once per change of its kind, why a product-loop tick left

@@ -108,7 +108,7 @@ func lossTicks(h *Host, extra ...string) authority.ClusterSnapshot {
 			snap.Volumes = append(snap.Volumes, loadOnS1(v))
 			last[v+"-r1"] = now // the load volumes' primaries keep reporting
 		}
-		h.notePrimaryLosses(fakeReceipts{last: last, now: now}, &snap)
+		h.notePrimaryLosses(rx(last, now), &snap)
 		h.applyPromotionEvidenceGate(&snap)
 	}
 	return snap
