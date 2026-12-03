@@ -477,7 +477,7 @@ func TestSnapshotOperationUnknownAuthorityLossKeepsReceiptForReadmission(t *test
 			dp, f, _, _ := limitVolume(t)
 			p := &snapshotOperationAnswerFault{DurableProvider: dp, before: errors.Join(storage.ErrChunkCASOutcomeUnknown, tc.cause)}
 			req := ChunkSnapshotRequest{Name: "daily", RequestID: "authority-lost-before-publication"}
-			_, err := NewChunkControl(p, f.Catalog, f.Ref).Snapshot(ctx, "v1", req)
+			_, err := snapshotNow(NewChunkControl(p, f.Catalog, f.Ref), ctx, "v1", req)
 			if !errors.Is(err, tc.cause) || !errors.Is(err, storage.ErrChunkCASOutcomeUnknown) {
 				t.Fatalf("lost typed causes: %v", err)
 			}
@@ -489,7 +489,7 @@ func TestSnapshotOperationUnknownAuthorityLossKeepsReceiptForReadmission(t *test
 			if err != nil || !found || op.State != "running" {
 				t.Fatalf("displaced worker mutated receipt: %+v found=%v err=%v", op, found, err)
 			}
-			if _, err := NewChunkControl(dp, f.Catalog, f.Ref).Snapshot(ctx, "v1", req); err != nil {
+			if _, err := snapshotNow(NewChunkControl(dp, f.Catalog, f.Ref), ctx, "v1", req); err != nil {
 				t.Fatalf("readmission failed: %v", err)
 			}
 		})
