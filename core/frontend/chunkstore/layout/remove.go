@@ -46,6 +46,7 @@ func (c *Cleaner) ResetReachability() {
 type RemovalResult struct {
 	Names []string
 	After string
+	More  bool // control timer yielded before all supplied candidates were decided
 }
 
 // ListRetirementSkipReason reports opaque work that this binary must preserve.
@@ -163,7 +164,15 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		if err := h.holderErr(c.me); err != nil {
 			return out, err
 		}
-		if h.Activity != (Activity{Kind: ActClean, Session: c.session}) {
+		if hasCleanerBatch(ctx) {
+			if h.Activity.Kind != ActIdle {
+				return out, ErrBusy
+			}
+			batch := ctx.Value(cleanerBatchKey{}).(cleanerBatch)
+			if h.Gen != batch.base.Gen {
+				c.ResetReachability()
+			}
+		} else if h.Activity != (Activity{Kind: ActClean, Session: c.session}) {
 			return out, fmt.Errorf("%w: HEAD has %s(%s), not clean(%s)", ErrNoSession, h.Activity.Kind, h.Activity.Session, c.session)
 		}
 	}
@@ -242,43 +251,50 @@ func (c *Cleaner) removePlanned(ctx context.Context, rels []string, kind string,
 		live = c.metadata
 	}
 	report := func(index int) { ReportMaintenanceStep(ctx, 3, uint64(index+1)) }
-	for i, rel := range rels {
-		if err := ctx.Err(); err != nil {
-			return out, err
-		}
-		tag := tags[i]
-		if !tag.found || live[rel] {
+	err = runCleanerBatch(ctx, h, func(ctx context.Context) error {
+		for i, rel := range rels {
+			if i > 0 && cleanBatchEnded(ctx) {
+				out.More = true
+				return nil
+			}
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			tag := tags[i]
+			if !tag.found || live[rel] {
+				out.After = rel
+				report(i)
+				continue
+			}
+			if err := c.os.Mark(ctx, rel, tag.meta, c.session); err != nil {
+				if errors.Is(err, ErrPrecondition) {
+					if c.intent != nil {
+						return err
+					}
+					out.After = rel
+					report(i)
+					continue
+				}
+				return fmt.Errorf("layout: mark %s: %w", rel, err)
+			}
+			if err := c.os.DeleteMarked(ctx, rel, c.session); err != nil {
+				if errors.Is(err, ErrPrecondition) {
+					if c.intent != nil {
+						return err
+					}
+					out.After = rel
+					report(i)
+					continue
+				}
+				return fmt.Errorf("layout: delete %s: %w", rel, err)
+			}
+			out.Names = append(out.Names, rel)
 			out.After = rel
 			report(i)
-			continue
 		}
-		if err := c.os.Mark(ctx, rel, tag.meta, c.session); err != nil {
-			if errors.Is(err, ErrPrecondition) {
-				if c.intent != nil {
-					return out, err
-				}
-				out.After = rel
-				report(i)
-				continue
-			}
-			return out, fmt.Errorf("layout: mark %s: %w", rel, err)
-		}
-		if err := c.os.DeleteMarked(ctx, rel, c.session); err != nil {
-			if errors.Is(err, ErrPrecondition) {
-				if c.intent != nil {
-					return out, err
-				}
-				out.After = rel
-				report(i)
-				continue
-			}
-			return out, fmt.Errorf("layout: delete %s: %w", rel, err)
-		}
-		out.Names = append(out.Names, rel)
-		out.After = rel
-		report(i)
-	}
-	return out, nil
+		return nil
+	})
+	return out, err
 }
 
 // RemoveUnreachable is the chunk-only compatibility boundary. A full pass uses

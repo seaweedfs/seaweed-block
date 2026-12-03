@@ -14,6 +14,8 @@ import (
 
 var cleanPage uint32 = 1000
 
+const cleanSessionHold = 5 * time.Second
+
 // CleanResult counts names examined/deleted by this bounded pass, all kinds.
 type CleanResult struct {
 	Shards          int
@@ -84,21 +86,51 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 		if err = ctx.Err(); err != nil {
 			return out, err
 		}
-		var opened layout.Head
-		if opened, err = layout.RunBeginClean(ctx, s, me, session); err != nil {
+		fresh, found, err := s.ReadHead(ctx)
+		if err != nil {
 			return out, err
 		}
-		// Keep a cached view only if the sole HEAD write since our acknowledged
-		// close is this begin. Any intervening write requires fresh reachability.
-		if opened.Gen != closed.Gen+1 {
+		if !found {
+			return out, layout.ErrHeadAbsent
+		}
+		if fresh.Gen != closed.Gen {
 			cleaner.ResetReachability()
 		}
-		out, err = cleaner.Page(ctx, kind, shard, names)
-		var closeErr error
-		closed, closeErr = endCleanBatch(ctx, s, me, session)
-		// Cursor advancement is acknowledged only after the close has settled.
-		if closeErr != nil {
-			return layout.RemovalResult{}, errors.Join(err, closeErr)
+		settled := true
+		batchCtx := layout.WithCleanerBatch(ctx, fresh, func(ctx context.Context, base layout.Head, effects func(context.Context) error) error {
+			started := time.Now()
+			opened, err := layout.RunBeginClean(ctx, s, me, session)
+			if err != nil {
+				return err
+			}
+			var effectErr error
+			if opened.Gen != base.Gen+1 {
+				// Preparation overlapped another publication: no prepared decision
+				// is allowed to run at the new generation.
+				cleaner.ResetReachability()
+				effectErr = layout.ErrPrecondition
+			} else {
+				effectErr = effects(layout.WithCleanBatchEnd(ctx, started.Add(cleanSessionHold)))
+			}
+			var closeErr error
+			closed, closeErr = endCleanBatch(ctx, s, me, session)
+			if closeErr != nil {
+				settled = false
+			}
+			return errors.Join(effectErr, closeErr)
+		})
+		out, err = cleaner.Page(batchCtx, kind, shard, names)
+		if !settled {
+			return layout.RemovalResult{}, err
+		}
+		if out.More && err == nil {
+			// Give callers already retrying layout_busy a handoff opportunity.
+			// This pause is outside the session and earns no pass progress.
+			select {
+			case <-ctx.Done():
+				return out, ctx.Err()
+			case <-time.After(100 * time.Millisecond):
+			}
 		}
 		return out, err
 	}
@@ -146,6 +178,9 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 		}
 		if err != nil {
 			return res, err
+		}
+		if out.More {
+			continue
 		}
 		if uint32(len(names)) < cleanPage {
 			cur.phase++
@@ -197,6 +232,9 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 			if err != nil {
 				return res, err
 			}
+			if out.More {
+				continue
+			}
 			if uint32(len(candidates)) < cleanPage {
 				break
 			}
@@ -230,6 +268,9 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 		}
 		if err != nil {
 			return res, err
+		}
+		if out.More {
+			continue
 		}
 		if uint32(len(names)) < cleanPage {
 			break
