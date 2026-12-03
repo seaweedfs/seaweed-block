@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -90,5 +91,68 @@ func TestALinkedStepRenewsTheWaitingWindow(t *testing.T) {
 	}
 	if err := dst.Err(); err != nil {
 		t.Fatalf("the linked window after 150 ms of linked steps: %v (cause %v), want live", err, context.Cause(dst))
+	}
+}
+
+// A link made while a step is being delivered is not credited with that step:
+// the step and the snapshot of its links are one critical section, so the
+// link lands after it. Its next step is credited.
+func TestALinkMadeDuringAStepIsNotCreditedWithIt(t *testing.T) {
+	src, stopSrc := WithCutProgressWindow(context.Background(), time.Minute)
+	defer stopSrc()
+	dst, stopDst := WithCutProgressWindow(context.Background(), time.Minute)
+	defer stopDst()
+	linked := make(chan func(), 1)
+	cutStepDeliveryHook = func() {
+		go func() { linked <- LinkCutProgress(dst, src) }()
+		time.Sleep(20 * time.Millisecond) // an unlinearized link lands here
+	}
+	t.Cleanup(func() { cutStepDeliveryHook = nil })
+	reportCompletedCutStep(src)
+	cutStepDeliveryHook = nil
+	unlink := <-linked
+	defer unlink()
+	if got := CutProgressSequence(dst); got != 0 {
+		t.Fatalf("the link made during the step was credited with it: sequence %d, want 0", got)
+	}
+	reportCompletedCutStep(src)
+	if got := CutProgressSequence(dst); got != 1 {
+		t.Fatalf("the step after the link: sequence %d, want 1", got)
+	}
+}
+
+// A scheduled holder is preemptible from the moment it owns the capture
+// lock: ownership and its preempt cancel are published together, so no
+// observer of the lock sees a scheduled holder without its cancel.
+func TestAScheduledHolderIsPreemptibleTheMomentItOwnsTheLock(t *testing.T) {
+	var m captureMutex
+	stop, done := make(chan struct{}), make(chan struct{})
+	var seen atomic.Bool
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			m.mu.Lock()
+			if m.held && m.preempt == nil {
+				seen.Store(true)
+			}
+			m.mu.Unlock()
+		}
+	}()
+	for i := 0; i < 20000 && !seen.Load(); i++ {
+		_, cancel := context.WithCancelCause(context.Background())
+		if m.tryLockPreemptible(cancel) {
+			m.Unlock()
+		}
+		cancel(nil)
+	}
+	close(stop)
+	<-done
+	if seen.Load() {
+		t.Fatal("a scheduled holder owned the capture lock without its preempt cancel")
 	}
 }

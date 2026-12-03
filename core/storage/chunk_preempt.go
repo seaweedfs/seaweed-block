@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"crypto/rand"
 	"errors"
 	"sync"
 )
@@ -40,15 +41,13 @@ func capturePreempt(ctx context.Context) context.CancelCauseFunc {
 // tryLockPreemptible takes the capture lock without waiting, recording the
 // holder's preempt cancel (nil: not preemptible) atomically with ownership.
 func (m *captureMutex) tryLockPreemptible(preempt context.CancelCauseFunc) bool {
-	ok, _ := m.tryManual("")
-	if ok && preempt != nil {
-		m.mu.Lock()
-		if m.held {
-			m.preempt = preempt
-		}
-		m.mu.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.held {
+		return false
 	}
-	return ok
+	m.held, m.id, m.preempt = true, rand.Text(), preempt
+	return true
 }
 
 // PreemptScheduledCapture requests the cancellation of layer's scheduled
@@ -113,10 +112,9 @@ func MirrorCutStep(ctx context.Context) {
 	reportCompletedCutStep(ctx)
 }
 
-// linkedWindows returns the windows w's steps also renew.
-func (w *cutProgressWindow) linkedWindows() []*cutProgressWindow {
-	w.links.mu.Lock()
-	defer w.links.mu.Unlock()
+// linkedWindowsLocked returns the windows w's steps also renew; the caller
+// holds w.links.mu.
+func (w *cutProgressWindow) linkedWindowsLocked() []*cutProgressWindow {
 	out := make([]*cutProgressWindow, 0, len(w.links.dst))
 	for d := range w.links.dst {
 		out = append(out, d)

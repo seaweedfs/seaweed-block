@@ -192,6 +192,18 @@ func newFakeHost(t *testing.T) *fakeHost {
 				return
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "foreign-success": // this stop's cut c1 progresses, then another cut c2 answers success
+			if seq := h.polls.Add(1); seq <= 1 {
+				w.WriteHeader(http.StatusAccepted)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "in_progress", "cutID": "c1", "sequence": seq})
+				return
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "cutID": "c2", "cutLSN": 9, "headGen": 4})
+		case "bad-version-terminal":
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v9", "volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+		case "bad-version-progress":
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v9", "code": "in_progress", "cutID": "c1", "sequence": 1})
 		case "observed-silent": // in progress, its sequence never rising
 			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": "in_progress", "cutID": "c1", "sequence": 1})
@@ -851,5 +863,23 @@ func TestVolumeStopGivesUpUnknownWhenItsCutStopsProgressing(t *testing.T) {
 	code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: 50 * time.Millisecond})
 	if code == 0 || !strings.Contains(errs, "unknown") || h.posts.Load() != 1 || h.called("stop sw-blockvolume@vol-a.service") != 0 {
 		t.Fatalf("stop over a silent cut: %d %s (posts %d), want an unknown outcome with the unit left running", code, errs, h.posts.Load())
+	}
+}
+
+// The stop stops the unit only on its own cut's success in the protocol it
+// speaks: another cut's success after this stop's cut was admitted, or an
+// answer in an unsupported cut API version, is an unknown outcome and the
+// unit keeps running.
+func TestVolumeStopAcceptsOnlyItsOwnCutInItsProtocol(t *testing.T) {
+	for _, mode := range []string{"foreign-success", "bad-version-terminal", "bad-version-progress"} {
+		t.Run(mode, func(t *testing.T) {
+			h, env := startedHost(t, true)
+			env.Poll = 5 * time.Millisecond
+			h.cutMode.Store(mode)
+			code, _, errs := runStop(env, stopOpts{Volume: "vol-a", Timeout: 100 * time.Millisecond})
+			if code == 0 || !strings.Contains(errs, "unknown") || h.posts.Load() != 1 || h.called("stop sw-blockvolume@vol-a.service") != 0 {
+				t.Fatalf("%s: %d %s (posts %d), want unknown with the unit left running", mode, code, errs, h.posts.Load())
+			}
+		})
 	}
 }

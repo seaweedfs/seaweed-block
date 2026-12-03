@@ -25,6 +25,7 @@ type cutProgressWindow struct {
 	sequence uint64
 	changed  chan struct{}
 	links    cutProgressLinks // windows this window's steps also renew (LinkCutProgress)
+	held     bool             // a queued owner holds its own stall timer (HoldCutProgressWindow)
 }
 
 // WithCutProgressWindow bounds silence, never total cut duration. Nested
@@ -49,7 +50,7 @@ func WithCutProgressWindow(ctx context.Context, window time.Duration) (context.C
 }
 func (w *cutProgressWindow) expire() {
 	w.mu.Lock()
-	if w.stopped {
+	if w.stopped || w.held {
 		w.mu.Unlock()
 		return
 	}
@@ -79,10 +80,54 @@ func reportCompletedCutStep(ctx context.Context) {
 	if w == nil {
 		return
 	}
+	// The step and the snapshot of its links are one critical section on
+	// the link set: a link made concurrently either precedes the step (and
+	// is credited) or follows it (and is not), never a pre-link step.
+	w.links.mu.Lock()
+	var dsts []*cutProgressWindow
 	if w.step() {
-		for _, d := range w.linkedWindows() {
-			d.step()
+		if cutStepDeliveryHook != nil {
+			cutStepDeliveryHook()
 		}
+		dsts = w.linkedWindowsLocked()
+	}
+	w.links.mu.Unlock()
+	for _, d := range dsts {
+		d.step()
+	}
+}
+
+// cutStepDeliveryHook runs between a step and the delivery to its links
+// (tests only; nil in production).
+var cutStepDeliveryHook func()
+
+// HoldCutProgressWindow keeps ctx's window from running out while its owner
+// is queued (a plain detach behind a manual cut, CutTime DetachQ): steps
+// still raise its sequence, but its own no-progress window starts only at
+// the returned release. Release is idempotent; a context without a window
+// holds nothing.
+func HoldCutProgressWindow(ctx context.Context) func() {
+	w, _ := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
+	if w == nil {
+		return func() {}
+	}
+	w.mu.Lock()
+	if !w.stopped {
+		w.held = true
+		w.timer.Stop()
+	}
+	w.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			w.mu.Lock()
+			if w.held && !w.stopped {
+				w.held = false
+				w.last = time.Now()
+				w.timer.Reset(w.window)
+			}
+			w.mu.Unlock()
+		})
 	}
 }
 
@@ -95,6 +140,16 @@ func (w *cutProgressWindow) step() bool {
 		return false
 	}
 	now := time.Now()
+	if w.held {
+		// Queued: the step raises the sequence only; the window is not armed.
+		w.sequence++
+		select {
+		case w.changed <- struct{}{}:
+		default:
+		}
+		w.mu.Unlock()
+		return true
+	}
 	if now.Sub(w.last) >= w.window {
 		w.stopped = true
 		w.timer.Stop()

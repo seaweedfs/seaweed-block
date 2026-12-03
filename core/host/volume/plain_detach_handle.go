@@ -72,6 +72,13 @@ func (c *chunkControl) startPlainDetach(volume string, window time.Duration, dea
 		root, stopDeadline = context.WithDeadline(root, deadline)
 	}
 	ctx, stopWindow := storage.WithCutProgressWindow(root, window)
+	// Queued behind a manual cut (CutTime DetachQ), the stop's own window
+	// is held: the blocker's steps raise its sequence, and its own
+	// no-progress window starts when the blocker ends and it is admitted.
+	releaseHold := func() {}
+	if blocker != nil {
+		releaseHold = storage.HoldCutProgressWindow(ctx)
+	}
 	c.opMu.Lock()
 	h.ctx = ctx
 	c.opMu.Unlock()
@@ -96,7 +103,7 @@ func (c *chunkControl) startPlainDetach(volume string, window time.Duration, dea
 	go func() {
 		defer close(mirrored)
 		if blocker != nil {
-			c.mirrorBlockingCut(ctx, blocker, unlink, linked)
+			c.mirrorBlockingCut(ctx, blocker, unlink, linked, releaseHold)
 		}
 	}()
 	go func() {
@@ -178,7 +185,8 @@ func detachOutcomeUnknown(err error) bool {
 // are not credited. At that cut's end, whichever outcome, the link is
 // removed and the end counts as one step. The detach's own cancellation
 // removes it too.
-func (c *chunkControl) mirrorBlockingCut(ctx context.Context, blocker *manualCutHandle, unlink func(), linked bool) {
+func (c *chunkControl) mirrorBlockingCut(ctx context.Context, blocker *manualCutHandle, unlink func(), linked bool, releaseHold func()) {
+	defer releaseHold()
 	tick := time.NewTicker(mirrorPoll)
 	defer tick.Stop()
 	for {
@@ -194,6 +202,7 @@ func (c *chunkControl) mirrorBlockingCut(ctx context.Context, blocker *manualCut
 		case <-blocker.done:
 			unlink()
 			storage.MirrorCutStep(ctx) // the blocking cut's end, whichever outcome
+			releaseHold()              // admitted: the stop's own window starts
 			return
 		case <-ctx.Done():
 			unlink()

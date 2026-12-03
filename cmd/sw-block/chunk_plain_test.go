@@ -72,3 +72,22 @@ func TestOpsChunkPlainDetachHandleEndedUnknownIsReportedAtOnce(t *testing.T) {
 		}
 	})
 }
+
+// A first answer that already carries the detach's id with a terminal
+// outcome_unknown (the admitted worker ended unknown within the window) is
+// unknown (exit 3), never a definite refusal, with one POST.
+func TestOpsChunkPlainDetachFirstAnswerUnknownWithItsIDIsUnknown(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		posts := 0
+		installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+			if r.Method == http.MethodPost {
+				posts++
+			}
+			return cutPollReply(503, `{"code":"outcome_unknown","cutID":"d1","message":"publish answer lost","retryable":true}`), nil
+		})
+		code, out, _ := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", "http://holder", "--timeout", "1m")
+		if code != 3 || posts != 1 || !strings.Contains(out, `"code":"outcome_unknown"`) {
+			t.Fatalf("code=%d posts=%d out=%s, want unknown after one POST", code, posts, out)
+		}
+	})
+}

@@ -19,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/ops"
 )
 
@@ -565,6 +566,7 @@ func stopUnit(ctx context.Context, env verbEnv, unit, volume, final string, stdo
 // cutAnswer is the part of POST /chunk/cut's success body volume stop checks.
 type cutAnswer struct {
 	VolumeID string  `json:"volumeID"`
+	CutID    string  `json:"cutID"`
 	CutLSN   *uint64 `json:"cutLSN"`  // required (0 is a legitimate empty volume's)
 	HeadGen  *uint64 `json:"headGen"` // required
 }
@@ -631,6 +633,16 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 		if err != nil {
 			return unknown("answer unreadable: " + err.Error())
 		}
+		// Every answer, progress or terminal, speaks this CLI's cut protocol.
+		var proto struct {
+			Version json.RawMessage `json:"apiVersion"`
+		}
+		if json.Unmarshal(b, &proto) == nil && len(proto.Version) > 0 {
+			var v string
+			if json.Unmarshal(proto.Version, &v) != nil || v != chunkstore.CutAPIVersion {
+				return unknown("unsupported or invalid cut API version")
+			}
+		}
 		if resp.StatusCode == http.StatusAccepted {
 			var p struct {
 				Code     string `json:"code"`
@@ -648,8 +660,11 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 			continue
 		}
 		if resp.StatusCode != http.StatusOK {
-			var eb struct{ Code, Message string }
-			if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" || eb.Code == "unknown_cut_id" {
+			var eb struct {
+				Code, Message string
+				CutID         string `json:"cutID"`
+			}
+			if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" || eb.Code == "unknown_cut_id" || (id != "" && eb.CutID != "" && eb.CutID != id) {
 				return unknown(fmt.Sprintf("http %d %s %s", resp.StatusCode, eb.Code, strings.TrimSpace(eb.Message)))
 			}
 			return cutAnswer{}, fmt.Errorf("the cut was refused: http %d %s %s", resp.StatusCode, eb.Code, eb.Message)
@@ -660,6 +675,9 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 		}
 		if a.VolumeID != volume {
 			return unknown(fmt.Sprintf("answer names volume %q", a.VolumeID))
+		}
+		if id != "" && a.CutID != id {
+			return unknown(fmt.Sprintf("answer is cut %q, not this stop's %q", a.CutID, id))
 		}
 		if a.CutLSN == nil || a.HeadGen == nil {
 			return unknown("answer lacks cutLSN or headGen")

@@ -178,7 +178,12 @@ func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requ
 		return unknown("answer unreadable: " + err.Error())
 	}
 	if resp.StatusCode == http.StatusAccepted {
-		if b, err = observeSnapshotOperation(ctx, env, client, status, resp.Header.Get("Location"), timeout); err != nil {
+		var adm snapshotOperationIdentity
+		if json.Unmarshal(b, &adm) != nil || adm.ID != requestID {
+			return unknown("the admission answer is not this backup's operation")
+		}
+		adm.Handle = resp.Header.Get("Location")
+		if b, err = observeSnapshotOperation(ctx, env, client, status, adm, timeout); err != nil {
 			return unknown(err.Error())
 		}
 		var op struct {
@@ -222,16 +227,37 @@ func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requ
 	return a, nil, nil
 }
 
+// snapshotOperationIdentity names one admitted snapshot operation: its
+// request id, target incarnation and handle.
+type snapshotOperationIdentity struct {
+	ID     string `json:"operation_id"`
+	Target string `json:"target"`
+	Handle string `json:"handle"`
+}
+
+// matches reports whether a status answer is the admitted operation's.
+func (o snapshotOperationIdentity) matches(adm snapshotOperationIdentity) bool {
+	return o.ID == adm.ID && (adm.Target == "" || o.Target == adm.Target) && (o.Handle == "" || o.Handle == adm.Handle)
+}
+
 // observeSnapshotOperation reads the snapshot operation at location until
 // it ends (succeeded, refused or stalled), each read bounded by timeout,
 // and returns its last answer. Interruption or the context's deadline ends
 // the wait with an error: the operation runs on, and the same command
 // resumes it.
-func observeSnapshotOperation(ctx context.Context, env verbEnv, client http.Client, status, location string, timeout time.Duration) ([]byte, error) {
+func observeSnapshotOperation(ctx context.Context, env verbEnv, client http.Client, status string, adm snapshotOperationIdentity, timeout time.Duration) ([]byte, error) {
+	location := adm.Handle
 	if !strings.HasPrefix(location, "/") {
 		return nil, fmt.Errorf("the holder named no operation handle")
 	}
+	// Unreadable answers end the wait once none was read for this long; a
+	// progressing operation has no total bound.
+	silence := timeout + volumeCutSlack
+	lastRead := time.Now()
 	for {
+		if time.Since(lastRead) > silence {
+			return nil, fmt.Errorf("the snapshot operation could not be read for %s", silence)
+		}
 		rctx, cancel := context.WithTimeout(ctx, timeout)
 		req, err := http.NewRequestWithContext(rctx, http.MethodGet, "http://"+status+location, nil)
 		if err != nil {
@@ -244,6 +270,11 @@ func observeSnapshotOperation(ctx context.Context, env verbEnv, client http.Clie
 			b, err = io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 			if err == nil && resp.StatusCode != http.StatusOK {
+				var eb struct{ Code string }
+				if resp.StatusCode == http.StatusNotFound && json.Unmarshal(b, &eb) == nil && eb.Code == "operation_not_found" {
+					cancel()
+					return nil, fmt.Errorf("the holder no longer knows the snapshot operation")
+				}
 				err = fmt.Errorf("operation status http %d", resp.StatusCode)
 			}
 		}
@@ -253,10 +284,17 @@ func observeSnapshotOperation(ctx context.Context, env verbEnv, client http.Clie
 		}
 		if err == nil {
 			var op struct {
+				snapshotOperationIdentity
 				State string `json:"state"`
 			}
-			if json.Unmarshal(b, &op) == nil && op.State != "accepted" && op.State != "running" {
-				return b, nil
+			if json.Unmarshal(b, &op) == nil {
+				lastRead = time.Now()
+				if !op.matches(adm) {
+					return nil, fmt.Errorf("the holder answered for another operation (%s)", op.ID)
+				}
+				if op.State != "accepted" && op.State != "running" {
+					return b, nil
+				}
 			}
 		}
 		select {

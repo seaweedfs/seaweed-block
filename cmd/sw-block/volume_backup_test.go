@@ -34,29 +34,41 @@ type snapHolder struct {
 	mu    sync.Mutex
 	snaps map[string]string // name -> its backup label ("" for a snapshot without one)
 	posts int
-	mode  string // "", "lost" (taken, answer lost), "refuse", "unknown", "missing-<field>", "async" (runs two reads), "async-stalled", "sync" (no operations)
+	mode  string // "", "lost" (taken, answer lost), "refuse", "unknown", "missing-<field>", "async" (runs two reads), "async-stalled", "async-gone" (handle lost), "async-silent" (reads fail), "async-foreign" (another operation answers), "sync" (no operations)
 	srv   *httptest.Server
-	op    map[string]any // the asynchronous operation's result (modes async*)
+	op    map[string]any // the asynchronous operation's result
+	opID  string         // its request id
 	reads int            // operation status reads
 }
 
 func newSnapHolder(t *testing.T) *snapHolder {
 	h := &snapHolder{snaps: map[string]string{}}
 	h.srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == "/chunk/operations" && r.URL.Query().Get("request_id") == "op-1" && r.Method == http.MethodGet {
-			// The operation runs for two reads, then ends.
+		if r.URL.Path == "/chunk/operations" && r.Method == http.MethodGet {
+			// The operation runs for two reads (modes async*), then ends.
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			h.reads++
+			id := h.opID
+			answer := func(m map[string]any) {
+				m["operation_id"], m["target"], m["handle"] = id, "t1", "/chunk/operations?volume=vol-a&request_id="+id+"&verb=create"
+				_ = json.NewEncoder(w).Encode(m)
+			}
 			switch {
-			case h.op == nil:
-				http.NotFound(w, r)
+			case h.op == nil || r.URL.Query().Get("request_id") != id || h.mode == "async-gone":
+				w.WriteHeader(http.StatusNotFound)
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": "operation_not_found", "message": "no such operation"})
+			case h.mode == "async-silent":
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case h.mode == "async-foreign":
+				id = "another-request"
+				answer(map[string]any{"state": "refused", "code": "snapshot_exists", "message": "not this one"})
 			case h.reads <= 2 && strings.HasPrefix(h.mode, "async"):
-				_ = json.NewEncoder(w).Encode(map[string]any{"state": "running"})
+				answer(map[string]any{"state": "running"})
 			case h.mode == "async-stalled":
-				_ = json.NewEncoder(w).Encode(map[string]any{"state": "stalled"})
+				answer(map[string]any{"state": "stalled"})
 			default:
-				_ = json.NewEncoder(w).Encode(map[string]any{"state": "succeeded", "result": h.op})
+				answer(map[string]any{"state": "succeeded", "result": h.op})
 			}
 			return
 		}
@@ -106,10 +118,11 @@ func newSnapHolder(t *testing.T) *snapHolder {
 			return
 		}
 		if r.Header.Get("Prefer") == "respond-async" && h.mode != "sync" {
-			h.op, h.reads = answer, 0
-			w.Header().Set("Location", "/chunk/operations?volume=vol-a&request_id=op-1&verb=create")
+			h.op, h.opID, h.reads = answer, q.RequestID, 0
+			location := "/chunk/operations?volume=vol-a&request_id=" + q.RequestID + "&verb=create"
+			w.Header().Set("Location", location)
 			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(map[string]any{"state": "accepted"})
+			_ = json.NewEncoder(w).Encode(map[string]any{"operation_id": q.RequestID, "target": "t1", "handle": location, "state": "accepted"})
 			return
 		}
 		_ = json.NewEncoder(w).Encode(answer)
@@ -1088,5 +1101,33 @@ func TestVolumeBackupSynchronousHolderIsUnsupported(t *testing.T) {
 	code, out, errs := runBackup(env, "vol-a", "--name", "backup-sync")
 	if code == 0 || !strings.Contains(errs, "upgrade it") || strings.Contains(out, "snapshot backup-sync of vol-a") {
 		t.Fatalf("synchronous holder: %d %s %s", code, out, errs)
+	}
+}
+
+// A backup reads only its admitted operation: a lost handle, reads that stay
+// unreadable past the silence bound, and another operation's status all end
+// the wait with an unknown outcome, after one admission and with nothing
+// reported as taken or refused.
+func TestVolumeBackupOperationHandleLostSilentOrForeignIsUnknown(t *testing.T) {
+	prev := volumeCutSlack
+	volumeCutSlack = 50 * time.Millisecond
+	t.Cleanup(func() { volumeCutSlack = prev })
+	for _, c := range []struct{ mode, want string }{
+		{"async-gone", "no longer knows"},
+		{"async-silent", "could not be read"},
+		{"async-foreign", "another operation"},
+	} {
+		t.Run(c.mode, func(t *testing.T) {
+			h := newFakeHost(t)
+			env := h.env(t)
+			env.Poll = 5 * time.Millisecond
+			sh := newSnapHolder(t)
+			sh.setMode(c.mode)
+			sourceEnv(t, env, "127.0.0.1:1", strings.TrimPrefix(sh.srv.URL, "http://"), true)
+			code, out, errs := runBackup(env, "vol-a", "--name", "b1", "--timeout", "100ms")
+			if code == 0 || !strings.Contains(errs, "unknown") || !strings.Contains(errs, c.want) || sh.postCount() != 1 || strings.Contains(out, "snapshot b1 of vol-a") || strings.Contains(errs, "refused") {
+				t.Fatalf("%s: %d %s %s (posts %d)", c.mode, code, out, errs, sh.postCount())
+			}
+		})
 	}
 }

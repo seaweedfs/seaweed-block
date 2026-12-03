@@ -1,6 +1,7 @@
 package volume
 
 import (
+	"fmt"
  "github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"context"
 	"encoding/json"
@@ -10,6 +11,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 )
 
 type plainDetachControl struct {
@@ -73,5 +75,26 @@ func TestChunkDetachPlainAdapterAndBusyResponse(t *testing.T) {
 	}
 	if err := json.Unmarshal(w.Body.Bytes(), &body); err != nil || body.Code != "plain_detach_busy" || !body.Retryable {
 		t.Fatalf("busy classification: %s %v", w.Body, err)
+	}
+}
+
+// A plain detach window past the representable range (with its observation
+// slack) is refused before any handle or provider call; the largest
+// representable one is admitted.
+func TestChunkPlainDetachWindowOutOfRangeIsRefusedBeforeWork(t *testing.T) {
+	p := &plainDetachProvider{fakeChunkProvider: &fakeChunkProvider{detach: storage.ChunkCutResult{H: 9, Head: storage.ChunkHead{Gen: 3, Epoch: 2, State: storage.ChunkHeadDetached}}, last: 9}}
+	c := NewChunkControl(p, nil, chunkstore.VolumeRef{}).(*chunkControl)
+	s := chunkServer(t, c, true)
+	largest := ((1<<63 - 1) - int64(manualCutObservationSlack)) / int64(time.Millisecond)
+	w := serve(t, s, http.MethodPost, "/chunk/detach", fmt.Sprintf(`{"volumeID":"v1","plain":true,"timeoutMs":%d}`, largest+1), "")
+	c.opMu.Lock()
+	handles := len(c.cuts)
+	c.opMu.Unlock()
+	if w.Code != http.StatusBadRequest || p.plainCalls != 0 || handles != 0 {
+		t.Fatalf("window past the range: %d %s, %d calls, %d handles; want 400 and nothing started", w.Code, w.Body, p.plainCalls, handles)
+	}
+	w = serve(t, s, http.MethodPost, "/chunk/detach", fmt.Sprintf(`{"volumeID":"v1","plain":true,"timeoutMs":%d}`, largest), "")
+	if w.Code != http.StatusOK || p.plainCalls != 1 {
+		t.Fatalf("largest window: %d %s, %d calls; want admitted", w.Code, w.Body, p.plainCalls)
 	}
 }

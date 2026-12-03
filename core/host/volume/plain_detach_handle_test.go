@@ -317,3 +317,45 @@ func TestAStopWhoseSettlementReadBacksCompleteOutlivesItsWindow(t *testing.T) {
 		t.Fatalf("handle sequence %d after 8 completed read-backs, want each to raise it", seq)
 	}
 }
+
+// A stop queued behind a manual cut does not stall on its own window while it
+// waits (CutTime DetachQ, NoQueuedStall): behind a manual cut whose legal
+// silence outlasts the stop's window, the stop is admitted at that cut's end
+// and completes.
+func TestAStopQueuedBehindASilentManualCutDoesNotStall(t *testing.T) {
+	p := newDetachHandleProvider()
+	manualRelease := make(chan struct{})
+	p.work = func(ctx context.Context) (storage.ChunkCutResult, error) {
+		select {
+		case <-manualRelease:
+			return storage.ChunkCutResult{H: 9}, nil
+		case <-ctx.Done():
+			return storage.ChunkCutResult{}, ctx.Err()
+		}
+	}
+	c := detachControl(p)
+	defer c.closeSnapshotOperations(context.Background())
+	manual, err := c.startManualCut(context.Background(), "v1", 0, 10*time.Second, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const stopWindow = 80 * time.Millisecond
+	stop, err := c.startPlainDetach("v1", stopWindow, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(4 * stopWindow) // the manual cut is silent, within its own window
+	select {
+	case <-stop.done:
+		t.Fatalf("the queued stop ended while the manual cut was still valid: %v", stop.err)
+	default:
+	}
+	close(manualRelease)
+	<-manual.done
+	close(p.gate)
+	close(p.release)
+	<-stop.done
+	if stop.err != nil || stop.detach.CutLSN != 21 {
+		t.Fatalf("the stop admitted after the manual cut: %+v %v, want completed", stop.detach, stop.err)
+	}
+}

@@ -164,7 +164,7 @@ func chunkObserveHandle(name, route, addr string, window time.Duration, deadline
 						return chunkExitFailed
 					}
 					return chunkExitCutBusy
-				} else if id == "" && name == "detach" && resp.StatusCode != http.StatusAccepted {
+				} else if id == "" && name == "detach" && resp.StatusCode != http.StatusAccepted && answer.ID == "" {
 					// A plain detach refused at admission started nothing: report the
 					// typed refusal as it is (the detach keeps its existing failure answer).
 					if err := writeAll(stdout, raw); err != nil {
