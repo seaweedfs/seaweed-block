@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
+	"fmt"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -446,7 +448,9 @@ func TestAStopQueuedBehindAManualCutStallsOnASilentFinalCut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	<-entered // the manual cut is uploading
+	if err := awaitUploadOrEnd(entered, m1, 10*time.Second); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := st.Write(32, bytes.Repeat([]byte{9}, 4096)); err != nil {
 		t.Fatal(err)
 	}
@@ -457,7 +461,11 @@ func TestAStopQueuedBehindAManualCutStallsOnASilentFinalCut(t *testing.T) {
 	}
 	silent.Store(true)
 	close(release)
-	<-m1.done
+	select {
+	case <-m1.done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the manual cut never ended after its uploads were answered")
+	}
 	select {
 	case <-stop.done:
 	case <-time.After(10 * time.Second):
@@ -465,5 +473,37 @@ func TestAStopQueuedBehindAManualCutStallsOnASilentFinalCut(t *testing.T) {
 	}
 	if _, code, _ := chunkErrorCode(stop.err); code != "cut_stalled" {
 		t.Fatalf("the stop over a silent final cut: %v (code %q), want cut_stalled", stop.err, code)
+	}
+}
+
+// awaitUploadOrEnd waits until the manual cut h reaches its upload (entered)
+// and reports an error, never a hang, when h ends first or limit passes.
+func awaitUploadOrEnd(entered <-chan struct{}, h *manualCutHandle, limit time.Duration) error {
+	select {
+	case <-entered:
+		return nil
+	case <-h.done:
+		return fmt.Errorf("the manual cut ended before its upload: %+v %v", h.result, h.err)
+	case <-time.After(limit):
+		return fmt.Errorf("the manual cut did not reach its upload within %s", limit)
+	}
+}
+
+// The real-provider witness's setup wait ends with a report, not a hang,
+// when the manual cut ends before its upload or never reaches it.
+func TestAwaitUploadOrEndReportsAnEarlyEnd(t *testing.T) {
+	ended := &manualCutHandle{done: make(chan struct{}), err: errors.New("expired before upload")}
+	close(ended.done)
+	if err := awaitUploadOrEnd(make(chan struct{}), ended, 5*time.Second); err == nil || !strings.Contains(err.Error(), "ended before its upload") {
+		t.Fatalf("a manual cut that ended first: %v, want an early-end report", err)
+	}
+	running := &manualCutHandle{done: make(chan struct{})}
+	if err := awaitUploadOrEnd(make(chan struct{}), running, 20*time.Millisecond); err == nil || !strings.Contains(err.Error(), "did not reach") {
+		t.Fatalf("a manual cut that never uploads: %v, want a bounded report", err)
+	}
+	entered := make(chan struct{})
+	close(entered)
+	if err := awaitUploadOrEnd(entered, running, time.Second); err != nil {
+		t.Fatalf("a manual cut that reached its upload: %v", err)
 	}
 }
