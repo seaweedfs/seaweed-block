@@ -638,8 +638,9 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 			Version json.RawMessage `json:"apiVersion"`
 		}
 		if json.Unmarshal(b, &proto) == nil && len(proto.Version) > 0 {
-			var v string
-			if json.Unmarshal(proto.Version, &v) != nil || v != chunkstore.CutAPIVersion {
+			// The holder's integer cut API version: this CLI's or the one before.
+			var v int
+			if json.Unmarshal(proto.Version, &v) != nil || v < max(0, chunkstore.CutAPIVersion-1) || v > chunkstore.CutAPIVersion {
 				return unknown("unsupported or invalid cut API version")
 			}
 		}

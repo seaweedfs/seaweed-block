@@ -200,10 +200,10 @@ func newFakeHost(t *testing.T) *fakeHost {
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{"volumeID": "vol-a", "cutID": "c2", "cutLSN": 9, "headGen": 4})
 		case "bad-version-terminal":
-			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v9", "volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 9, "volumeID": "vol-a", "cutID": "c1", "cutLSN": 9, "headGen": 4})
 		case "bad-version-progress":
 			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": "v9", "code": "in_progress", "cutID": "c1", "sequence": 1})
+			_ = json.NewEncoder(w).Encode(map[string]any{"apiVersion": 9, "code": "in_progress", "cutID": "c1", "sequence": 1})
 		case "observed-silent": // in progress, its sequence never rising
 			w.WriteHeader(http.StatusAccepted)
 			_ = json.NewEncoder(w).Encode(map[string]any{"code": "in_progress", "cutID": "c1", "sequence": 1})
