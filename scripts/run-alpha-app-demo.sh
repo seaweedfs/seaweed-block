@@ -40,10 +40,8 @@ DELETE_ALL_BLOCKVOLUMES="${SW_BLOCK_UNINSTALL_DELETE_ALL_BLOCKVOLUMES:-0}"
 PIN_APP_NODE="${SW_BLOCK_DEMO_PIN_APP_NODE:-1}"
 DEFAULT_DEMO_APP_MANIFEST="$ROOT/deploy/k8s/alpha/demo-app-pvc.yaml"
 DEMO_APP_MANIFEST="${SW_BLOCK_DEMO_APP_MANIFEST:-$DEFAULT_DEMO_APP_MANIFEST}"
+# Generated blockvolume Deployments live in the launcher namespace, PVC owner or not.
 BLOCKVOLUME_NAMESPACE="kube-system"
-if [[ "$LAUNCHER_PVC_OWNER_REF" == "1" || "$LAUNCHER_PVC_OWNER_REF" == "true" ]]; then
-  BLOCKVOLUME_NAMESPACE="$NAMESPACE"
-fi
 if [[ "$RESTART_CSI_NODE_BEFORE_READER" == "1" || "$RESTART_CSI_NODE_BEFORE_READER" == "true" ]]; then
   if [[ "$DEMO_APP_MANIFEST" == "$DEFAULT_DEMO_APP_MANIFEST" || "$(basename "$DEMO_APP_MANIFEST")" == "demo-app-pvc.yaml" ]]; then
     echo "restart mode requires a writer manifest that keeps the PVC mounted, e.g. deploy/k8s/alpha/demo-app-pvc-writer-hold.yaml" >&2
@@ -1822,7 +1820,7 @@ if [[ "$BLOCKVOLUME_NAMESPACE" == "kube-system" ]]; then
   log "delete generated blockvolume Deployment after manifest cleanup"
   kubectl -n kube-system delete deploy -l app=sw-blockvolume --ignore-not-found=true --wait=true --timeout=120s | tee "$ARTIFACT_DIR/delete-generated-blockvolume.log"
 else
-  log "wait for Kubernetes GC to delete PVC-owned blockvolume Deployment"
+  log "wait for the launcher to remove the deleted PVC's blockvolume Deployment"
   for _ in $(seq 1 180); do
     if ! kubectl -n "$BLOCKVOLUME_NAMESPACE" get deploy -l app=sw-blockvolume --no-headers 2>/dev/null | grep -q .; then
       break

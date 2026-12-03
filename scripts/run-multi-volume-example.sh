@@ -55,12 +55,12 @@ safe_capture() {
 }
 
 list_blockvolume_deployments() {
-  kubectl -n "$NAMESPACE" get deploy -l app=sw-blockvolume -o name 2>/dev/null \
+  kubectl get deploy -A -l app=sw-blockvolume -o name 2>/dev/null \
     | awk '/^deployment/ { print }'
 }
 
 list_blockvolume_pods() {
-  kubectl -n "$NAMESPACE" get pods -l app=sw-blockvolume -o name 2>/dev/null \
+  kubectl get pods -A -l app=sw-blockvolume -o name 2>/dev/null \
     | awk '/^pod/ { print }'
 }
 

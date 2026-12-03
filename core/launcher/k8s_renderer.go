@@ -99,13 +99,16 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 	if cfg.MasterTLSSecretPrefix != "" && cfg.ExternalStatus {
 		return nil, fmt.Errorf("launcher: external status cannot be combined with master TLS: an authenticated volume's status listener stays on loopback")
 	}
+	// Every generated Deployment lives in the launcher (release) namespace,
+	// with the node TLS Secret it mounts: node private keys never go into an
+	// application namespace, and a hostNetwork/hostPath pod is not placed
+	// where application pod security applies. The PVC is named by
+	// annotations; an ownerReference cannot cross namespaces, and the
+	// launcher's reconcile deletes a Deployment whose volume is gone.
 	namespace := cfg.Namespace
-	ownerRefs, err := ownerReferences(plan, cfg)
+	annotations, err := pvcAnnotations(plan, cfg)
 	if err != nil {
 		return nil, err
-	}
-	if cfg.OwnerReferenceToPVC {
-		namespace = plan.PVCNamespace
 	}
 	out := make([]RenderedManifest, 0, len(plan.Replicas))
 	for _, replica := range plan.Replicas {
@@ -149,7 +152,7 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 					"sw-block.seaweedfs.com/volume":  plan.VolumeID,
 					"sw-block.seaweedfs.com/replica": replica.ReplicaID,
 				},
-				OwnerReferences: ownerRefs,
+				Annotations: annotations,
 			},
 			Spec: deploymentSpec{
 				Replicas: intPtr(1),
@@ -234,20 +237,25 @@ func stateVolume(cfg K8sRenderConfig) volume {
 	}}
 }
 
-func ownerReferences(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8sRenderConfig) ([]ownerReference, error) {
+// The PVC a generated Deployment serves, as annotations on the Deployment.
+const (
+	AnnotationPVCNamespace = "sw-block.seaweedfs.com/pvc-namespace"
+	AnnotationPVCName      = "sw-block.seaweedfs.com/pvc-name"
+	AnnotationPVCUID       = "sw-block.seaweedfs.com/pvc-uid"
+)
+
+func pvcAnnotations(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8sRenderConfig) (map[string]string, error) {
 	if !cfg.OwnerReferenceToPVC {
 		return nil, nil
 	}
 	if plan.PVCName == "" || plan.PVCNamespace == "" || plan.PVCUID == "" {
 		return nil, fmt.Errorf("launcher: pvc owner reference requires pvc name, namespace, and uid")
 	}
-	return []ownerReference{{
-		APIVersion: "v1",
-		Kind:       "PersistentVolumeClaim",
-		Name:       plan.PVCName,
-		UID:        plan.PVCUID,
-		Controller: boolPtr(true),
-	}}, nil
+	return map[string]string{
+		AnnotationPVCNamespace: plan.PVCNamespace,
+		AnnotationPVCName:      plan.PVCName,
+		AnnotationPVCUID:       plan.PVCUID,
+	}, nil
 }
 
 func blockVolumeArgs(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.BlockVolumeReplicaWorkload, cfg K8sRenderConfig) ([]string, error) {
@@ -519,6 +527,7 @@ type metadata struct {
 	Name            string            `yaml:"name,omitempty"`
 	Namespace       string            `yaml:"namespace,omitempty"`
 	Labels          map[string]string `yaml:"labels,omitempty"`
+	Annotations     map[string]string `yaml:"annotations,omitempty"`
 	OwnerReferences []ownerReference  `yaml:"ownerReferences,omitempty"`
 }
 

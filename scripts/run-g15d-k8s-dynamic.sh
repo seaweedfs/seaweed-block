@@ -26,10 +26,8 @@ FRONTEND_PROTOCOL="${SW_BLOCK_FRONTEND_PROTOCOL:-iscsi}"
 STAGE2_MULTIPATH="${SW_BLOCK_STAGE2_MULTIPATH:-0}"
 DYNAMIC_REPLICATION_FACTOR="${SW_BLOCK_DYNAMIC_REPLICATION_FACTOR:-}"
 SAME_NODE_LOGICAL_REPLICAS="${SW_BLOCK_SAME_NODE_LOGICAL_REPLICAS:-1}"
+# Generated blockvolume Deployments live in the launcher namespace, PVC owner or not.
 BLOCKVOLUME_NAMESPACE="kube-system"
-if [[ "$LAUNCHER_PVC_OWNER_REF" == "1" || "$LAUNCHER_PVC_OWNER_REF" == "true" ]]; then
-  BLOCKVOLUME_NAMESPACE="$NAMESPACE"
-fi
 CHAP_ENABLED=0
 if [[ -n "$CHAP_USERNAME" || -n "$CHAP_SECRET" ]]; then
   if [[ -z "$CHAP_USERNAME" || -z "$CHAP_SECRET" ]]; then
@@ -489,7 +487,7 @@ if [[ "$BLOCKVOLUME_NAMESPACE" == "kube-system" ]]; then
   log "delete generated blockvolume Deployment after manifest cleanup"
   kubectl -n kube-system delete deploy -l app=sw-blockvolume --ignore-not-found=true --wait=true --timeout=120s | tee "$ARTIFACT_DIR/delete-generated-blockvolume.log"
 else
-  log "wait for Kubernetes GC to delete PVC-owned blockvolume Deployment"
+  log "wait for the launcher to remove the deleted PVC's blockvolume Deployment"
   for _ in $(seq 1 180); do
     if ! kubectl -n "$BLOCKVOLUME_NAMESPACE" get deploy -l app=sw-blockvolume --no-headers 2>/dev/null | grep -q .; then
       break
