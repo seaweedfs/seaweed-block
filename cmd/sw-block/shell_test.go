@@ -127,7 +127,7 @@ func (s inspectionControlServer) QueryWorkspace(_ context.Context, q *control.Wo
 }
 func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 	for _, tc := range []struct{ mode, id string }{
-		{"healthy", ""}, {"first-addr-unrelated", ""}, {"second-volume-elsewhere", "volume.frontend"}, {"disabled", "master.lifecycle"}, {"store-missing", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
+		{"healthy", ""}, {"first-addr-unrelated", ""}, {"holder-500", "volume.frontend"}, {"second-volume-elsewhere", "volume.frontend"}, {"disabled", "master.lifecycle"}, {"store-missing", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
 		{"frontend-false", "volume.frontend"}, {"cut-pending", "volume.cut"}, {"snapshot-overdue", "volume.cut"}, {"missing-cut-fields", "volume.cut"}, {"version-missing", "versions.equal"}, {"version-mismatch", "versions.equal"},
 		{"cleaning-error", "volume.cleaning"}, {"cleaning-not-run", "volume.cleaning"}, {"cleaning-running", "volume.cleaning"}, {"cleaning-missing", "volume.cleaning"},
 		{"missing-cleaning-head-gen", "volume.cleaning"}, {"null-cleaning-head-gen", "volume.cleaning"}, {"missing-cleaning-breakdown", "volume.cleaning"}, {"retention-only", "volume.cleaning"}, {"missing-cleaning-error", "volume.cleaning"}, {"null-cleaning-error", "volume.cleaning"}, {"completed-empty", ""}, {"completed-head-gen-note", ""}, {"failed-head-gen-note", "volume.cleaning"}, {"no-chunk-store", "volume.cut"},
@@ -145,6 +145,10 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			defer srv.Stop()
 			defer ln.Close()
 			h := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.mode == "holder-500" {
+					http.Error(w, "holder failure", http.StatusInternalServerError)
+					return
+				}
 				if tc.mode == "second-volume-elsewhere" && r.URL.Query().Get("volume") == "v2" {
 					http.NotFound(w, r) // this holder serves v1 only
 					return
@@ -240,6 +244,26 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			for _, r := range rows {
 				if r.Status == "FAIL" && (r.See != "docs/troubleshooting.md#"+strings.ReplaceAll(r.ID, ".", "") || r.Cure == "") {
 					t.Fatalf("failure lacks a working page link and cure: %+v", r)
+				}
+			}
+			// Every FAIL's cure names the cause the case injected: a holder whose
+			// status page did not answer gets the reachability cure on every
+			// holder row; any other failure gets its check's own cure.
+			for id, r := range rows {
+				if r.Status != "FAIL" {
+					continue
+				}
+				want := ""
+				for _, c := range inspectionChecks {
+					if c.ID == id {
+						want = c.Cure
+					}
+				}
+				if tc.mode == "holder-500" && r.Reach == "host" {
+					want = holderUnreachableCure
+				}
+				if id == tc.id && r.Cure != want {
+					t.Fatalf("%s: cure %q, want %q for this cause", id, r.Cure, want)
 				}
 			}
 			if tc.id != "" {

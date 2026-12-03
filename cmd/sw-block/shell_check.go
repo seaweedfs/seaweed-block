@@ -24,15 +24,28 @@ type inspectionCheck struct {
 	Run                    func(*inspectionObservation) checkFinding
 }
 
-type checkFinding struct{ Status, Finding string }
+// checkFinding is one check's outcome. Cure, when set, replaces the check's
+// own cure: it names the cause this finding actually found (a holder that
+// does not answer is not the check's usual fault).
+type checkFinding struct{ Status, Finding, Cure string }
 type inspectionResult struct {
 	ID, Title, Reach, Status, Finding string
 	Cure, See                         string `json:",omitempty"`
 }
 
-func checkOK(s string) checkFinding        { return checkFinding{"ok", s} }
-func checkFail(s string) checkFinding      { return checkFinding{"FAIL", s} }
-func checkElsewhere(s string) checkFinding { return checkFinding{"not checked here", s} }
+func checkOK(s string) checkFinding        { return checkFinding{"ok", s, ""} }
+func checkFail(s string) checkFinding      { return checkFinding{"FAIL", s, ""} }
+func checkElsewhere(s string) checkFinding { return checkFinding{"not checked here", s, ""} }
+
+// holderUnreachableCure is the cure of every holder check whose holder status
+// page did not answer: the check's own cure would name a fault it never saw.
+const holderUnreachableCure = "the volume's holder did not answer its status page: check that its blockvolume runs (systemctl status) and that -status-addr is that holder's --status-addr, then run the check again."
+
+// checkHolderFail is a holder check's FAIL for a status page that did not
+// answer.
+func checkHolderFail(err error) checkFinding {
+	return checkFinding{"FAIL", err.Error(), holderUnreachableCure}
+}
 
 type holderInspection struct {
 	VolumeID, ReplicaID, Version, NotReadyReason string
@@ -181,6 +194,9 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 		if f.Status == "FAIL" {
 			code = 1
 			r.Cure = c.Cure
+			if f.Cure != "" {
+				r.Cure = f.Cure
+			}
 			r.See = "docs/troubleshooting.md#" + strings.ReplaceAll(c.ID, ".", "")
 		} else if f.Status == "not checked here" && code == 0 {
 			code = 3
@@ -301,6 +317,7 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 	}
 	state := "ok"
 	allNotApplicable := true
+	cure, plain := "", false // the failing volumes' cause-specific cure; plain: one failed for the check's own reason
 	parts := []string{}
 	for _, v := range o.volumes {
 		var f checkFinding
@@ -320,6 +337,11 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 		}
 		if f.Status == "FAIL" {
 			state = "FAIL"
+			if f.Cure != "" && cure == "" {
+				cure = f.Cure
+			} else if f.Cure == "" {
+				plain = true
+			}
 		} else if f.Status == "not checked here" && state != "FAIL" {
 			state = "not checked here"
 		}
@@ -328,7 +350,10 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 	if state == "ok" && allNotApplicable {
 		state = "not applicable"
 	}
-	return checkFinding{state, strings.Join(parts, "; ")}
+	if plain {
+		cure = "" // a volume failed for the check's own reason: its own cure applies
+	}
+	return checkFinding{state, strings.Join(parts, "; "), cure}
 }
 func (o *inspectionObservation) reachable() checkFinding {
 	if o.masterErr != nil {
@@ -408,7 +433,7 @@ func (o *inspectionObservation) lease() checkFinding {
 func (o *inspectionObservation) frontend() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
-			return checkFail(v.holderErr.Error())
+			return checkHolderFail(v.holderErr)
 		}
 		if v.holder.FrontendPrimaryReady == nil {
 			return checkFail("frontend readiness field unavailable")
@@ -422,10 +447,10 @@ func (o *inspectionObservation) frontend() checkFinding {
 func (o *inspectionObservation) chunkstore() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
-			return checkFail(v.holderErr.Error())
+			return checkHolderFail(v.holderErr)
 		}
 		if v.durableErr != nil {
-			return checkFail(v.durableErr.Error())
+			return checkHolderFail(v.durableErr)
 		}
 		for _, d := range v.durable.Volumes {
 			if d.VolumeID != v.evidence.VolumeID {
@@ -449,17 +474,17 @@ func (o *inspectionObservation) chunkstore() checkFinding {
 func (o *inspectionObservation) cut() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
-			return checkFail(v.holderErr.Error())
+			return checkHolderFail(v.holderErr)
 		}
 		if v.durableErr != nil {
-			return checkFail(v.durableErr.Error())
+			return checkHolderFail(v.durableErr)
 		}
 		for _, d := range v.durable.Volumes {
 			if d.VolumeID != v.evidence.VolumeID {
 				continue
 			}
 			if d.Impl == "walstore" {
-				return checkFinding{"not applicable", "no chunk store"}
+				return checkFinding{"not applicable", "no chunk store", ""}
 			}
 			if d.Chunk == nil || d.Chunk.Stats == nil {
 				return checkFail("cut counters unavailable")
@@ -497,17 +522,17 @@ func (o *inspectionObservation) cut() checkFinding {
 func (o *inspectionObservation) cleaning() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
-			return checkFail(v.holderErr.Error())
+			return checkHolderFail(v.holderErr)
 		}
 		if v.durableErr != nil {
-			return checkFail(v.durableErr.Error())
+			return checkHolderFail(v.durableErr)
 		}
 		for _, d := range v.durable.Volumes {
 			if d.VolumeID != v.evidence.VolumeID {
 				continue
 			}
 			if d.Impl == "walstore" {
-				return checkFinding{"not applicable", "no chunk store"}
+				return checkFinding{"not applicable", "no chunk store", ""}
 			}
 			if d.Chunk == nil || d.Chunk.Maintenance == nil {
 				return checkElsewhere("last cleaning result not exposed by this build; see maintenance log")
@@ -547,7 +572,7 @@ func (o *inspectionObservation) cleaning() checkFinding {
 func (o *inspectionObservation) versions() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
-			return checkFail(v.holderErr.Error())
+			return checkHolderFail(v.holderErr)
 		}
 		if unknownInspectionVersion(o.cluster.ProductRevision) || unknownInspectionVersion(v.holder.Version) {
 			return checkFail("master or holder revision unavailable")
