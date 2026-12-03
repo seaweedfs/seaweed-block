@@ -70,6 +70,13 @@ const DefaultChunkBlocks = 1024
 // tests can errors.Is on it.
 var ErrImplKindMismatch = errors.New("durable: impl kind mismatch between selector and on-disk superblock")
 
+// ErrLostStore refuses an open whose expected store (the master's record:
+// the volume's creation ended with this store) is missing or replaced. The
+// local store is such a volume's only copy (walstore has no remote HEAD), so
+// a fresh empty store would serve zeros over acknowledged data. Nothing is
+// created and nothing is served.
+var ErrLostStore = errors.New("durable: the volume's local store is missing or replaced")
+
 // RemovedEngineAdvice is what an operator is told about a volume created by an
 // experimental engine that this release no longer carries (smartwal,
 // parallel-walstore): it does not open, and nothing converts it in place.
@@ -144,6 +151,11 @@ type ProviderConfig struct {
 	// non-zero on first Open, zero means "open existing only".
 	BlockSize int
 	NumBlocks uint32
+
+	// ExpectStoreID, when set, is the store the master recorded for this
+	// replica once the volume's creation ended. The open then never creates:
+	// a missing store, or one with another id, is ErrLostStore.
+	ExpectStoreID storage.StoreID
 
 	// OpenTimeout caps how long Open waits for the projection to
 	// report healthy for the requested volumeID. Zero → default 5s.
@@ -946,12 +958,21 @@ func (p *DurableProvider) openOrCreate(volumeID string) (*volHandle, error) {
 		}
 	}
 
+	if !exists && !p.cfg.ExpectStoreID.IsZero() {
+		return nil, fmt.Errorf("%w: %s holds no store, but the master recorded store %x for this volume: its data is not here (restore it from a replica or a backup)", ErrLostStore, path, p.cfg.ExpectStoreID[:])
+	}
 	if exists {
 		impl, err := p.verifyImplOnDisk(path)
 		if err != nil {
 			return nil, err
 		}
 		h, err := p.openExisting(volumeID, path, impl)
+		if err == nil && !p.cfg.ExpectStoreID.IsZero() {
+			if got := storage.StoreIDOf(h.storage); got != p.cfg.ExpectStoreID {
+				_ = h.storage.Close()
+				return nil, fmt.Errorf("%w: %s holds store %x, but the master recorded store %x for this volume: it was re-created, and its data is not here", ErrLostStore, path, got[:], p.cfg.ExpectStoreID[:])
+			}
+		}
 		if err != nil || p.cfg.Impl != ImplWALStoreChunk {
 			return h, err
 		}

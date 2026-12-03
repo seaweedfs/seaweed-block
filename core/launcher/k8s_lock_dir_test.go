@@ -78,3 +78,41 @@ func TestK8sRendererGivesTheBlockVolumeItsHostLockDirectory(t *testing.T) {
 		})
 	}
 }
+
+// A replica whose volume's creation ended carries its recorded store id, and
+// the holder gets it as --expect-store-id; a creating volume's does not.
+func TestK8sRendererPassesTheEndedStoreToTheHolder(t *testing.T) {
+	plan := sampleWorkloadPlan()
+	plan.Replicas[0].ExpectStoreID = "00112233445566778899aabbccddeeff"
+	manifests, err := RenderBlockVolumeDeployments(plan, K8sRenderConfig{MasterAddr: "m:9333"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(manifests[0].YAML), "--expect-store-id=00112233445566778899aabbccddeeff") {
+		t.Fatalf("ended replica lacks --expect-store-id:\n%s", manifests[0].YAML)
+	}
+	if strings.Contains(string(manifests[1].YAML), "--expect-store-id") {
+		t.Fatalf("a replica without a recorded store got --expect-store-id:\n%s", manifests[1].YAML)
+	}
+}
+
+// With state on the node (hostPath), each generated holder pod is pinned to
+// the node of its replica, so a restart or reschedule finds its state.
+func TestK8sRendererPinsAHostPathHolderToItsNode(t *testing.T) {
+	plan := sampleWorkloadPlan()
+	plan.Replicas[0].KubernetesNodeName = "node-a"
+	plan.Replicas[1].KubernetesNodeName = "node-b"
+	manifests, err := RenderBlockVolumeDeployments(plan, K8sRenderConfig{MasterAddr: "m:9333", StateHostPathBase: "/var/lib/sw-block/k8s"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, m := range manifests {
+		var d blockVolumeDeployment
+		if err := yaml.Unmarshal(m.YAML, &d); err != nil {
+			t.Fatal(err)
+		}
+		if got := d.Spec.Template.Spec.NodeSelector["kubernetes.io/hostname"]; got != plan.Replicas[i].KubernetesNodeName {
+			t.Fatalf("%s pinned to %q, want its replica's node %q", m.Name, got, plan.Replicas[i].KubernetesNodeName)
+		}
+	}
+}

@@ -34,6 +34,10 @@ type BlockVolumeReplicaWorkload struct {
 	NVMeListenPort       int
 	NVMeSubsystemNQN     string
 	NVMeNSID             int
+	// ExpectStoreID (hex) is the replica's recorded store once the volume's
+	// creation ended; empty while it is creating. The holder then refuses a
+	// missing or other store instead of creating a fresh empty one.
+	ExpectStoreID string
 }
 
 // PlanBlockVolumeWorkloads converts desired lifecycle state plus placement

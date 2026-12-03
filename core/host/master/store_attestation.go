@@ -267,6 +267,21 @@ func (s *storeAttestations) lookup(volumeID, replicaID string) (storage.StoreID,
 	return id, !id.IsZero()
 }
 
+// endedStore is replicaID's recorded store once volumeID's creation has
+// ended (no initial replica still waiting, and the first ready answer or a
+// survivor's data seen): from then on that store is the replica's data, and
+// a holder must never create a fresh one in its place.
+func (s *storeAttestations) endedStore(volumeID, replicaID string) (storage.StoreID, bool) {
+	s.mu.Lock()
+	v, ok := s.vols[volumeID]
+	ended := ok && len(v.Initial) == 0 && !v.AwaitingFirstReady
+	s.mu.Unlock()
+	if !ended {
+		return storage.StoreID{}, false
+	}
+	return s.lookup(volumeID, replicaID)
+}
+
 // watch returns a channel closed at the next change of volumeID's record.
 func (s *storeAttestations) watch(volumeID string) <-chan struct{} {
 	s.mu.Lock()
@@ -564,6 +579,16 @@ func (h *Host) openStoreRecord(volumeID string) error {
 		return nil
 	}
 	return h.attest.open(volumeID, h.replicaSlotsFor(volumeID))
+}
+
+// EndedStore is replicaID's recorded store once volumeID's creation has
+// ended (see storeAttestations.endedStore); false while it is creating or
+// nothing is recorded.
+func (h *Host) EndedStore(volumeID, replicaID string) (storage.StoreID, bool) {
+	if h == nil || h.attest == nil {
+		return storage.StoreID{}, false
+	}
+	return h.attest.endedStore(volumeID, replicaID)
 }
 
 // AttestedStore is the store the primary of volumeID last attested for

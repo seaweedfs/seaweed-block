@@ -1,6 +1,7 @@
 package master
 
 import (
+	"encoding/hex"
 	"net"
 	"strconv"
 
@@ -63,6 +64,13 @@ func (h *Host) RunLifecycleWorkloadPlanTick(cfg lifecycle.WorkloadPlanConfig) (L
 		plans = append(plans, &pending[i].plan)
 	}
 	newWorkloadPortAllocator().assignAll(plans)
+	for _, p := range plans {
+		for i := range p.Replicas {
+			if id, ok := h.EndedStore(p.VolumeID, p.Replicas[i].ReplicaID); ok {
+				p.Replicas[i].ExpectStoreID = hex.EncodeToString(id[:])
+			}
+		}
+	}
 	for _, item := range pending {
 		result.Plans = append(result.Plans, item.plan)
 		if item.materialize {
