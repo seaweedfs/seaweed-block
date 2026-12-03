@@ -28,10 +28,12 @@ type primaryLoss struct {
 
 // primaryLosses holds each volume's primaryLoss and the master's own clock
 // for them. A resume restarts every silence clock: the master's own loop
-// paused longer than the window (a process pause), or no report from any
-// server was accepted for the window (its ingest blocked, or every server
-// unheard); either leaves every primary's last receipt old at once, and
-// that is the master's silence, not the primaries'.
+// paused longer than the window (a process pause, resume = that tick), or no
+// report from any server was accepted for the window (its ingest blocked, or
+// every server unheard: resume = the store's first accepted report after
+// the gap, and every tick while the gap lasts); either leaves every
+// primary's last receipt old at once, and that is the master's silence, not
+// the primaries'.
 type primaryLosses struct {
 	lines    map[string]primaryLoss
 	lastTick time.Time // the previous product-loop tick's evaluation
@@ -42,7 +44,8 @@ type primaryLosses struct {
 // (authority.ObservationStore's snapshot).
 type primaryReceipts interface {
 	SlotSilentSince(serverID, volumeID, replicaID string) time.Time
-	LastReceipt() time.Time
+	LastIngest() time.Time
+	IngestResume() time.Time
 	EvaluatedAt() time.Time
 }
 
@@ -69,9 +72,16 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 	}
 	prevTick := L.lastTick
 	paused := !prevTick.IsZero() && now.Sub(prevTick) > window
-	deaf := now.Sub(receipts.LastReceipt()) >= window
+	// deaf: an ingest gap that has not ended yet (no accepted report since a
+	// window or more). A gap that ended is the store's IngestResume, taken
+	// below as a floor at the instant ingest resumed, sampled or not.
+	deaf := now.Sub(receipts.LastIngest()) >= window
 	if paused || deaf {
 		L.resume = now
+	}
+	resume := L.resume
+	if r := receipts.IngestResume(); r.After(resume) {
+		resume = r
 	}
 	L.lastTick = now
 	for _, vol := range snap.Volumes {
@@ -95,8 +105,8 @@ func (h *Host) notePrimaryLosses(receipts primaryReceipts, snap *authority.Clust
 		if silent.Before(l.seen) {
 			silent = l.seen
 		}
-		if silent.Before(L.resume) {
-			silent = L.resume
+		if silent.Before(resume) {
+			silent = resume
 		}
 		if now.Sub(silent) < window {
 			continue

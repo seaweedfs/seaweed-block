@@ -59,6 +59,13 @@ type ObservationStore struct {
 	// the holder's SentAt with this clock, so a skewed holder clock moves
 	// it; a loss of the current primary is measured on receipts instead.
 	receivedAt map[[3]string]time.Time
+	// lastIngest: the store's clock at the last accepted report of any
+	// server, a slotless one included. ingestResume: the first accepted
+	// report after no report was accepted for the freshness window (the
+	// store's ingest stalled, or every server was unheard): every slot aged
+	// alike across that gap, which is not one primary's silence.
+	lastIngest   time.Time
+	ingestResume time.Time
 }
 
 // SupersededCount returns the total number of slot reports dropped
@@ -286,7 +293,7 @@ func NewObservationStore(config FreshnessConfig, now func() time.Time) *Observat
 		now = time.Now
 	}
 	cfg := config.withDefaults()
-	return &ObservationStore{
+	s := &ObservationStore{
 		config:          cfg,
 		now:             now,
 		startedAt:       now(),
@@ -294,6 +301,8 @@ func NewObservationStore(config FreshnessConfig, now func() time.Time) *Observat
 		supersededSlots: make(map[[3]string]uint64),
 		receivedAt:      make(map[[3]string]time.Time),
 	}
+	s.lastIngest = s.startedAt
+	return s
 }
 
 // SetOnMutation registers a callback that fires whenever a
@@ -440,6 +449,12 @@ func (s *ObservationStore) ingest(obs Observation) ([]SlotHealthTransition, erro
 		}
 	}
 	now := s.now()
+	// An accepted report, a slotless one included, is ingest; the first after
+	// a gap of the freshness window or more is a resume.
+	if now.Sub(s.lastIngest) >= s.config.FreshnessWindow {
+		s.ingestResume = now
+	}
+	s.lastIngest = now
 	// A deadline passed since the last build is a change too (the build a
 	// heartbeat wakes then sees the expiry, as before).
 	changed := s.expireDueLocked(now)
@@ -534,6 +549,8 @@ type storeSnapshot struct {
 	pendingGrace    time.Duration
 	freshnessWindow time.Duration
 	receivedAt      map[[3]string]time.Time
+	lastIngest      time.Time
+	ingestResume    time.Time
 }
 
 // ServerFreshness is the derived freshness state of one ServerID
@@ -595,6 +612,8 @@ func (s *ObservationStore) Snapshot() storeSnapshot {
 		pendingGrace:    s.config.PendingGrace,
 		freshnessWindow: s.config.FreshnessWindow,
 		receivedAt:      received,
+		lastIngest:      s.lastIngest,
+		ingestResume:    s.ingestResume,
 	}
 }
 
@@ -611,19 +630,16 @@ func (ss storeSnapshot) SlotSilentSince(serverID, volumeID, replicaID string) ti
 	return t
 }
 
-// LastReceipt is when the store last accepted a report from any server, on
-// its own clock, and never earlier than the store's start: a master whose
-// ingest stopped (its heartbeat handler blocked, or every server unheard)
-// sees every slot age alike, which is not one primary's silence.
-func (ss storeSnapshot) LastReceipt() time.Time {
-	last := ss.startedAt
-	for _, t := range ss.receivedAt {
-		if t.After(last) {
-			last = t
-		}
-	}
-	return last
-}
+// LastIngest is when the store last accepted a report of any server, a
+// slotless one included, on its own clock (its start before any): a gap of
+// the freshness window or more that has not ended is the master's deafness.
+func (ss storeSnapshot) LastIngest() time.Time { return ss.lastIngest }
+
+// IngestResume is the first accepted report after the store's last ingest
+// gap of the freshness window or more, on its own clock (zero: none since its
+// start). It is recorded when that report is accepted, so a gap that no
+// product-loop tick sampled still restarts every silence clock from it.
+func (ss storeSnapshot) IngestResume() time.Time { return ss.ingestResume }
 
 // EvaluatedAt is the store's clock when this snapshot was taken.
 func (ss storeSnapshot) EvaluatedAt() time.Time { return ss.evaluatedAt }

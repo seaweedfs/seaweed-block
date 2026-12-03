@@ -67,26 +67,46 @@ func TestGCKeepsARecentReceiptOfASkewedHolder(t *testing.T) {
 	}
 }
 
-// LastReceipt is the newest receipt from any server on the store's clock,
-// never earlier than the store's start: a store that has heard nothing
-// answers its start, and any accepted report moves it.
-func TestLastReceiptIsTheNewestReportFromAnyServer(t *testing.T) {
+// The store records ingest at its accept point: any accepted report, a
+// slotless one included, moves LastIngest; the first accepted report after a
+// gap of the freshness window or more is the IngestResume, whatever reads the
+// store between. A report that is refused (all its slots superseded) is not
+// ingest.
+func TestTheStoreRecordsIngestAndItsResume(t *testing.T) {
 	start := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
 	now := start
 	s := NewObservationStore(FreshnessConfig{FreshnessWindow: 2 * time.Second}, func() time.Time { return now })
-	if got := s.Snapshot().LastReceipt(); !got.Equal(start) {
-		t.Fatalf("nothing heard: %v, want the store's start %v", got, start)
+	if snap := s.Snapshot(); !snap.LastIngest().Equal(start) || !snap.IngestResume().IsZero() {
+		t.Fatalf("nothing heard: last %v resume %v; want the store's start and none", snap.LastIngest(), snap.IngestResume())
 	}
-	now = start.Add(3 * time.Second)
-	if err := s.Ingest(Observation{ServerID: "s1", ObservedAt: now.Add(-time.Hour), Slots: []SlotFact{{VolumeID: "v1", ReplicaID: "r1"}}}); err != nil {
+	now = start.Add(100 * time.Millisecond)
+	if err := s.Ingest(Observation{ServerID: "s1", ObservedAt: now, Slots: []SlotFact{{VolumeID: "v1", ReplicaID: "r1"}}}); err != nil {
 		t.Fatal(err)
 	}
-	now = start.Add(5 * time.Second)
+	now = start.Add(1500 * time.Millisecond) // a slotless report within the window
+	if err := s.Ingest(Observation{ServerID: "s4", ObservedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if snap := s.Snapshot(); !snap.LastIngest().Equal(now) || !snap.IngestResume().IsZero() {
+		t.Fatalf("after a slotless report: last %v resume %v; want %v and none", snap.LastIngest(), snap.IngestResume(), now)
+	}
+	now = start.Add(1600 * time.Millisecond) // a refused report: older than s1's stored slot
+	if err := s.Ingest(Observation{ServerID: "s1", ObservedAt: start, Slots: []SlotFact{{VolumeID: "v1", ReplicaID: "r1"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Snapshot().LastIngest(); !got.Equal(start.Add(1500 * time.Millisecond)) {
+		t.Fatalf("a refused report moved LastIngest to %v", got)
+	}
+	resumed := start.Add(4 * time.Second) // 2.5 s after the last accepted report
+	now = resumed
 	if err := s.Ingest(Observation{ServerID: "s2", ObservedAt: now, Slots: []SlotFact{{VolumeID: "v1", ReplicaID: "r2"}}}); err != nil {
 		t.Fatal(err)
 	}
-	now = start.Add(9 * time.Second)
-	if got := s.Snapshot().LastReceipt(); !got.Equal(start.Add(5 * time.Second)) {
-		t.Fatalf("last receipt %v, want the newest one, %v", got, start.Add(5*time.Second))
+	now = start.Add(4500 * time.Millisecond)
+	if err := s.Ingest(Observation{ServerID: "s4", ObservedAt: now}); err != nil {
+		t.Fatal(err)
+	}
+	if snap := s.Snapshot(); !snap.IngestResume().Equal(resumed) || !snap.LastIngest().Equal(now) {
+		t.Fatalf("resume %v last %v; want the first report after the gap, %v, and %v", snap.IngestResume(), snap.LastIngest(), resumed, now)
 	}
 }

@@ -33,8 +33,9 @@ func (f fakeReceipts) SlotSilentSince(_, _, replicaID string) time.Time {
 	return f.last[replicaID]
 }
 
-// LastReceipt is the newest receipt of any slot, as the store's.
-func (f fakeReceipts) LastReceipt() time.Time {
+// LastIngest is the newest receipt of any slot (now when some replica is
+// reporting), as the store's; IngestResume is never set by the fake.
+func (f fakeReceipts) LastIngest() time.Time {
 	var last time.Time
 	for _, t := range f.last {
 		if t.After(last) {
@@ -46,6 +47,8 @@ func (f fakeReceipts) LastReceipt() time.Time {
 	}
 	return last
 }
+
+func (f fakeReceipts) IngestResume() time.Time { return time.Time{} }
 
 func (f fakeReceipts) EvaluatedAt() time.Time { return f.now }
 
@@ -275,37 +278,143 @@ func TestAPrimaryThatDiedDuringAPauseIsLostAWindowAfterTheResume(t *testing.T) {
 	}
 }
 
-// An ingest gap (no report accepted from any server for the window, the
-// loop still ticking: a blocked heartbeat handler) restarts every silence
-// clock too: no primary is lost during it, and a dead primary is lost only a
-// window after reports are accepted again.
-func TestAnIngestGapRestartsEverySilenceClock(t *testing.T) {
-	t0 := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
-	p := &fenceProbe{plain: lossPlain, fenced: lossFenced}
-	h, buf := lossMaster(t, p)
-	last := map[string]time.Time{"r1": t0, "r2": t0, "r3": t0}
-	tick(h, silentPrimary(), last, t0)
-	var now time.Time
-	for i := 1; i <= 10; i++ { // 5 s of ticks, nothing ingested
-		now = t0.Add(time.Duration(i) * 500 * time.Millisecond)
-		h.notePrimaryLosses(fakeReceipts{last: last, now: now}, ptr(silentPrimary()))
+// realReceipts is a real observation store on a test clock, with the
+// master's freshness window, reporting for vol-rf3's replicas r1, r2 and r3
+// on servers s1, s2 and s3.
+type realReceipts struct {
+	t0    time.Time
+	now   time.Time
+	store *authority.ObservationStore
+}
+
+func newRealReceipts(t *testing.T) *realReceipts {
+	t.Helper()
+	r := &realReceipts{t0: time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)}
+	r.now = r.t0
+	r.store = authority.NewObservationStore(authority.FreshnessConfig{FreshnessWindow: 2 * time.Second}, func() time.Time { return r.now })
+	return r
+}
+
+func (r *realReceipts) at(d time.Duration) { r.now = r.t0.Add(d) }
+
+// report accepts a report of replicas' slots of vol-rf3 from their servers.
+func (r *realReceipts) report(t *testing.T, replicas ...string) {
+	t.Helper()
+	for _, rep := range replicas {
+		server := "s" + strings.TrimPrefix(rep, "r")
+		if err := r.store.Ingest(authority.Observation{ServerID: server, ObservedAt: r.now, Slots: []authority.SlotFact{{VolumeID: "vol-rf3", ReplicaID: rep}}}); err != nil {
+			t.Fatal(err)
+		}
 	}
+}
+
+// slotless accepts a report with no slot from server (an idle node).
+func (r *realReceipts) slotless(t *testing.T, server string) {
+	t.Helper()
+	if err := r.store.Ingest(authority.Observation{ServerID: server, ObservedAt: r.now}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (r *realReceipts) tick(h *Host) { h.notePrimaryLosses(r.store.Snapshot(), ptr(silentPrimary())) }
+
+// An ingest gap that no tick sampled (no report accepted for more than the
+// window, and the first resumed report lands before any tick could see the
+// gap) restarts every silence clock at that report: the dead primary is lost
+// a full window after it, never at once.
+func TestAnUnsampledIngestGapRestartsEverySilenceClock(t *testing.T) {
+	h, _ := lossMaster(t, &fenceProbe{plain: lossPlain, fenced: lossFenced})
+	r := newRealReceipts(t)
+	r.at(100 * time.Millisecond)
+	r.report(t, "r1", "r2", "r3")
+	for _, d := range []time.Duration{500, 1000, 1500, 2000} { // ingest silent, no tick sees 2 s of it
+		r.at(d * time.Millisecond)
+		r.tick(h)
+	}
+	r.at(2200 * time.Millisecond) // the survivors report again; r1 is dead
+	r.report(t, "r2", "r3")
+	for _, d := range []time.Duration{2500, 3000, 3500, 4000} {
+		r.at(d * time.Millisecond)
+		r.report(t, "r2", "r3")
+		r.tick(h)
+	}
+	r.at(4200*time.Millisecond - time.Millisecond)
+	r.tick(h)
 	if h.primaryLostAt("vol-rf3", "r1", 1) {
-		t.Fatal("a primary was lost during an ingest gap")
+		t.Fatal("lost inside a window of the ingest resume at 2.2 s")
+	}
+	r.at(4200 * time.Millisecond)
+	r.tick(h)
+	if !h.primaryLostAt("vol-rf3", "r1", 1) {
+		t.Fatal("not lost a window after the ingest resume")
+	}
+}
+
+// A sampled ingest gap (ticks saw it) restarts the clocks at the instant
+// ingest resumed, not at the last tick that saw the gap.
+func TestASampledIngestGapCountsFromTheResumedReport(t *testing.T) {
+	h, buf := lossMaster(t, &fenceProbe{plain: lossPlain, fenced: lossFenced})
+	r := newRealReceipts(t)
+	r.at(100 * time.Millisecond)
+	r.report(t, "r1", "r2", "r3")
+	for d := 500 * time.Millisecond; d <= 5*time.Second; d += 500 * time.Millisecond { // the last deaf tick is 5.0 s
+		r.at(d)
+		r.tick(h)
 	}
 	if !strings.Contains(buf.String(), "no report accepted from any server for 2s or more") {
 		t.Fatalf("the ingest gap was not logged:\n%s", buf.String())
 	}
-	gapEnd := now             // the last tick of the gap restarted the clocks
-	for i := 1; i <= 3; i++ { // reports accepted again: the survivors, not r1
-		h.notePrimaryLosses(rx(last, gapEnd.Add(time.Duration(i)*500*time.Millisecond)), ptr(silentPrimary()))
+	r.at(5300 * time.Millisecond) // ingest resumes; r1 is dead
+	r.report(t, "r2", "r3")
+	for _, d := range []time.Duration{5500, 6000, 6500, 7000} {
+		r.at(d * time.Millisecond)
+		r.report(t, "r2", "r3")
+		r.tick(h)
 	}
-	h.notePrimaryLosses(rx(last, gapEnd.Add(2*time.Second-time.Millisecond)), ptr(silentPrimary()))
+	r.at(7300*time.Millisecond - time.Millisecond)
+	r.tick(h)
 	if h.primaryLostAt("vol-rf3", "r1", 1) {
-		t.Fatal("lost inside a window of the ingest gap's end")
+		t.Fatal("lost inside a window of the resumed report at 5.3 s (counted from the last deaf tick)")
 	}
-	h.notePrimaryLosses(rx(last, gapEnd.Add(2*time.Second)), ptr(silentPrimary()))
+	r.at(7300 * time.Millisecond)
+	r.tick(h)
 	if !h.primaryLostAt("vol-rf3", "r1", 1) {
-		t.Fatal("not lost a window after the ingest gap's end")
+		t.Fatal("not lost a window after the resumed report")
+	}
+}
+
+// Ingest is any accepted report: while an idle node keeps sending slotless
+// reports, the master is not deaf, and a volume whose replicas all went
+// silent records its primary's loss after the window (then too-few). Twin:
+// the same with the idle node's reports carrying a slot of another volume.
+func TestAnIdleNodesReportsKeepTheMasterHearing(t *testing.T) {
+	for _, slotted := range []bool{false, true} {
+		h, _ := lossMaster(t, &fenceProbe{plain: lossPlain, fenced: lossFenced})
+		r := newRealReceipts(t)
+		r.at(100 * time.Millisecond)
+		r.report(t, "r1", "r2", "r3")
+		idle := func() {
+			if slotted {
+				if err := r.store.Ingest(authority.Observation{ServerID: "s4", ObservedAt: r.now, Slots: []authority.SlotFact{{VolumeID: "other", ReplicaID: "x1"}}}); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+			r.slotless(t, "s4")
+		}
+		for d := 500 * time.Millisecond; d < 2500*time.Millisecond; d += 500 * time.Millisecond { // vol-rf3's replicas are all silent
+			r.at(d)
+			idle()
+			r.tick(h)
+		}
+		if h.primaryLostAt("vol-rf3", "r1", 1) {
+			t.Fatalf("slotted=%t: lost inside a window of the first sighting", slotted)
+		}
+		r.at(2500 * time.Millisecond)
+		idle()
+		r.tick(h)
+		if !h.primaryLostAt("vol-rf3", "r1", 1) {
+			t.Fatalf("slotted=%t: an idle node reports, yet the master counted itself deaf and never lost r1", slotted)
+		}
 	}
 }
