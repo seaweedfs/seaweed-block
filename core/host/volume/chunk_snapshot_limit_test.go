@@ -3,10 +3,13 @@ package volume
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -175,5 +178,50 @@ func TestScheduledSnapshotAtTheLimitStillPublishes(t *testing.T) {
 	}
 	if got := committedBlock(t, fixture, after, 2); !bytes.Equal(got, waiting) {
 		t.Fatalf("block 2 of the image the scheduled pass published: %q...; want the data written before it", got[:16])
+	}
+}
+
+// Through the HTTP route, the snapshot operation past the limit ends refused
+// with snapshot_limit (409) and writes nothing, not stalled.
+func TestChunkSnapshotOperationPastTheLimitIsRefusedTyped(t *testing.T) {
+	ctx := context.Background()
+	dp, fixture, s, head := limitVolume(t)
+	ctl := NewChunkControl(dp, fixture.Catalog, fixture.Ref)
+	server := chunkServer(t, ctl, true)
+	if _, err := s.Write(0, make([]byte, 4096)); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < layout.MaxSnapshots; i++ {
+		if _, err := snapshotNow(ctl, ctx, "v1", ChunkSnapshotRequest{Name: fmt.Sprintf("s%d", i), RequestID: fmt.Sprintf("req-s%d", i)}); err != nil {
+			t.Fatalf("snapshot %d: %v", i+1, err)
+		}
+	}
+	before := head()
+	req := httptest.NewRequest(http.MethodPost, "/chunk/snapshot", strings.NewReader(`{"volumeID":"v1","name":"over","requestID":"req-over"}`))
+	req.RemoteAddr = "127.0.0.1:5555"
+	req.Header.Set("Prefer", "respond-async")
+	w := httptest.NewRecorder()
+	server.chunkMux().ServeHTTP(w, req)
+	if w.Code != http.StatusAccepted {
+		t.Fatalf("admission: %d %s", w.Code, w.Body)
+	}
+	var op struct {
+		State  string `json:"state"`
+		Code   string `json:"code"`
+		Status int    `json:"status"`
+	}
+	location := w.Header().Get("Location")
+	for end := time.Now().Add(10 * time.Second); ; time.Sleep(time.Millisecond) {
+		w = serve(t, server, http.MethodGet, location, "", "")
+		op.State = ""
+		if err := json.Unmarshal(w.Body.Bytes(), &op); err != nil || (op.State != "accepted" && op.State != "running") || time.Now().After(end) {
+			break
+		}
+	}
+	if op.State != "refused" || op.Code != chunkstore.CodeSnapshotLimit || op.Status != http.StatusConflict {
+		t.Fatalf("operation past the limit: %+v (%s), want refused 409 %s", op, w.Body, chunkstore.CodeSnapshotLimit)
+	}
+	if after := head(); !reflect.DeepEqual(after, before) {
+		t.Fatalf("the refused operation changed HEAD: before %+v, after %+v", before, after)
 	}
 }

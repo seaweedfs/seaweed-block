@@ -971,6 +971,14 @@ func (c *chunkControl) snapshotOperationAttempt(ctx context.Context, volumeID st
 				if err != nil {
 					return chunkstore.SnapshotInfo{}, err
 				}
+			} else if !named && len(h.Snapshots) >= layout.MaxSnapshots {
+				// A HEAD already at the limit refuses a new name before any
+				// provider work; a provider error after execution stays
+				// resumable (stalled), never terminal.
+				op, err = store.AdvanceSnapshotOperation(ctx, op, "refused", nil, "snapshot_limit", chunkstore.SnapshotOperationFailure{Status: http.StatusConflict, Message: fmt.Sprintf("at most %d snapshots per volume; delete a snapshot, or let retention prune", layout.MaxSnapshots)})
+				if err != nil {
+					return chunkstore.SnapshotInfo{}, err
+				}
 			}
 		}
 		if op.State == "succeeded" {
