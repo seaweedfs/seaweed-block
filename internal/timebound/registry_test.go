@@ -70,7 +70,9 @@ func TestTheTimeBoundRegistryNamesEveryBound(t *testing.T) {
 
 // The scanner finds every kind of bound the registry covers, in functions and
 // in package-level var initializers, including a catalog command's budget;
-// it skips a deadline clear and sees a sized loop after a bound in the same
+// a time.After wait and a time.Now().Add deadline value count (but not one
+// that is a WithDeadline or SetDeadline argument, already that call's); it
+// skips a deadline clear and sees a sized loop after a bound in the same
 // function, a package-level function literal's included.
 func TestTheScannerFindsEveryKindOfBound(t *testing.T) {
 	sites, err := scanFile(filepath.Join("testdata", "bounds.go.txt"), "testdata/bounds.go")
@@ -86,6 +88,7 @@ func TestTheScannerFindsEveryKindOfBound(t *testing.T) {
 	want := map[string]int{
 		"timeouts context.WithTimeout": 1, "timeouts context.WithDeadline": 1, "timeouts context.WithTimeoutCause": 1,
 		"timeouts context.WithDeadlineCause": 1, "timers time.NewTimer": 1, "timers time.AfterFunc": 1,
+		"timers time.After": 1, "timers time.Now().Add": 1,
 		"deadlines SetDeadline": 1, "deadlines SetReadDeadline": 1, "deadlines SetWriteDeadline": 1,
 		"httpBounds http.Client.Timeout": 1, "httpBounds http.Server.ReadHeaderTimeout": 1,
 		"httpBounds set.Timeout": 1, "passes boundedPass": 2, "S.sized context.WithTimeout": 1,
@@ -149,6 +152,12 @@ func TestTheRegistryCheckRefusesEachDrift(t *testing.T) {
 			s = append(s, site{Path: "core/a.go", Func: "var load", Kind: "context.WithTimeout", Ordinal: 1, Line: 6, Loops: []string{"8: objects"}})
 			return s, append(r, row{site: s[len(s)-1], Class: "per-call", Model: "NONE: no model row maps this file yet", Note: "one step"})
 		}, "loops over chunks or objects"},
+		{"a time.After wait with no row", func(s []site, r []row) ([]site, []row) {
+			return append(s, site{Path: "core/a.go", Func: "w", Kind: "time.After", Ordinal: 1, Line: 60}), r
+		}, "is not in"},
+		{"a loop deadline with no row", func(s []site, r []row) ([]site, []row) {
+			return append(s, site{Path: "core/a.go", Func: "w", Kind: "time.Now().Add", Ordinal: 1, Line: 61}), r
+		}, "is not in"},
 		{"a verify window with no row", func(s []site, r []row) ([]site, []row) {
 			return append(s, site{Path: "cmd/v.go", Func: "chunkVerify", Kind: "watchVerifyProgress", Ordinal: 1, Line: 9}), r
 		}, "is not in"},

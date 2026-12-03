@@ -25,13 +25,18 @@ cmd/blockvolume/main.go	runVolume	context.WithTimeout	16	1453	per-call	NONE: no 
 cmd/blockvolume/main.go	runVolume	context.WithTimeout	17	1529	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/main.go	waitFaultedDurableRecovery	context.WithTimeout	1	1700	per-call	NONE: no model row maps this file yet	one shutdown or startup step
 cmd/blockvolume/process_exit.go	superviseProcess	time.NewTimer	1	115	availability-contract	NONE: no model row maps this file yet	exit drain bounded by the workspace drain timeout
+cmd/blockvolume/process_exit.go	finishWorkspaceLease	time.After	1	250	availability-contract	NONE: no model row maps this file yet	lease closeout on exit, bounded
 cmd/blockvolume/ready_latch.go	handleReadyAssignment	context.WithTimeout	1	62	per-call	NONE: no model row maps this file yet	one RPC or request
 cmd/blockvolume/snapshot_operation_shutdown.go	stopSnapshotOperationsForShutdown	context.WithTimeout	1	15	per-call	SnapOps.Stall	one RPC or request
 cmd/sparrow/main.go	shutdownServer	context.WithTimeout	1	326	per-call	NONE: no model row maps this file yet	test-harness binary: one bounded step
+cmd/sparrow/main.go	waitForMode	time.Now().Add	1	332	per-call	NONE: no model row maps this file yet	test-harness binary: one bounded wait
 cmd/sparrow/s5_bootstrap.go	runS5Bootstrap	context.WithTimeout	1	54	per-call	NONE: no model row maps this file yet	test-harness binary: one bounded step
 cmd/sparrow/s7_restart_smoke.go	runS7RestartSmoke	context.WithTimeout	1	69	per-call	NONE: no model row maps this file yet	test-harness binary: one bounded step
+cmd/sparrow/s7_restart_smoke.go	runS7RestartSmoke	time.Now().Add	1	84	per-call	NONE: no model row maps this file yet	test-harness binary: one bounded wait
 cmd/sw-block/chunk.go	refuseUnlessSingleFilerWithin	context.WithTimeout	1	68	per-call	NONE: no model row maps this file yet	the single-filer start check, bounded by --timeout and by its caller's pass
+cmd/sw-block/chunk.go	chunkPost	time.Now().Add	1	153	pending-fix	NONE: no model row maps this file yet	CLI chunk POST observation deadline (manual cut and its waiters); fix #964 (poll by cut id)
 cmd/sw-block/chunk.go	chunkPostUntil	context.WithDeadline	1	168	pending-fix	NONE: no model row maps this file yet	CLI manual-cut observation total; fix #964 (poll by cut id)
+cmd/sw-block/chunk.go	chunkSnapshot	time.Now().Add	1	280	control-timer	NONE: no model row maps this file yet	snapshot expiry: a timestamp (validity, expiry or due time), not a wait
 cmd/sw-block/chunk_b.go	volumeFlags.ref	context.WithTimeout	1	100	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/chunk_b.go	bCommand.run	context.WithTimeout	1	158	pending-fix	NONE: no model row maps this file yet	unmeasured: applies each catalog command's own budget (its newBCommand row); open while snapshot delete and retain are unmeasured
 cmd/sw-block/chunk_b.go	chunkSnapshots	newBCommand	1	174	per-call	NONE: no model row maps this file yet	lists one volume's snapshot names from one HEAD read (30 s)
@@ -44,6 +49,7 @@ cmd/sw-block/chunk_b.go	chunkRestore	context.WithTimeout	1	376	ruled-total	NONE:
 cmd/sw-block/chunk_b.go	chunkRelease	newBCommand	1	415	per-call	NONE: no model row maps this file yet	releases one restore target from its source (30 s)
 cmd/sw-block/chunk_b.go	chunkRetain	newBCommand	1	472	pending-fix	NONE: no model row maps this file yet	unmeasured: retain retires expired snapshots under 5 min; a measurement at the cap or a window is owed
 cmd/sw-block/chunk_diag.go	diagWriter.close	time.NewTimer	1	68	per-call	NONE: no model row maps this file yet	drain of one diagnostics writer on close
+cmd/sw-block/chunk_loop.go	chunkPostLoop	time.Now().Add	1	75	pending-fix	NONE: no model row maps this file yet	CLI cut retry loop's one absolute end; fix #964
 cmd/sw-block/chunk_loop.go	chunkStats	context.WithDeadline	1	184	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/chunk_verify.go	chunkVerify	context.WithTimeoutCause	1	94	availability-contract	NONE: no model row maps this file yet	the operator's optional --deadline (off by default), an absolute total the operator chooses
 cmd/sw-block/chunk_verify.go	chunkVerify	watchVerifyProgress	1	97	no-progress-window	NONE: no model row maps this file yet	verify's --timeout: the pass ends only after that long with no object read completed (each read renews it)
@@ -70,7 +76,13 @@ cmd/sw-block/main.go	loadDashboardCluster	context.WithTimeout	1	1637	per-call	NO
 cmd/sw-block/main.go	loadDashboardCluster	context.WithTimeout	2	1649	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/main.go	runOpsGenerateHelmValues	context.WithTimeout	1	1872	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/main.go	loadObservationVolume	context.WithTimeout	1	2222	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/mini.go	miniRun.ready	time.Now().Add	1	294	per-call	NONE: no model row maps this file yet	mini cluster start wait
+cmd/sw-block/mini.go	miniRun.ready	time.After	1	317	control-timer	NONE: no model row maps this file yet	start-wait poll
+cmd/sw-block/mini.go	miniRun.stop	time.After	1	346	per-call	NONE: no model row maps this file yet	mini cluster stop wait
+cmd/sw-block/mini.go	mini	time.Now().Add	1	523	per-call	NONE: no model row maps this file yet	mini cluster resolve wait
 cmd/sw-block/mini.go	mini	context.WithTimeout	1	525	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
+cmd/sw-block/mini.go	mini	time.After	1	540	control-timer	NONE: no model row maps this file yet	resolve-wait poll
+cmd/sw-block/mini.go	mini	time.After	2	568	control-timer	NONE: no model row maps this file yet	resolve-wait poll
 cmd/sw-block/shell.go	inspectionShell.execute	context.WithTimeout	1	195	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/shell_check.go	inspectionShell.check	context.WithTimeout	1	104	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/snapshot_operation.go	chunkObserveSnapshot	context.WithTimeout	1	66	per-call	SnapOps.Send	one CLI request (operator --timeout)
@@ -82,6 +94,8 @@ cmd/sw-block/volume_backup.go	volumeRestoreAbort	context.WithTimeout	1	381	per-c
 cmd/sw-block/volume_create.go	runOpsVolumeCreate	context.WithTimeout	1	60	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/volume_resolve.go	runOpsVolume	context.WithTimeout	1	37	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
 cmd/sw-block/volume_verbs.go	runVolume	http.Client.Timeout	1	110	per-call	NONE: no model row maps this file yet	one HTTP request
+cmd/sw-block/volume_verbs.go	volumeStart	time.Now().Add	1	281	per-call	NONE: no model row maps this file yet	volume start: the operator's --wait for it to serve
+cmd/sw-block/volume_verbs.go	volumeStart	time.After	1	295	control-timer	NONE: no model row maps this file yet	volume start poll
 cmd/sw-block/volume_verbs.go	volumeCut	context.WithTimeout	1	522	pending-fix	NONE: no model row maps this file yet	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
 cmd/sw-block/volume_verbs.go	volumeCut	set.Timeout	1	534	pending-fix	NONE: no model row maps this file yet	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
 cmd/sw-block/workspace.go	runWorkspaceForceMove	context.WithTimeout	1	205	per-call	NONE: no model row maps this file yet	one CLI request (operator --timeout)
@@ -92,11 +106,20 @@ cmd/sw-block/workspace_show.go	runWorkspaceShow	context.WithTimeout	1	37	per-cal
 core/adapter/adapter.go	VolumeReplicaAdapter.armFenceWatchdog	time.AfterFunc	1	285	availability-contract	NONE: no model row maps this file yet	fence watchdog: a fence that never answers fails typed
 core/adapter/adapter.go	VolumeReplicaAdapter.armStartWatchdog	time.AfterFunc	1	638	availability-contract	NONE: no model row maps this file yet	start watchdog: a start that never answers fails typed
 core/auth/audit.go	AuditLog.attempt	time.NewTimer	1	164	per-call	NONE: no model row maps this file yet	one audit record write
+core/auth/authtest/certs.go	NewCA	time.Now().Add	1	50	control-timer	NONE: no model row maps this file yet	test CA certificate validity: a timestamp (validity, expiry or due time), not a wait
+core/auth/authtest/certs.go	NewCA	time.Now().Add	2	51	control-timer	NONE: no model row maps this file yet	test CA certificate validity: a timestamp (validity, expiry or due time), not a wait
+core/auth/authtest/certs.go	CA.Issue	time.Now().Add	1	82	control-timer	NONE: no model row maps this file yet	test certificate validity: a timestamp (validity, expiry or due time), not a wait
+core/authority/directive.go	StaticDirective.Next	time.After	1	211	control-timer	NONE: no model row maps this file yet	directive poll
 core/authority/observation_host.go	ObservationHost.run	time.NewTimer	1	265	control-timer	NONE: no model row maps this file yet	next observation deadline
+core/authority/observation_host.go	ObservationHost.run	time.Now().Add	1	268	control-timer	NONE: no model row maps this file yet	next observation time: a timestamp (validity, expiry or due time), not a wait
+core/calibration/harness.go	harness.waitForDecisionFinal	time.Now().Add	1	105	per-call	NONE: no model row maps this file yet	calibration harness: one bounded wait
 core/csi/controller.go	ControllerServer.waitForControllerMultipathPublishContext	time.NewTimer	1	157	per-call	NONE: no model row maps this file yet	one bounded wait
 core/csi/kubernetes_metadata.go	newInClusterKubernetesClient	http.Client.Timeout	1	78	per-call	NONE: no model row maps this file yet	one HTTP request
+core/csi/linux_util.go	realISCSIUtil.GetDeviceByIQN	time.After	1	87	per-call	NONE: no model row maps this file yet	one iSCSI device discovery wait
+core/csi/linux_util.go	realISCSIUtil.GetMultipathDeviceByIQN	time.After	1	122	per-call	NONE: no model row maps this file yet	one multipath device discovery wait
 core/csi/linux_util.go	refreshMultipathMaps	context.WithTimeout	1	143	per-call	NONE: no model row maps this file yet	one RPC or request
 core/csi/linux_util.go	iscsiMultipathDeviceForIQN	context.WithTimeout	1	154	per-call	NONE: no model row maps this file yet	one RPC or request
+core/csi/linux_util.go	realNVMeUtil.GetDeviceByNQN	time.After	1	387	per-call	NONE: no model row maps this file yet	one NVMe device discovery wait
 core/csi/node.go	NodeServer.waitForNVMePathsConnected	time.NewTimer	1	699	per-call	NONE: no model row maps this file yet	one bounded wait
 core/csi/node.go	NodeServer.reportCSIReattachObserved	context.WithTimeout	1	759	per-call	NONE: no model row maps this file yet	one RPC or request
 core/csi/node.go	NodeServer.waitForISCSIMultipathPublishContext	time.NewTimer	1	1067	per-call	NONE: no model row maps this file yet	one bounded wait
@@ -106,6 +129,7 @@ core/frontend/chunkstore/layout_remote.go	walkSegments	context.WithTimeout	1	443
 core/frontend/chunkstore/layout_remote.go	attachFetchBound	context.WithTimeout	1	518	per-call	EngineAdapter.Begin; EngineAdapter.ReadHead; EngineAdapter.SendCommit; EngineAdapter.SettleAbort; EngineAdapter.TakeAbandon; PageChain.CRead; StopAndRestart.SendCommit; StopAndRestart.SettleAbort	one attach fetch
 core/frontend/chunkstore/layout_remote.go	headStep	context.WithTimeout	1	740	per-call	EngineAdapter.Begin; EngineAdapter.ReadHead; EngineAdapter.SendCommit; EngineAdapter.SettleAbort; EngineAdapter.TakeAbandon; PageChain.CRead; StopAndRestart.SendCommit; StopAndRestart.SettleAbort	one conditional HEAD exchange
 core/frontend/chunkstore/single_filer.go	SWFS.CheckSingleFiler	context.WithTimeout	1	45	per-call	NONE: no model row maps this file yet	one RPC or request
+core/frontend/chunkstore/single_filer.go	SWFS.CheckSingleFiler	time.After	1	68	control-timer	NONE: no model row maps this file yet	single-filer check retry pause
 core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	1	89	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	2	111	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/chunkstore/single_filer.go	SWFS.singleFilerRound	context.WithTimeout	3	119	per-call	NONE: no model row maps this file yet	one RPC or request
@@ -119,11 +143,17 @@ core/frontend/chunkstore/startup_head_probe.go	BCatalog.checkConditionalHead	con
 core/frontend/chunkstore/swfs.go	newBlobHTTPClient	http.Client.Timeout	1	93	per-call	VolumeCreate.Land	one HTTP request
 core/frontend/durable/chunk_snapshot_schedule.go	DurableProvider.chunkSnapshotLoop	time.NewTimer	1	288	control-timer	NONE: no model row maps this file yet	snapshot schedule timer
 core/frontend/durable/chunk_snapshot_schedule.go	DurableProvider.chunkSnapshotLoop	boundedPass	1	321	pending-fix	NONE: no model row maps this file yet	scheduled snapshot's fixed total (two cut bounds); removed by #964
+core/frontend/durable/hold_kzhold.go	DurableProvider.HoldBeforeChunkFreshRetireForTest	time.Now().Add	1	21	per-call	NONE: no model row maps this file yet	a test seam's bounded hold
 core/frontend/durable/precopy_admission.go	StorageBackend.admitPrecopy	context.WithDeadline	1	145	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/durable/provider.go	DurableProvider.waitHealthy	context.WithTimeout	1	899	per-call	NONE: no model row maps this file yet	one provider open, bounded by OpenTimeout
+core/frontend/durable/provider.go	DurableProvider.waitHealthy	time.After	1	909	control-timer	NONE: no model row maps this file yet	health poll
+core/frontend/durable/provider_chunk.go	DurableProvider.chunkAuthorityWait	time.After	1	360	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	attach retry pause
 core/frontend/durable/provider_chunk.go	DurableProvider.newChunkLayer	context.WithTimeout	1	496	per-call	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	attach: one geometry check, one HEAD claim
 core/frontend/durable/provider_chunk.go	DurableProvider.newChunkLayer	context.WithTimeout	2	515	per-call	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	attach: one geometry check, one HEAD claim
 core/frontend/durable/provider_chunk.go	closeBoundRemote.bind	context.WithTimeout	1	718	per-call	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	one remote fetch during attach
+core/frontend/durable/provider_chunk.go	DurableProvider.chunkBackground	time.Now().Add	1	1187	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	first maintenance attempt's due time: a timestamp (validity, expiry or due time), not a wait
+core/frontend/durable/provider_chunk.go	DurableProvider.chunkMaintenanceLoop	time.Now().Add	1	1332	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	maintenance due time: a timestamp (validity, expiry or due time), not a wait
+core/frontend/durable/provider_chunk.go	DurableProvider.chunkMaintenanceLoop	time.Now().Add	2	1334	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	maintenance due time: a timestamp (validity, expiry or due time), not a wait
 core/frontend/durable/provider_chunk.go	DurableProvider.chunkMaintenanceLoop	time.NewTimer	1	1336	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	poll or delay timer
 core/frontend/durable/provider_chunk.go	DurableProvider.chunkMaintenanceLoop	boundedPass	1	1348	per-call	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	snapshot-name probe: one bounded listing that grows with snapshot names, not with chunks
 core/frontend/durable/provider_chunk.go	DurableProvider.chunkMaintenanceLoop	time.NewTimer	2	1419	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	poll or delay timer
@@ -133,13 +163,18 @@ core/frontend/durable/provider_chunk.go	DurableProvider.chunkCutContext	context.
 core/frontend/durable/provider_chunk.go	DurableProvider.detachVolume	time.AfterFunc	1	1757	availability-contract	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach freeze and settle budget: the guest-visible freeze is bounded by contract
 core/frontend/durable/provider_chunk.go	DurableProvider.detachVolume	time.AfterFunc	2	1770	availability-contract	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach freeze and settle budget: the guest-visible freeze is bounded by contract
 core/frontend/durable/provider_chunk.go	DurableProvider.detachVolume	context.WithDeadline	1	1894	availability-contract	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach freeze and settle budget: the guest-visible freeze is bounded by contract
+core/frontend/durable/provider_chunk.go	DurableProvider.retryUnknownDetach	time.After	1	1972	control-timer	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	detach retry backoff
 core/frontend/durable/provider_chunk.go	DurableProvider.retryUnknownDetach	context.WithTimeout	1	1982	per-call	EngineAdapter.SettleResume; EngineAdapter.StartStop; HolderInterface.StopBegin; StopAndRestart.SendDetach; StopAndRestart.SettleResume	one detach retry attempt
 core/frontend/durable/storage_adapter.go	StorageBackend.admitAfterAttachUnqueued	context.WithTimeout	1	767	per-call	EngineAdapter.GuestWrite; HolderInterface.Write; WALHold.Resubmit	one RPC or request
 core/frontend/iscsi/session.go	Session.collectWriteData	SetReadDeadline	1	470	per-call	NONE: no model row maps this file yet	one connection exchange or frame
+core/frontend/memback/provider.go	Provider.Open	time.After	1	69	control-timer	NONE: no model row maps this file yet	open poll
+core/frontend/nbd/device_linux.go	Device.waitDone	time.After	1	165	per-call	NONE: no model row maps this file yet	one NBD device teardown wait
+core/frontend/nbd/device_linux.go	waitActive	time.Now().Add	1	220	per-call	NONE: no model row maps this file yet	one NBD device activation wait
 core/frontend/nvmerdma/target.go	providerBackend.get	context.WithTimeout	1	98	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/nvmerdma/target.go	providerBackend.Read	context.WithTimeout	1	144	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/nvmerdma/target.go	providerBackend.Write	context.WithTimeout	1	162	per-call	NONE: no model row maps this file yet	one RPC or request
 core/frontend/nvmerdma/target.go	providerBackend.Sync	context.WithTimeout	1	180	per-call	NONE: no model row maps this file yet	one RPC or request
+core/frontend/ublk/device_linux.go	openWhenPresent	time.Now().Add	1	239	per-call	NONE: no model row maps this file yet	one ublk device open wait
 core/frontend/ublk/lifecycle.go	settleQueues	time.NewTimer	1	44	per-call	NONE: no model row maps this file yet	one bounded wait
 core/frontend/write_budget.go	WithWriteBudget	context.WithDeadline	1	21	per-call	NONE: no model row maps this file yet	one guest write command's budget
 core/host/master/host.go	New	http.Server.ReadHeaderTimeout	1	418	per-call	NONE: no model row maps this file yet	one HTTP request or connection
@@ -154,9 +189,14 @@ core/host/master/workspace_service.go	services.PreviewWorkspaceMove	context.With
 core/host/volume/chunk_control.go	chunkContext	context.WithTimeout	1	520	pending-fix	SnapOps.Start	HTTP chunk handlers' default 5 min total (manual cut, snapshot, backup); fix #964 and its waiter follow-up
 core/host/volume/chunk_control.go	StatusServer.handleChunkDetach	context.WithTimeout	1	709	pending-fix	SnapOps.Start	a cut waiter's fixed total; fix follows the cut window of #964 (one waiter PR for snapshot, backup, plain detach and stop)
 core/host/volume/chunk_control.go	chunkControl.snapshotOperationAttempt	context.WithTimeout	1	942	per-call	SnapOps.Start	one RPC or request
+core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.Now().Add	1	1075	pending-fix	SnapOps.Start	unmeasured: the holder's snapshot-delete resume loop (30 s) around intent preparation; a measurement at the cap or a window is owed
+core/host/volume/chunk_control.go	chunkControl.deleteSnapshotOperation	time.After	1	1098	control-timer	SnapOps.Start	resume loop poll
+core/host/volume/host.go	Host.runRoleRetry	time.After	1	550	control-timer	FormatGate.Downgrade; FormatGate.Upgrade	role retry delay
 core/host/volume/host.go	Host.runHeartbeat	context.WithTimeout	1	792	per-call	FormatGate.Downgrade; FormatGate.Upgrade	one RPC or request
+core/host/volume/host.go	Host.runSubscribe	time.After	1	962	control-timer	FormatGate.Downgrade; FormatGate.Upgrade	subscribe retry backoff
 core/host/volume/peer_command_executor.go	PeerCommandExecutor.afterSessionClose	context.WithTimeout	1	115	per-call	NONE: no model row maps this file yet	one RPC or request
 core/host/volume/peer_command_executor.go	PeerCommandExecutor.PublishHealthy	context.WithTimeout	1	197	per-call	NONE: no model row maps this file yet	one RPC or request
+core/host/volume/probe_round.go	Host.runProbeRounds	time.After	1	45	control-timer	FencingRound.Answer	probe retry backoff
 core/host/volume/probe_round.go	Host.probeStreamOnce	context.WithTimeout	1	76	per-call	FencingRound.Answer	one RPC or request
 core/host/volume/status_server.go	StatusServer.Start	http.Server.ReadHeaderTimeout	1	422	per-call	NONE: no model row maps this file yet	one HTTP request or connection
 core/host/volume/workspace_lease.go	WorkspaceLeaseGuard.Refresh	context.WithTimeout	1	258	per-call	HolderInterface.Expire; MoveAdmission.StopOnExpiry; MoveAdmission.Write; SnapshotRemoval.Expire; StopAndRestart.Write	one lease renewal RPC, capped at the lease end
@@ -164,9 +204,12 @@ core/host/volume/workspace_lease.go	WorkspaceLeaseGuard.Refresh	context.WithDead
 core/host/volume/workspace_lease.go	WorkspaceLeaseGuard.drain	context.WithTimeout	1	402	availability-contract	HolderInterface.Expire; MoveAdmission.StopOnExpiry; MoveAdmission.Write; SnapshotRemoval.Expire; StopAndRestart.Write	lease drain on exit: bounded by the lease
 core/host/volume/workspace_lease.go	WorkspaceLeaseGuard.drain	context.WithDeadline	1	427	availability-contract	HolderInterface.Expire; MoveAdmission.StopOnExpiry; MoveAdmission.Write; SnapshotRemoval.Expire; StopAndRestart.Write	lease drain on exit: bounded by the lease
 core/host/volume/workspace_lease.go	WorkspaceLeaseGuard.drain	context.WithTimeout	2	435	availability-contract	HolderInterface.Expire; MoveAdmission.StopOnExpiry; MoveAdmission.Write; SnapshotRemoval.Expire; StopAndRestart.Write	lease drain on exit: bounded by the lease
+core/host/volume/workspace_lease.go	WorkspaceLeaseGuard.drain	time.After	1	445	control-timer	HolderInterface.Expire; MoveAdmission.StopOnExpiry; MoveAdmission.Write; SnapshotRemoval.Expire; StopAndRestart.Write	ack retry pause
 core/hostlimit/fetch.go	sleepCtx	time.NewTimer	1	140	control-timer	NONE: no model row maps this file yet	poll or delay timer
+core/hostlimit/limiter.go	lockGuard	time.Now().Add	1	327	per-call	NONE: no model row maps this file yet	one wait for the host limiter's lock
 core/hostlimit/limiter.go	Limiter.Admit	time.AfterFunc	1	489	no-progress-window	NONE: no model row maps this file yet	an upload slot expires only after NoProgress without progress
 core/hostlimit/limiter.go	Limiter.WaitUpload	time.NewTimer	1	887	per-call	NONE: no model row maps this file yet	one bounded wait
+core/hostlimit/pending.go	holdSharedBounded	time.Now().Add	1	45	per-call	NONE: no model row maps this file yet	one bounded shared hold
 core/launcher/k8s_client.go	NewKubernetesDeploymentClient	http.Client.Timeout	1	63	per-call	NONE: no model row maps this file yet	one HTTP request
 core/launcher/k8s_client.go	NewInClusterDeploymentClient	http.Client.Timeout	1	100	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/authority_rebuild_runtime_http.go	NewHTTPAuthorityRebuildRuntime	http.Client.Timeout	1	21	per-call	NONE: no model row maps this file yet	one HTTP request
@@ -175,9 +218,13 @@ core/ops/failback_runtime_http.go	NewHTTPFailbackRuntime	http.Client.Timeout	1	2
 core/ops/failback_runtime_http.go	HTTPFailbackRuntime.ExecuteFailback	http.Client.Timeout	1	35	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/frontend_publication_runtime_http.go	NewHTTPFrontendPublicationRuntime	http.Client.Timeout	1	21	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/frontend_publication_runtime_http.go	HTTPFrontendPublicationRuntime.ExecuteFrontendPublication	http.Client.Timeout	1	35	per-call	NONE: no model row maps this file yet	one HTTP request
+core/ops/k8s_inventory.go	statusAddressForKubernetesInventory	time.After	1	423	per-call	NONE: no model row maps this file yet	one status address lookup
+core/ops/k8s_inventory.go	waitInventoryTCPReady	time.Now().Add	1	466	per-call	NONE: no model row maps this file yet	one TCP readiness wait
 core/ops/kubernetes_status_writer.go	NewInClusterKubernetesStatusClient	http.Client.Timeout	1	60	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/live_sources.go	NewLiveVolumeStatusReportCollector	http.Client.Timeout	1	38	per-call	NONE: no model row maps this file yet	one HTTP request
 core/ops/server.go	NewServer	http.Server.ReadHeaderTimeout	1	39	per-call	NONE: no model row maps this file yet	one HTTP request or connection
+core/replication/component/cluster.go	Cluster.CatchUpReplica	time.After	1	689	per-call	NONE: no model row maps this file yet	component test cluster: one catch-up wait
+core/replication/component/cluster.go	Cluster.WaitForConverge	time.Now().Add	1	747	per-call	NONE: no model row maps this file yet	component test cluster: one convergence wait
 core/replication/volume.go	ReplicationVolume.seedNewPeerLiveCursorsLocked	context.WithTimeout	1	714	per-call	FencingRound.Ack; Promotion.Ack1; Promotion.Rejoin; Promotion.Write1; Promotion.Write2; ReplicationPeer.Ack; ReplicationPeer.Write	one RPC or request
 core/storage/chunk_cut_cow.go	cutCOWWindow.acquireSaver	time.NewTimer	1	403	per-call	NONE: no model row maps this file yet	one protected chunk's saver wait
 core/storage/chunk_cut_cow.go	chunkLayerImpl.fillMissing	context.WithTimeout	1	603	per-call	NONE: no model row maps this file yet	one chunk miss fill
@@ -196,7 +243,10 @@ core/storage/chunk_upload.go	chunkLayerImpl.putCapturedWith	context.WithTimeout	
 core/storage/chunk_upload.go	chunkLayerImpl.putCapturedWith	time.NewTimer	1	55	control-timer	NONE: no model row maps this file yet	upload retry backoff
 core/storage/group_commit.go	GroupCommitter.Run	time.NewTimer	1	81	control-timer	NONE: no model row maps this file yet	group commit batching delay
 core/storage/wal_admission.go	walAdmission.acquireContext	time.NewTimer	1	128	per-call	WALHold.Arrive	one write's admission wait, under its command budget
+core/storage/wal_admission.go	walAdmission.acquireContext	time.After	1	239	control-timer	WALHold.Arrive	admission re-check poll
 core/storage/wal_write_hold.go	WithWALWriteHold	context.WithDeadline	1	104	availability-contract	WALHold.CapAnswer; WALHold.Stall	a held write's maximum hold, the guest's write budget
+core/storage/walstore.go	WALStore.admitExtentWrite	time.After	1	1308	control-timer	WALHold.Admit	held extent write's hard-mark re-check
+core/storage/walstore.go	WALStore.tryCaptureLockWhileHeld	time.Now().Add	1	1318	per-call	WALHold.Admit	the barrier's bounded try for its lock while the flusher hold is on
 core/transport/barrier.go	sendBarrierReq	SetDeadline	1	146	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/barrier.go	recvBarrierResp	SetDeadline	1	157	per-call	NONE: no model row maps this file yet	one connection exchange or frame
 core/transport/catchup_sender.go	BlockExecutor.doCatchUp	SetDeadline	1	107	ruled-total	ReplicationPeer.CatchUp	docs/releases/v1.1.md: "one 5 s connection deadline around the whole catch-up stream"
@@ -207,3 +257,5 @@ core/transport/executor.go	BlockExecutor.PublishRecoveryPrefix	SetDeadline	1	139
 core/transport/rebuild_sender.go	BlockExecutor.doRebuild	SetDeadline	1	130	per-call	ReplicationPeer.Rebuild	one connection exchange or frame
 core/transport/rebuild_sender.go	BlockExecutor.doRebuild	SetDeadline	2	146	per-call	ReplicationPeer.Rebuild	one connection exchange or frame
 core/transport/replica.go	ReplicaListener.floorAndDrain	time.AfterFunc	1	884	per-call	FencingRound.Recv; ReplicationPeer.CatchUp; ReplicationPeer.Rebuild; ReplicationPeer.Ship	one drain wait of the replica listener
+core/transport/wal_shipper.go	WalShipper.DrainBacklog	time.After	1	799	control-timer	NONE: no model row maps this file yet	idle pause between drain rounds
+core/transport/wal_shipper.go	WalShipper.DrainBacklog	time.After	2	863	control-timer	NONE: no model row maps this file yet	idle pause between drain rounds

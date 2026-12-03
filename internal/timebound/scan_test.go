@@ -32,10 +32,12 @@ func (s site) key() string {
 	return s.Path + "\t" + s.Func + "\t" + s.Kind + "\t" + strconv.Itoa(s.Ordinal)
 }
 
-// Package-qualified calls that set a bound, by import path.
+// Package-qualified calls that set a bound, by import path. A time.Now().Add
+// value is a deadline too (a loop or wait deadline), unless it is an argument
+// of a call recorded here (its deadline is that call's).
 var pkgCalls = map[string]map[string]bool{
 	"context": {"WithTimeout": true, "WithDeadline": true, "WithTimeoutCause": true, "WithDeadlineCause": true},
-	"time":    {"NewTimer": true, "AfterFunc": true},
+	"time":    {"NewTimer": true, "AfterFunc": true, "After": true},
 }
 
 // Method calls that set a connection deadline, whatever the receiver.
@@ -159,6 +161,7 @@ func scanFile(path, rel string) ([]site, error) {
 	// the declaration's (body; nil for an initializer outside any literal).
 	visit := func(fn string, root ast.Node, declBody *ast.BlockStmt) {
 		var lits []*ast.FuncLit // enclosing function literals, innermost last
+		var covered []ast.Node  // calls already recorded: a deadline value inside one is part of it
 		ast.Inspect(root, func(n ast.Node) bool {
 			if n == nil {
 				return true
@@ -180,6 +183,7 @@ func scanFile(path, rel string) ([]site, error) {
 					if id, ok := fun.X.(*ast.Ident); ok {
 						if names := pkgCalls[imports[id.Name]]; names[fun.Sel.Name] {
 							add(fn, imports[id.Name]+"."+fun.Sel.Name, x, body)
+							covered = append(covered, x)
 							return true
 						}
 					}
@@ -188,6 +192,9 @@ func scanFile(path, rel string) ([]site, error) {
 							return true // clears the deadline: no bound
 						}
 						add(fn, fun.Sel.Name, x, body)
+						covered = append(covered, x)
+					} else if fun.Sel.Name == "Add" && isTimeNow(fun.X, imports) && !inside(x, covered) {
+						add(fn, "time.Now().Add", x, body) // a deadline value (a loop or wait deadline)
 					} else if budgetCalls[fun.Sel.Name] {
 						add(fn, fun.Sel.Name, x, body)
 					}
@@ -252,6 +259,30 @@ func scanFile(path, rel string) ([]site, error) {
 		}
 	}
 	return out, nil
+}
+
+// isTimeNow reports a call of time.Now().
+func isTimeNow(e ast.Expr, imports map[string]string) bool {
+	c, ok := e.(*ast.CallExpr)
+	if !ok || len(c.Args) != 0 {
+		return false
+	}
+	sel, ok := c.Fun.(*ast.SelectorExpr)
+	if !ok || sel.Sel.Name != "Now" {
+		return false
+	}
+	id, ok := sel.X.(*ast.Ident)
+	return ok && imports[id.Name] == "time"
+}
+
+// inside reports n lying within one of the nodes.
+func inside(n ast.Node, nodes []ast.Node) bool {
+	for _, c := range nodes {
+		if n.Pos() >= c.Pos() && n.End() <= c.End() {
+			return true
+		}
+	}
+	return false
 }
 
 // isZeroTime reports time.Time{}: a deadline argument that clears the deadline.

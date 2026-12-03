@@ -43,6 +43,9 @@ func timers() {
 	t := time.NewTimer(time.Second)
 	t.Stop()
 	time.AfterFunc(time.Second, func() {})
+	<-time.After(time.Second)
+	deadline := time.Now().Add(time.Second) // a loop deadline: its own site
+	_ = deadline
 }
 
 func deadlines(c net.Conn) {
