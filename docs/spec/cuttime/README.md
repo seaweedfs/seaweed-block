@@ -65,3 +65,9 @@ Server boundary witnesses: `TestManualCutBusyNamesTheRunningCaptureWithoutQueuei
 Default-route controls: `TestManualCutDefaultPostUsesHandleAndPromptProgress` proves a field-free POST allocates a handle and returns progress. `TestManualCutExplicitDeadlineCancelsTheHandleWorker` proves only the selected absolute deadline ends its owned work. `TestCutCLILegacyTerminalAnswerNeedsNoPolling` proves a terminal answer completes without polling or an opt-in field.
 
 The v1.1 cut responses carry `apiVersion: "v1.1"`, including POST progress/terminal/refusal and GET status/unknown-ID answers. This is protocol metadata, not an opt-in or persisted format. The CLI accepts this version, treats an unsupported version as an unknown outcome, and still accepts an immediate unversioned terminal answer from a v1.0 holder. `TestManualCutAPIVersionCoversEveryCutAnswer` and `TestCutCLIUsesTheAnswerAPIVersion` cover the boundary. CutTime is r8c.
+
+`TestManualCutInheritedSettlementRenewsBeforeOwnWorkExceedsTheWindow` covers
+both initial inherited recovery and its retry path: recovery and the own upload
+each take 600 ms with W=1 s, while their sum exceeds W. The own barrier sees
+sequence 1, then the upload completes with a live window. Removing inherited
+progress credit fails both cases; the production worker is restored afterward.
