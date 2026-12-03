@@ -570,10 +570,11 @@ writing the v1.0 format until you finalize. Until then you can go back.
    - **JSON only.** The typed codes (`FORMAT_HOSTS_TOO_OLD`, and `HOST_HOLDS_WORK` below) appear only with `--json`.
      Plain output says `refused`.
 
-6. **Restart each holder after the finalize** (`sudo systemctl restart sw-blockvolume@<volume>`). A holder keeps the
-   format level it attached at until it restarts: its `/status` shows `"FormatLevel":0`. Until then, its cuts fail
-   with `format_level_below_head_version`, and snapshots answer `no_progress ... snapshot stalled`. After the
-   restart, the same snapshot request id settles within about a minute.
+6. **The holders take the finalized level.** A v1.1.1 holder adopts it at its next lease renewal, with no restart:
+   its `/status` shows `"FormatLevel":1` and its cuts and snapshots follow. A v1.1.0 holder keeps the level it
+   attached at until it restarts (`sudo systemctl restart sw-blockvolume@<volume>`): its `/status` shows
+   `"FormatLevel":0`, its cuts fail with `format_level_below_head_version`, and snapshots answer
+   `no_progress ... snapshot stalled`. After the restart, the same snapshot request id settles within about a minute.
 
 7. **Retire** a host that holds nothing and will not come back:
 
