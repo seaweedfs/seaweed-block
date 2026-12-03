@@ -173,8 +173,12 @@ func TestSpecRetirementFreshHostFinishesHalfRetiredTail(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	endpoints := map[string][2]string{
+		"gone": {"127.0.0.1:9201", "127.0.0.1:9202"},
+		"live": {"127.0.0.1:9211", "127.0.0.1:9212"},
+	}
 	for _, id := range []string{"gone", "live"} {
-		if err := disk.Put(authority.DurableRecord{VolumeID: id, ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, WriteSeq: 1, DataAddr: "127.0.0.1:9201", CtrlAddr: "127.0.0.1:9202"}); err != nil {
+		if err := disk.Put(authority.DurableRecord{VolumeID: id, ReplicaID: "r1", Epoch: 1, EndpointVersion: 1, WriteSeq: 1, DataAddr: endpoints[id][0], CtrlAddr: endpoints[id][1]}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -210,7 +214,7 @@ func TestSpecRetirementFreshHostFinishesHalfRetiredTail(t *testing.T) {
 		if _, err := first.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: id, DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: id, ServerID: "node-a", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
 			t.Fatal(err)
 		}
-		if err := first.Lifecycle().WorkspaceBindings.Register(lifecycle.WorkspaceBinding{VolumeID: id, ServerID: "node-a", DataAddr: "127.0.0.1:9201", CtrlAddr: "127.0.0.1:9202"}); err != nil {
+		if err := first.Lifecycle().WorkspaceBindings.Register(lifecycle.WorkspaceBinding{VolumeID: id, ServerID: "node-a", DataAddr: endpoints[id][0], CtrlAddr: endpoints[id][1]}); err != nil {
 			t.Fatal(err)
 		}
 	}
