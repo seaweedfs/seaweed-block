@@ -52,6 +52,9 @@ func newSnapHolder(t *testing.T) *snapHolder {
 			id := h.opID
 			answer := func(m map[string]any) {
 				m["operation_id"], m["target"], m["handle"] = id, "t1", "/chunk/operations?volume=vol-a&request_id="+id+"&verb=create"
+				if h.mode == "async-incarnation" { // the same request id, another incarnation
+					m["handle"] = m["handle"].(string) + "&sequence=2"
+				}
 				_ = json.NewEncoder(w).Encode(m)
 			}
 			switch {
@@ -121,8 +124,15 @@ func newSnapHolder(t *testing.T) *snapHolder {
 			h.op, h.opID, h.reads = answer, q.RequestID, 0
 			location := "/chunk/operations?volume=vol-a&request_id=" + q.RequestID + "&verb=create"
 			w.Header().Set("Location", location)
+			body := map[string]any{"operation_id": q.RequestID, "target": "t1", "handle": location, "state": "accepted"}
+			switch h.mode {
+			case "async-no-target":
+				delete(body, "target")
+			case "async-contradictory":
+				body["handle"] = location + "&sequence=9"
+			}
 			w.WriteHeader(http.StatusAccepted)
-			_ = json.NewEncoder(w).Encode(map[string]any{"operation_id": q.RequestID, "target": "t1", "handle": location, "state": "accepted"})
+			_ = json.NewEncoder(w).Encode(body)
 			return
 		}
 		_ = json.NewEncoder(w).Encode(answer)
@@ -1116,6 +1126,9 @@ func TestVolumeBackupOperationHandleLostSilentOrForeignIsUnknown(t *testing.T) {
 		{"async-gone", "no longer knows"},
 		{"async-silent", "could not be read"},
 		{"async-foreign", "another operation"},
+		{"async-incarnation", "another operation"},
+		{"async-no-target", "does not identify"},
+		{"async-contradictory", "does not identify"},
 	} {
 		t.Run(c.mode, func(t *testing.T) {
 			h := newFakeHost(t)

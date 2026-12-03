@@ -90,6 +90,9 @@ func LinkCutProgress(dst, src context.Context) func() {
 	if d == nil || s == nil || d == s {
 		return func() {}
 	}
+	if cutLinkAttemptHook != nil {
+		cutLinkAttemptHook()
+	}
 	s.links.mu.Lock()
 	if s.links.dst == nil {
 		s.links.dst = map[*cutProgressWindow]struct{}{}
@@ -105,6 +108,10 @@ func LinkCutProgress(dst, src context.Context) func() {
 		})
 	}
 }
+
+// cutLinkAttemptHook runs as a link is about to take the source's link set
+// (tests only; nil in production).
+var cutLinkAttemptHook func()
 
 // MirrorCutStep reports one step onto ctx's window: the end of the cut a
 // waiting detach is queued behind (CutTime r7 counts it once).

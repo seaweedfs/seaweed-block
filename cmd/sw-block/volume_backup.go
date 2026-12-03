@@ -179,10 +179,9 @@ func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requ
 	}
 	if resp.StatusCode == http.StatusAccepted {
 		var adm snapshotOperationIdentity
-		if json.Unmarshal(b, &adm) != nil || adm.ID != requestID {
-			return unknown("the admission answer is not this backup's operation")
+		if json.Unmarshal(b, &adm) != nil || adm.ID != requestID || adm.Target == "" || adm.Handle == "" || adm.Handle != resp.Header.Get("Location") {
+			return unknown("the admission answer does not identify this backup's operation")
 		}
-		adm.Handle = resp.Header.Get("Location")
 		if b, err = observeSnapshotOperation(ctx, env, client, status, adm, timeout); err != nil {
 			return unknown(err.Error())
 		}
@@ -235,9 +234,10 @@ type snapshotOperationIdentity struct {
 	Handle string `json:"handle"`
 }
 
-// matches reports whether a status answer is the admitted operation's.
+// matches reports whether a status answer is the admitted operation's: the
+// same request id, target and handle (which names its incarnation).
 func (o snapshotOperationIdentity) matches(adm snapshotOperationIdentity) bool {
-	return o.ID == adm.ID && (adm.Target == "" || o.Target == adm.Target) && (o.Handle == "" || o.Handle == adm.Handle)
+	return o.ID == adm.ID && o.Target == adm.Target && o.Handle == adm.Handle
 }
 
 // observeSnapshotOperation reads the snapshot operation at location until

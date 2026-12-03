@@ -101,11 +101,40 @@ func reportCompletedCutStep(ctx context.Context) {
 // (tests only; nil in production).
 var cutStepDeliveryHook func()
 
+// CutCaptureAdmitted marks ctx's owner as admitted to the capture lock: a
+// window held while it was queued (HoldCutProgressWindow) starts now. The
+// capture paths call it right after acquiring the lock.
+func CutCaptureAdmitted(ctx context.Context) {
+	w, _ := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
+	if w == nil {
+		return
+	}
+	w.mu.Lock()
+	if w.held && !w.stopped {
+		w.held = false
+		w.last = time.Now()
+		w.timer.Reset(w.window)
+	}
+	w.mu.Unlock()
+}
+
+// CutWindowHeld reports whether ctx's window is still held (its owner is
+// still queued for the capture lock).
+func CutWindowHeld(ctx context.Context) bool {
+	w, _ := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
+	if w == nil {
+		return false
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.held && !w.stopped
+}
+
 // HoldCutProgressWindow keeps ctx's window from running out while its owner
 // is queued (a plain detach behind a manual cut, CutTime DetachQ): steps
 // still raise its sequence, but its own no-progress window starts only at
-// the returned release. Release is idempotent; a context without a window
-// holds nothing.
+// its capture admission (CutCaptureAdmitted) or the returned release.
+// Release is idempotent; a context without a window holds nothing.
 func HoldCutProgressWindow(ctx context.Context) func() {
 	w, _ := ctx.Value(cutWindowKey{}).(*cutProgressWindow)
 	if w == nil {

@@ -3,6 +3,7 @@ package volume
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -32,6 +33,7 @@ func (p *detachHandleProvider) DetachVolumePlain(ctx context.Context, volumeID s
 	case <-ctx.Done():
 		return storage.ChunkCutResult{}, 0, ctx.Err()
 	}
+	storage.CutCaptureAdmitted(ctx) // the capture lock is this detach's
 	for {
 		select {
 		case <-p.step:
@@ -357,5 +359,56 @@ func TestAStopQueuedBehindASilentManualCutDoesNotStall(t *testing.T) {
 	<-stop.done
 	if stop.err != nil || stop.detach.CutLSN != 21 {
 		t.Fatalf("the stop admitted after the manual cut: %+v %v, want completed", stop.detach, stop.err)
+	}
+}
+
+// Detach priority (CutTime r8d): while a stop's handle is live, a manual
+// cut is refused cut_busy naming the stop, both behind a running manual cut
+// (at that cut's end, before the stop takes the lock) and with no blocker
+// (between the handle's creation and its capture admission); the stop then
+// completes.
+func TestAManualCutIsRefusedWhileAStopIsLive(t *testing.T) {
+	for _, queued := range []bool{true, false} {
+		name := map[bool]string{true: "behind a manual cut", false: "no blocker"}[queued]
+		t.Run(name, func(t *testing.T) {
+			p := newDetachHandleProvider()
+			release := make(chan struct{})
+			p.work = func(ctx context.Context) (storage.ChunkCutResult, error) {
+				select {
+				case <-release:
+					return storage.ChunkCutResult{H: 9}, nil
+				case <-ctx.Done():
+					return storage.ChunkCutResult{}, ctx.Err()
+				}
+			}
+			c := detachControl(p)
+			defer c.closeSnapshotOperations(context.Background())
+			var m1 *manualCutHandle
+			if queued {
+				var err error
+				if m1, err = c.startManualCut(context.Background(), "v1", 0, 10*time.Second, time.Time{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			stop, err := c.startPlainDetach("v1", 80*time.Millisecond, time.Time{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if queued {
+				close(release)
+				<-m1.done
+			}
+			_, err = c.startManualCut(context.Background(), "v1", 0, 10*time.Second, time.Time{})
+			var busy *storage.CutBusyError
+			if !errors.As(err, &busy) || busy.Reason != "detach_in_progress" || busy.CutID != stop.id {
+				t.Fatalf("a manual cut while the stop is live: %v, want cut_busy detach_in_progress naming %s", err, stop.id)
+			}
+			close(p.gate)
+			close(p.release)
+			<-stop.done
+			if stop.err != nil || stop.detach.CutLSN != 21 {
+				t.Fatalf("the stop: %+v %v, want completed", stop.detach, stop.err)
+			}
+		})
 	}
 }

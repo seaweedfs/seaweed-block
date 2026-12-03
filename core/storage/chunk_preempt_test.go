@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -102,15 +103,32 @@ func TestALinkMadeDuringAStepIsNotCreditedWithIt(t *testing.T) {
 	defer stopSrc()
 	dst, stopDst := WithCutProgressWindow(context.Background(), time.Minute)
 	defer stopDst()
-	linked := make(chan func(), 1)
+	attempted, linked := make(chan struct{}), make(chan func(), 1)
+	var once sync.Once
+	cutLinkAttemptHook = func() { once.Do(func() { close(attempted) }) }
 	cutStepDeliveryHook = func() {
 		go func() { linked <- LinkCutProgress(dst, src) }()
-		time.Sleep(20 * time.Millisecond) // an unlinearized link lands here
+		// The link has reached the link set before delivery continues; an
+		// unlinearized link would complete here and be credited.
+		select {
+		case <-attempted:
+		case <-time.After(5 * time.Second):
+			t.Error("the competing link never reached the link set")
+		}
+		select {
+		case u := <-linked:
+			linked <- u
+		case <-time.After(50 * time.Millisecond):
+		}
 	}
-	t.Cleanup(func() { cutStepDeliveryHook = nil })
 	reportCompletedCutStep(src)
-	cutStepDeliveryHook = nil
-	unlink := <-linked
+	var unlink func()
+	select {
+	case unlink = <-linked:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the competing link never completed")
+	}
+	cutStepDeliveryHook, cutLinkAttemptHook = nil, nil
 	defer unlink()
 	if got := CutProgressSequence(dst); got != 0 {
 		t.Fatalf("the link made during the step was credited with it: sequence %d, want 0", got)
@@ -154,5 +172,46 @@ func TestAScheduledHolderIsPreemptibleTheMomentItOwnsTheLock(t *testing.T) {
 	<-done
 	if seen.Load() {
 		t.Fatal("a scheduled holder owned the capture lock without its preempt cancel")
+	}
+}
+
+// A stop queued behind a manual cut keeps its own window held until it
+// actually acquires the capture lock: it outlives its own window while
+// queued, and its window starts only at its acquisition.
+func TestAQueuedStopsWindowStartsAtItsCaptureAdmission(t *testing.T) {
+	l := &chunkLayerImpl{}
+	const window = 50 * time.Millisecond
+	ctx, stop := WithCutProgressWindow(context.Background(), window)
+	defer stop()
+	HoldCutProgressWindow(ctx)
+	if ok, _ := l.capMu.tryManual("m1"); !ok {
+		t.Fatal("setup: the capture lock is held")
+	}
+	acquired := make(chan error, 1)
+	go func() { acquired <- l.lockPrecopy(ctx) }()
+	time.Sleep(4 * window)
+	if ctx.Err() != nil || !CutWindowHeld(ctx) {
+		t.Fatalf("the queued stop stalled behind the manual cut: %v (held %v)", context.Cause(ctx), CutWindowHeld(ctx))
+	}
+	l.capMu.Unlock()
+	select {
+	case err := <-acquired:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stop never acquired the capture lock")
+	}
+	defer l.capMu.Unlock()
+	if CutWindowHeld(ctx) {
+		t.Fatal("the stop's window is still held after its capture admission")
+	}
+	select {
+	case <-ctx.Done():
+		if !errors.Is(context.Cause(ctx), ErrCutStalled) {
+			t.Fatalf("after admission: %v, want its own window to run out (%v)", context.Cause(ctx), ErrCutStalled)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stop's own window never ran after its admission")
 	}
 }

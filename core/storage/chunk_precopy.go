@@ -495,6 +495,7 @@ func (l *chunkLayerImpl) lockPrecopy(ctx context.Context) error {
 	}
 	preempt := capturePreempt(ctx)
 	if l.capMu.tryLockPreemptible(preempt) {
+		CutCaptureAdmitted(ctx)
 		return nil
 	}
 	tick := time.NewTicker(10 * time.Millisecond)
@@ -505,6 +506,7 @@ func (l *chunkLayerImpl) lockPrecopy(ctx context.Context) error {
 			return ctx.Err()
 		case <-tick.C:
 			if l.capMu.tryLockPreemptible(preempt) {
+				CutCaptureAdmitted(ctx)
 				return nil
 			}
 		}

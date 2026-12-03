@@ -633,14 +633,22 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 		if err != nil {
 			return unknown("answer unreadable: " + err.Error())
 		}
-		// Every answer, progress or terminal, speaks this CLI's cut protocol.
+		// Every answer speaks this CLI's integer cut API version (this
+		// CLI's or the one before). Only the first answer may lack it, as a
+		// synchronous 200 without a cut id from an older holder.
 		var proto struct {
 			Version json.RawMessage `json:"apiVersion"`
 		}
-		if json.Unmarshal(b, &proto) == nil && len(proto.Version) > 0 {
-			// The holder's integer cut API version: this CLI's or the one before.
+		if json.Unmarshal(b, &proto) != nil {
+			return unknown("answer is not a cut answer")
+		}
+		legacy := len(proto.Version) == 0
+		if legacy && (id != "" || resp.StatusCode != http.StatusOK) {
+			return unknown("answer carries no cut API version")
+		}
+		if !legacy {
 			var v int
-			if json.Unmarshal(proto.Version, &v) != nil || v < max(0, chunkstore.CutAPIVersion-1) || v > chunkstore.CutAPIVersion {
+			if strings.TrimSpace(string(proto.Version)) == "null" || json.Unmarshal(proto.Version, &v) != nil || v < max(0, chunkstore.CutAPIVersion-1) || v > chunkstore.CutAPIVersion {
 				return unknown("unsupported or invalid cut API version")
 			}
 		}
@@ -665,7 +673,7 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 				Code, Message string
 				CutID         string `json:"cutID"`
 			}
-			if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" || eb.Code == "unknown_cut_id" || (id != "" && eb.CutID != "" && eb.CutID != id) {
+			if json.Unmarshal(b, &eb) != nil || eb.Code == "" || eb.Code == "outcome_unknown" || eb.Code == "unknown_cut_id" || (id != "" && eb.CutID != id) {
 				return unknown(fmt.Sprintf("http %d %s %s", resp.StatusCode, eb.Code, strings.TrimSpace(eb.Message)))
 			}
 			return cutAnswer{}, fmt.Errorf("the cut was refused: http %d %s %s", resp.StatusCode, eb.Code, eb.Message)
@@ -679,6 +687,9 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 		}
 		if id != "" && a.CutID != id {
 			return unknown(fmt.Sprintf("answer is cut %q, not this stop's %q", a.CutID, id))
+		}
+		if legacy && a.CutID != "" {
+			return unknown("an unversioned answer names a cut handle")
 		}
 		if a.CutLSN == nil || a.HeadGen == nil {
 			return unknown("answer lacks cutLSN or headGen")

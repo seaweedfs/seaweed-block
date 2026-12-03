@@ -73,11 +73,11 @@ func (c *chunkControl) startPlainDetach(volume string, window time.Duration, dea
 	}
 	ctx, stopWindow := storage.WithCutProgressWindow(root, window)
 	// Queued behind a manual cut (CutTime DetachQ), the stop's own window
-	// is held: the blocker's steps raise its sequence, and its own
-	// no-progress window starts when the blocker ends and it is admitted.
-	releaseHold := func() {}
+	// is held: the blocking cuts' steps raise its sequence, and its own
+	// no-progress window starts at its actual capture admission
+	// (storage.CutCaptureAdmitted), not at a blocker's end.
 	if blocker != nil {
-		releaseHold = storage.HoldCutProgressWindow(ctx)
+		storage.HoldCutProgressWindow(ctx)
 	}
 	c.opMu.Lock()
 	h.ctx = ctx
@@ -103,7 +103,7 @@ func (c *chunkControl) startPlainDetach(volume string, window time.Duration, dea
 	go func() {
 		defer close(mirrored)
 		if blocker != nil {
-			c.mirrorBlockingCut(ctx, blocker, unlink, linked, releaseHold)
+			c.mirrorBlockingCut(ctx, blocker, unlink, linked)
 		}
 	}()
 	go func() {
@@ -185,8 +185,12 @@ func detachOutcomeUnknown(err error) bool {
 // are not credited. At that cut's end, whichever outcome, the link is
 // removed and the end counts as one step. The detach's own cancellation
 // removes it too.
-func (c *chunkControl) mirrorBlockingCut(ctx context.Context, blocker *manualCutHandle, unlink func(), linked bool, releaseHold func()) {
-	defer releaseHold()
+// mirrorBlockingCut mirrors the manual cut a queued stop waits behind: its
+// steps after the link, plus one at its end, raise the stop's sequence.
+// No manual cut starts while the stop is live (detach priority, CutTime
+// r8d), so the stop is admitted next; its own window starts at that capture
+// admission (storage.CutCaptureAdmitted).
+func (c *chunkControl) mirrorBlockingCut(ctx context.Context, blocker *manualCutHandle, unlink func(), linked bool) {
 	tick := time.NewTicker(mirrorPoll)
 	defer tick.Stop()
 	for {
@@ -202,7 +206,6 @@ func (c *chunkControl) mirrorBlockingCut(ctx context.Context, blocker *manualCut
 		case <-blocker.done:
 			unlink()
 			storage.MirrorCutStep(ctx) // the blocking cut's end, whichever outcome
-			releaseHold()              // admitted: the stop's own window starts
 			return
 		case <-ctx.Done():
 			unlink()
