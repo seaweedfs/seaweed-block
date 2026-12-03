@@ -191,7 +191,8 @@ Volume status (`/status`, heartbeats, cluster status):
 **After an unknown outcome.**
 
 - **Commands with `--request-id`** (`ops chunk snapshot`, `snapshot-delete`, `restore`, `volume-delete`,
-  `ops workspace move` and `clean`): repeat the command with the same request id. The answer settles what happened.
+  `ops workspace move`, also with `--clean`, and `ops workspace force-move`): repeat the command with the same request
+  id. The answer settles what happened.
 - **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
   whether the earlier cut committed; check the volume's snapshots and its last cut in status for that.
 - **`volume stop`**: run the same `sw-block volume stop` again. The unit keeps running until a stop succeeds.
