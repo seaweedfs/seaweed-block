@@ -529,7 +529,7 @@ A delete of a large volume may take several minutes or invocations. `--timeout` 
 whole growing delete. Confirmed object removals extend that window. Progress
 on stderr reports `deleted N of M objects` for this invocation; stdout remains
 one JSON answer. A filer timeout or unavailable error is retried while progress
-continues. If the no-progress window expires, the answer has `code: unavailable`,
+continues. If the no-progress window expires, the answer has `code: remote_unavailable`,
 `retryable: true`, and the progress, blocked object and cause. Already-absent
 objects count as done. Permanent refusals retain their existing codes.
 Keep the `--request-id` and use the same one if you have to run the command again.
@@ -614,6 +614,8 @@ admission. Permanent and lineage errors are not converted to retryable errors.
 | volume-delete: `snapshot_has_dependents: ... layout: a snapshot has dependents: snapshot "s1" has 1` | A restored volume still depends on that snapshot (ordinary snapshots never refuse a delete: they are deleted with the volume). The delete had already reserved the volume: it does not serve again (`ops workspace show` answers `workspace: volume is being deleted`, exit 1), and nothing was deleted yet (`TestOpsChunkVolumeDeleteRefusedByDependentsLeavesTheVolumeReserved`) | Delete the restored volume, or release its dependence, then run the same volume-delete again with the same `--request-id` ("Delete a volume", step 3) |
 | snapshot: `snapshot_exists ... this request's attempt was aborted; delete the name to reuse it` | An earlier attempt of this request did not finish and was swept | `snapshot-delete` the name, then take the snapshot again |
 | snapshot: `snapshot_deleting ... is being deleted; wait for the delete to finish, then reuse the name` | The request was repeated while its snapshot is being deleted | Wait for the delete to finish; take the snapshot again if it is still wanted |
+| restore: `target_exists: create volume: <new> already exists as a volume (for example a cluster-spec entry with size_bytes, ...)` | The cluster spec lists the target with `size_bytes`, which created it as an ordinary empty volume; nothing was restored | Restore into a new name, listed in the cluster spec without `size_bytes` (restart blockmaster). The empty volume stays; delete it if it is not wanted |
+| restore: `not_admitted: ... volume "<new>" is not in the static topology and the lifecycle product loop is off; start blockmaster with --lifecycle-product-loop-interval ...` | The target is not in the cluster spec, so the master has no placement for it; nothing was created | Add the target to the cluster spec with `id`, `replication_factor` and `placements` only (no `size_bytes`), restart blockmaster, then run the same restore again. The flag the message names turns on the lifecycle product loop; a standalone cluster uses the cluster spec instead |
 | revoke: `workspace revoke: no matching lease` | `--replica`/`--epoch` are not the current holder | Read them again with `show` |
 | move: `workspace clean move needs detached HEAD and matching revocation ACK` | No ACK yet, or its generation differs from HEAD | Wait for the ACK line (step 5); compare `G` with `ops chunk show` |
 | move: `move target node "S2" is not registered` | `S2` is not under `nodes` | Add it to the cluster spec, restart blockmaster |
@@ -648,3 +650,15 @@ admission. Permanent and lineage errors are not converted to retryable errors.
 - Never run SeaweedFS `volume.fsck` with its delete flags on a cluster holding
   walstore-chunk volumes: see
   [SeaweedFS maintenance commands that destroy chunk volumes](standalone-deployment.md#seaweedfs-maintenance-commands-that-destroy-chunk-volumes).
+
+### Snapshot chunk-count reporting
+
+Snapshot creation and listing answers omit `chunkCount`: it was never populated
+and reported a misleading zero even after data was written. A snapshot root names
+segments without a cached chunk count; an exact count would require reading all
+of those segments. These responses do not perform that extra manifest scan.
+Older retained operation results may still replay their original `chunkCount: 0`;
+that value is unknown, not an empty snapshot. `verify` reports chunk references
+across all distinct roots named by HEAD (the current image and snapshots),
+counting a shared reference again in each distinct root, rather than a single
+snapshot count or a count of unique physical objects.

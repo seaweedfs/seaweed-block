@@ -70,12 +70,14 @@ func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunks
 	err := checkSingleFiler(ctx, f)
 	if err != nil && parent.Err() != nil {
 		if c := context.Cause(parent); c != nil && !errors.Is(err, c) {
-			err = fmt.Errorf("%w (%v)", err, c)
+			err = fmt.Errorf("%w (%w)", err, c)
 		}
 	}
 	switch {
 	case err == nil:
 		return -1
+	case chunkCanceled(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled) || chunkTransportFailure(err):
+		return chunkResult(name, nil, err, stdout, stderr)
 	case errors.Is(err, chunkstore.ErrNotSingleFiler):
 		return chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	default:
@@ -222,21 +224,30 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 func chunkCut(args []string, stdout, stderr io.Writer) int {
 	fs := chunkFlagSet("cut", stderr)
 	var (
-		volumeID, statusAddr string
-		minLSN               uint64
-		timeout              time.Duration
+		volumeID, statusAddr, deadlineText string
+		minLSN                             uint64
+		timeout                            time.Duration
 	)
 	fs.StringVar(&volumeID, "volume", "", "volume id")
 	fs.StringVar(&statusAddr, "status-addr", "", "blockvolume status address or URL (with --chunk-control-endpoint)")
 	fs.Uint64Var(&minLSN, "min-lsn", 0, "fail unless the cut reaches this LSN")
-	fs.DurationVar(&timeout, "timeout", 60*time.Second, chunkTimeoutHelp)
+	fs.DurationVar(&timeout, "timeout", 60*time.Second, "no-progress window for this cut; answered polls alone do not renew it")
+	fs.StringVar(&deadlineText, "deadline", "", "optional absolute RFC3339 deadline")
 	if err := fs.Parse(args); err != nil {
 		return chunkFail(chunkName(fs), stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if volumeID == "" || statusAddr == "" {
 		return chunkFail("cut", stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, "--volume and --status-addr are required", false)
 	}
-	return chunkPostLoop("cut", statusAddr, "/chunk/cut", timeout, map[string]any{"volumeID": volumeID, "minLSN": minLSN}, stdout, stderr)
+	var deadline time.Time
+	if deadlineText != "" {
+		var err error
+		deadline, err = time.Parse(time.RFC3339Nano, deadlineText)
+		if err != nil || deadline.IsZero() || !time.Unix(0, deadline.UnixNano()).Equal(deadline) {
+			return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, "--deadline must be a nonzero absolute RFC3339 time representable as Unix nanoseconds", false)
+		}
+	}
+	return chunkObserveCut(statusAddr, timeout, deadline, map[string]any{"volumeID": volumeID, "minLSN": minLSN}, stdout, stderr)
 }
 
 func chunkSnapshot(args []string, stdout, stderr io.Writer) int {
@@ -342,10 +353,14 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 		switch {
 		case errors.As(err, &ce):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, ce.Code, ce.Detail(), ce.Retryable)
-		case errors.Is(err, context.DeadlineExceeded):
+		case chunkCanceled(err):
+			return chunkFail(name, stdout, stderr, chunkExitFailed, codeCanceledCLI, "operation interrupted by its caller", false)
+		case errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, chunkstore.CodeDeadlineExceeded, err.Error(), true)
+		case chunkTransportFailure(err):
+			return chunkFail(name, stdout, stderr, chunkExitFailed, codeUnavailableCLI, err.Error(), true)
 		case layoutCode(err) != "":
-			return chunkFail(name, stdout, stderr, chunkExitFailed, layoutCode(err), err.Error(), errors.Is(err, layout.ErrPrecondition) || errors.Is(err, layout.ErrQueueFull))
+			return chunkFail(name, stdout, stderr, chunkExitFailed, layoutCode(err), err.Error(), errors.Is(err, layout.ErrPrecondition) || errors.Is(err, layout.ErrBusy))
 		default:
 			return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, err.Error(), false)
 		}
@@ -365,6 +380,7 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 // CLI-side error codes, the same as the routes' (B9 §2.2 and the rulings
 // of 2026-11-15).
 const (
+	codeCanceledCLI    = "canceled"
 	codeBadRequestCLI  = "bad_request"
 	codeInternalCLI    = "internal"
 	codeUnavailableCLI = "remote_unavailable"
