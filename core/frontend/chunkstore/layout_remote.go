@@ -1327,10 +1327,35 @@ func (l *LayoutRemote) Clean(ctx context.Context, run func(ctx context.Context, 
 			return err
 		}
 		intentPage++
+		// Intent consumption publishes a cursor; it is publisher interest,
+		// not a clean activity, and never nests a clean-batch admission.
+		var releaseIntent func()
+		if l.admission != nil {
+			releaseIntent, err = l.admission.publisher(cctx)
+			if err != nil {
+				return layoutRemoteErr(err)
+			}
+		}
 		h, err = layout.RunConsumeSnapshotDeleteIntent(layout.WithMaintenanceIntentPage(cctx, intentPage), l.st, l.r)
+		if releaseIntent != nil {
+			releaseIntent()
+		}
 		if err != nil {
 			return layoutRemoteErr(err)
 		}
+	}
+	// Acquire outside l.mu: a cut may need that mutex to cancel/join us.
+	// The catalog releases this lease at its initial durable close, before
+	// acquiring any per-page lease; defer covers non-catalog/error callbacks.
+	if l.admission != nil {
+		release, err := l.admission.batch(cctx)
+		if err != nil {
+			return layoutRemoteErr(err)
+		}
+		initial := &cleanAdmissionLease{done: release, gate: l.admission}
+		defer initial.release()
+		cctx = context.WithValue(cctx, initialCleanAdmissionKey{}, initial)
+		cctx = context.WithValue(cctx, heldCleanAdmissionKey{}, initial)
 	}
 	bh, err := layout.RunBeginClean(cctx, l.st, l.me, c)
 	if err != nil {

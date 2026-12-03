@@ -112,6 +112,12 @@ func (c *BCatalog) ReadHeadObserved(ctx context.Context, v VolumeRef) (layout.He
 // DeleteSnapshot removes the named snapshot; refused while it has
 // dependents.
 func (c *BCatalog) DeleteSnapshot(ctx context.Context, v VolumeRef, name string) (layout.Head, error) {
+	done, err := c.acquirePublishers(ctx, v)
+	if err != nil {
+		return layout.Head{}, err
+	}
+	defer done()
+
 	s, err := c.Store(v)
 	if err != nil {
 		return layout.Head{}, err
@@ -124,6 +130,12 @@ func (c *BCatalog) DeleteSnapshot(ctx context.Context, v VolumeRef, name string)
 // are copied into the target's directory, then the target is created with
 // that root as its current image.
 func (c *BCatalog) Restore(ctx context.Context, src VolumeRef, snapshot string, target VolumeRef) (layout.Head, error) {
+	done, err := c.acquirePublishers(ctx, src, target)
+	if err != nil {
+		return layout.Head{}, err
+	}
+	defer done()
+
 	ss, sr, err := c.open(src)
 	if err != nil {
 		return layout.Head{}, err
@@ -182,6 +194,12 @@ func (c *BCatalog) fetchVerified(ctx context.Context, s *LayoutStore, v VolumeRe
 // target is deleted or no longer names the source's chunks (the operator's
 // remove-dependent; a target without HEAD is tombstoned first).
 func (c *BCatalog) ReleaseTarget(ctx context.Context, src, target VolumeRef) (layout.Head, error) {
+	done, err := c.acquirePublishers(ctx, src, target)
+	if err != nil {
+		return layout.Head{}, err
+	}
+	defer done()
+
 	ss, err := c.Store(src)
 	if err != nil {
 		return layout.Head{}, err
@@ -202,6 +220,12 @@ func (c *BCatalog) ReleaseTarget(ctx context.Context, src, target VolumeRef) (la
 // roots HEAD names that were already deleted and so were not read (see
 // foreignOwners).
 func (c *BCatalog) DeleteVolume(ctx context.Context, v VolumeRef, auth layout.DeleteAuthority, progress ...func(layout.DeleteProgress)) ([]layout.RootName, error) {
+	done, err := c.acquirePublishers(ctx, v)
+	if err != nil {
+		return nil, err
+	}
+	defer done()
+
 	s, r, err := c.open(v)
 	if err != nil {
 		return nil, err
@@ -217,6 +241,11 @@ func (c *BCatalog) DeleteVolume(ctx context.Context, v VolumeRef, auth layout.De
 	if err != nil {
 		return nil, err
 	}
+	releaseSources, err := c.acquirePublishers(ctx, owners...)
+	if err != nil {
+		return nil, err
+	}
+	defer releaseSources()
 	var sources []layout.HeadStore
 	for _, o := range owners {
 		ss, err := c.Store(o)

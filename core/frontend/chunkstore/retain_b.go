@@ -112,6 +112,13 @@ type RetainResult struct {
 // which refuses a pinned snapshot or one with dependents. The policy is
 // advisory: a change made during a pass applies from the next one.
 func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRun bool) (RetainResult, error) {
+	if !dryRun {
+		done, err := c.acquirePublishers(ctx, v)
+		if err != nil {
+			return RetainResult{}, err
+		}
+		defer done()
+	}
 	s, err := c.Store(v)
 	if err != nil {
 		return RetainResult{}, err

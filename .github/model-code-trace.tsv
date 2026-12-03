@@ -239,3 +239,11 @@ core/frontend/chunkstore/layout/remove.go	CleanBatch.Effects
 core/frontend/chunkstore/clean_b.go	CleanBatch.BeginIn
 core/frontend/chunkstore/clean_b.go	CleanBatch.PrepIn
 core/frontend/chunkstore/layout/clean_batch.go	CleanBatch.PrepIn
+core/frontend/chunkstore/catalog_b.go	CleanBatch.Request
+core/frontend/chunkstore/catalog_b.go	CleanBatch.Publish
+core/frontend/chunkstore/retain_b.go	CleanBatch.Request
+core/frontend/chunkstore/retain_b.go	CleanBatch.Publish
+core/frontend/chunkstore/clean_intent_b.go	CleanBatch.Request
+core/frontend/chunkstore/clean_intent_b.go	CleanBatch.Publish
+core/frontend/chunkstore/layout_remote.go	CleanBatch.Begin
+core/frontend/chunkstore/clean_admission.go	CleanBatch.Close

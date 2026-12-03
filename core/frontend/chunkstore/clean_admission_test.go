@@ -3,12 +3,14 @@ package chunkstore
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/retain"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
@@ -222,6 +224,233 @@ func TestMaintenanceOwnCutStillCancelsAndJoinsItsCleanerBeforeAdmission(t *testi
 		}
 		if _, err := layout.RunAbort(context.Background(), st, cleanHolder, session, layout.CauseSessionRollback); err != nil {
 			t.Fatal(err)
+		}
+	})
+}
+
+func TestMaintenanceRetainPublisherPrecedesANewCleanPass(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		cat, ref, st, _ := cleanFixture(t)
+		now := time.Now()
+		snapshotWithMeta(t, cat, ref, "expired", layout.SnapshotMeta{Class: layout.ClassSemantic, CreatedNs: now.Add(-2 * time.Hour).UnixNano(), ExpiresNs: now.Add(-time.Hour).UnixNano()}, "expiration", 2)
+		if err := cat.SetRetention(ctx, ref, retain.Policy{}); err != nil {
+			t.Fatal(err)
+		}
+		cat.f = &pausedPublisherFiler{Filer: cat.f}
+		remote, err := NewLayoutRemote(cat, ref, cleanHolder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		g := &cat.cleaningCursor(ref).admission
+		release, err := g.batch(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		retained := make(chan error, 1)
+		go func() {
+			result, err := cat.Retain(context.WithValue(ctx, publisherDelayKey{}, true), ref, now, false)
+			expired := false
+			for _, name := range result.Deleted {
+				expired = expired || name == "expired"
+			}
+			if err == nil && !expired {
+				err = fmt.Errorf("retention did not publish: deleted=%v", result.Deleted)
+			}
+			retained <- err
+		}()
+		synctest.Wait()
+		g.mu.Lock()
+		marked := g.publishers
+		g.mu.Unlock()
+		if marked != 1 {
+			release()
+			t.Fatalf("Retain did not register while batch held: publishers=%d", marked)
+		}
+		release()
+		synctest.Wait() // Retain is paused before its first HEAD read, with mark held.
+		entered := make(chan struct{})
+		cleaned := make(chan error, 1)
+		go func() {
+			cleaned <- remote.Clean(ctx, func(ctx context.Context, me layout.HolderID, session string) error {
+				close(entered)
+				h, found, err := st.ReadHead(ctx)
+				if err != nil || !found {
+					return fmt.Errorf("clean entry HEAD: found=%v err=%v", found, err)
+				}
+				if _, present := h.Snapshots["expired"]; present {
+					return fmt.Errorf("new clean pass overtook Retain publication")
+				}
+				_, err = cat.RemoveUnreachableAll(ctx, ref, me, session)
+				return err
+			})
+		}()
+		time.Sleep(10 * time.Millisecond)
+		select {
+		case <-entered:
+			t.Fatal("new clean pass entered before marked Retain published")
+		default:
+		}
+		if err := <-retained; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-cleaned; err != nil {
+			t.Fatalf("initial admission was not handed to catalog batches: %v", err)
+		}
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.cleaning || g.publishers != 0 {
+			t.Fatalf("nested initial/batch gate leaked: cleaning=%v publishers=%d", g.cleaning, g.publishers)
+		}
+	})
+}
+
+func TestMaintenanceNestedCatalogPublishersDoNotSelfDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		cat, ref, _, _ := cleanFixture(t)
+		done, err := cat.acquirePublishers(ctx, ref, ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := cat.DeleteSnapshot(ctx, ref, "s"); err != nil {
+			done()
+			t.Fatalf("nested direct writer deadlocked/refused: %v", err)
+		}
+		done()
+		g := &cat.cleaningCursor(ref).admission
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		if g.publishers != 0 {
+			t.Fatalf("nested publisher marks leaked: %d", g.publishers)
+		}
+	})
+}
+
+func TestMaintenancePartialMultiVolumeAdmissionUnwindsOnCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cat, first, _, _ := cleanFixture(t)
+		second := newRef(t, "second")
+		secondGate := &cat.cleaningCursor(second).admission
+		release, err := secondGate.batch(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		done, err := cat.acquirePublishers(ctx, first, second)
+		if done != nil {
+			done()
+		}
+		release()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("multi-volume wait did not honour context: %v", err)
+		}
+		for _, ref := range []VolumeRef{first, second} {
+			g := &cat.cleaningCursor(ref).admission
+			g.mu.Lock()
+			pending, held := g.publishers, g.cleaning
+			g.mu.Unlock()
+			if pending != 0 || held {
+				t.Fatalf("partial acquisition leaked for %s: publishers=%d held=%v", ref.Name, pending, held)
+			}
+		}
+	})
+}
+
+func TestMaintenanceNestedWriterInsideInitialCleanKeepsKernelSemantics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		cat, ref, st, _ := cleanFixture(t)
+		remote, err := NewLayoutRemote(cat, ref, cleanHolder)
+		if err != nil {
+			t.Fatal(err)
+		}
+		started := time.Now()
+		err = remote.Clean(ctx, func(ctx context.Context, _ layout.HolderID, session string) error {
+			h, err := cat.DeleteSnapshot(ctx, ref, "s")
+			if err == nil && h.Activity != (layout.Activity{Kind: layout.ActClean, Session: session}) {
+				return fmt.Errorf("nested publisher changed activity: %+v", h.Activity)
+			}
+			return err
+		})
+		if err != nil || time.Since(started) != 0 {
+			t.Fatalf("nested initial writer waited or changed kernel semantics: elapsed=%v err=%v", time.Since(started), err)
+		}
+		h, _, err := st.ReadHead(ctx)
+		if err != nil || h.Activity.Kind != layout.ActIdle {
+			t.Fatalf("nested publication left activity: %+v err=%v", h.Activity, err)
+		}
+		if _, found := h.Snapshots["s"]; found {
+			t.Fatal("nested kernel-authorized delete was lost")
+		}
+	})
+}
+
+func TestMaintenanceReleasedBatchContextCannotBypassANewBatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var g cleanAdmission
+		first, err := g.batch(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease := &cleanAdmissionLease{done: first, gate: &g}
+		oldCtx := context.WithValue(context.Background(), heldCleanAdmissionKey{}, lease)
+		lease.release()
+		second, err := g.batch(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithTimeout(oldCtx, time.Second)
+		defer cancel()
+		done, err := g.publisher(ctx)
+		if done != nil {
+			done()
+		}
+		second()
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("released batch context bypassed a later batch: %v", err)
+		}
+	})
+}
+
+func TestMaintenanceCrossVolumeCallbackDoesNotWaitWhileHoldingAClean(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cat, first, _, _ := cleanFixture(t)
+		second := newRef(t, "second")
+		firstGate := &cat.cleaningCursor(first).admission
+		secondGate := &cat.cleaningCursor(second).admission
+		releaseFirst, err := firstGate.batch(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease := &cleanAdmissionLease{done: releaseFirst, gate: firstGate}
+		defer lease.release()
+		releaseSecond, err := secondGate.batch(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer releaseSecond()
+		ctx, cancel := context.WithTimeout(context.WithValue(context.Background(), heldCleanAdmissionKey{}, lease), time.Second)
+		defer cancel()
+		started := time.Now()
+		done, err := cat.acquirePublishers(ctx, first, second)
+		if done != nil {
+			done()
+		}
+		if !errors.Is(err, layout.ErrBusy) || time.Since(started) != 0 {
+			t.Fatalf("cross-volume callback held clean while waiting: elapsed=%v err=%v", time.Since(started), err)
+		}
+		for _, g := range []*cleanAdmission{firstGate, secondGate} {
+			g.mu.Lock()
+			pending := g.publishers
+			g.mu.Unlock()
+			if pending != 0 {
+				t.Fatalf("partial nested interest remained: %d", pending)
+			}
 		}
 	})
 }

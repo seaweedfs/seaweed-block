@@ -100,6 +100,7 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 	if err != nil {
 		return res, err
 	}
+	releaseInitialCleanAdmission(ctx)
 	page := func(kind string, shard uint64, names []string) (out layout.RemovalResult, err error) {
 		if len(names) == 0 {
 			return out, nil
@@ -135,23 +136,25 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 			if err != nil {
 				return out, err
 			}
-			defer release()
+			lease := &cleanAdmissionLease{done: release, gate: &cur.admission}
+			defer lease.release()
+			held := context.WithValue(ctx, heldCleanAdmissionKey{}, lease)
 			started := time.Now()
-			opened, err := layout.RunBeginClean(ctx, s, me, session)
+			opened, err := layout.RunBeginClean(held, s, me, session)
 			if err != nil {
 				return out, err
 			}
 			cleaner.ResetReachability()
-			prepCtx, cancel := context.WithDeadline(ctx, started.Add(cleanSessionHold))
+			prepCtx, cancel := context.WithDeadline(held, started.Add(cleanSessionHold))
 			heldCtx := layout.WithHeldCleanerBatch(prepCtx, opened, func(_ context.Context, _ layout.Head, effects func(context.Context) error) error {
 				// Only read-only preparation carries the session deadline.
 				// Never cancel an in-flight mutation at the hold timer.
-				return effects(layout.WithCleanBatchEnd(ctx, started.Add(cleanSessionHold)))
+				return effects(layout.WithCleanBatchEnd(held, started.Add(cleanSessionHold)))
 			})
 			out, err = cleaner.Page(heldCtx, kind, shard, names)
 			cancel()
 			var closeErr error
-			closed, closeErr = endCleanBatch(ctx, s, me, session)
+			closed, closeErr = endCleanBatch(held, s, me, session)
 			if closeErr != nil {
 				return layout.RemovalResult{}, errors.Join(err, closeErr)
 			}
@@ -168,7 +171,9 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 			if err != nil {
 				return err
 			}
-			defer release()
+			lease := &cleanAdmissionLease{done: release, gate: &cur.admission}
+			defer lease.release()
+			ctx = context.WithValue(ctx, heldCleanAdmissionKey{}, lease)
 			started := time.Now()
 			opened, err := layout.RunBeginClean(ctx, s, me, session)
 			if err != nil {
