@@ -24,6 +24,12 @@ while not all((root / (g + ".started")).exists() for g in os.environ["EXPECTED_G
 flags = sys.argv[2:]
 assert "-p=" + ("4" if group == "g3" else "1") in flags
 assert "-short" in flags and "-count=1" in flags and "20m" in flags
+if sys.platform == "linux":
+    wal = Path(os.environ["TMPDIR"]) / "v1.bin"
+    with wal.open("w") as descriptor:
+        assert os.readlink(f"/proc/self/fd/{descriptor.fileno()}") == str(wal), "fixture WAL descriptor not found"
+else:
+    assert Path(os.environ["TMPDIR"]) == Path(os.environ["TMPDIR"]).resolve(), "TMPDIR must identify the canonical directory"
 out.write_text(json.dumps({"Action":"pass", "Package":group}) + "\n")
 out.with_suffix(".stderr").write_text("fixture stderr")
 (root / (group + ".finished")).write_text("finished")
@@ -32,14 +38,20 @@ sys.exit(7 if os.environ.get("FAIL_GROUP") == group else 0)
 
 
 class GroupRunnerTests(unittest.TestCase):
-    def run_groups(self, fail="", empty=False):
+    def run_groups(self, fail="", empty=False, alias=False):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); plan = root / "plan"; plan.mkdir()
             for group in ("g1", "g2", "g3"):
                 (plan / (group + ".txt")).write_text("" if empty and group != "g3" else "example/" + group + "\n")
             fake = root / "fake.py"; fake.write_text(FAKE)
             env = dict(os.environ, FIXTURE_ROOT=str(root), EXPECTED_GROUPS="g3" if empty else "g1 g2 g3", FAIL_GROUP=fail)
-            result = subprocess.run([sys.executable, str(SCRIPT), str(plan), str(root / "evidence"), str(root / "tmp"), sys.executable, str(fake)], env=env, text=True, capture_output=True, timeout=20)
+            scratch = root / "tmp"
+            if alias:
+                scratch.mkdir()
+                link = root / "runner-temp"
+                link.symlink_to(scratch, target_is_directory=True)
+                scratch = link
+            result = subprocess.run([sys.executable, str(SCRIPT), str(plan), str(root / "evidence"), str(scratch), sys.executable, str(fake)], env=env, text=True, capture_output=True, timeout=20)
             self.assertEqual(result.returncode, 1 if fail else 0, result.stdout + result.stderr)
             expected = ["g3"] if empty else ["g1", "g2", "g3"]
             for group in expected:
@@ -50,6 +62,9 @@ class GroupRunnerTests(unittest.TestCase):
             self.assertCountEqual([e["Package"] for e in events], expected)
             statuses = json.loads((root / "evidence" / "unit-groups.json").read_text())
             self.assertEqual(statuses["groups"]["g2"]["status"], 7 if fail == "g2" else 0)
+
+    @unittest.skipUnless(os.name == "posix", "Linux runner temp symlink control")
+    def test_runner_temp_symlink_passes_canonical_scratch_paths(self): self.run_groups(alias=True)
 
     def test_all_groups_overlap_and_keep_separate_events(self): self.run_groups()
     def test_failure_fails_job_after_every_group_finishes(self): self.run_groups(fail="g2")
