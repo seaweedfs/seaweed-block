@@ -14,6 +14,11 @@ table. The time-bound registry separately keys individual bounds by file,
 function, bound kind and occurrence; CI scans current source locations for
 diagnostics rather than committing those locations.
 
+Git uses its built-in union merge for this table so concurrent row additions
+are retained. After a merge, sort and deduplicate the non-comment rows; the
+checker refuses unsorted or duplicate rows. Review removals explicitly: a
+union merge does not decide whether an old mapping should be removed.
+
 The reviewed map uses the neutral public module names: `SnapshotRemoval`,
 `RestoreTarget`, `HolderInterface`, `EngineAdapter`, `StopAndRestart`,
 `MoveAdmission`, `Promotion`, `ProbeRound`, `FencingRound`, `VolumeCreate`,
