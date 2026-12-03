@@ -22,6 +22,12 @@ func prepareVolumeStart(ctx context.Context, v volumeSpec, stdout, stderr io.Wri
 		fmt.Fprintln(stderr, unknownStartOwnerCost)
 		return wsExitRefusedLocally
 	}
+	// Only a positive master fact admits first launch; absence of an owner
+	// alone is also how older masters or an unreadable existing line reply.
+	if ws.GetNeverPublished() && ws.GetCurrentHolder() == nil && ws.GetLease() == nil && ws.GetRevocationAck() == nil && len(ws.GetMoves()) == 0 {
+		fmt.Fprintln(stdout, "first start: no published authority line or workspace history")
+		return 0
+	}
 	owner := startLineOwner(ws, v)
 	if owner == "" {
 		fmt.Fprintln(stderr, "sw-block volume start: volume_start_owner_unknown: the current authority holder is unknown or inconsistent; the unit was not started")

@@ -510,7 +510,8 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 		return nil, err
 	}
 	out := &control.WorkspaceStatus{}
-	if line, ok := s.host.Publisher().PublishedAuthorityLine(q.GetVolumeId()); ok {
+	line, hasLine := s.host.Publisher().PublishedAuthorityLine(q.GetVolumeId())
+	if hasLine {
 		if owner := s.host.workspaceLineOwner(line, q.GetVolumeId(), line.ReplicaID, line.Epoch); owner != "" {
 			out.CurrentHolder = &control.WorkspaceIdentity{VolumeId: q.GetVolumeId(), ReplicaId: line.ReplicaID, Epoch: line.Epoch, ServerId: owner}
 		}
@@ -524,6 +525,7 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 	}
 	state := s.host.Publisher().WorkspaceState(q.GetVolumeId())
 	if state == nil {
+		out.NeverPublished = !hasLine
 		return out, nil
 	}
 	if lease, ok := s.host.Publisher().WorkspaceLeaseReply(q.GetVolumeId()); ok {
@@ -535,6 +537,7 @@ func (s *services) QueryWorkspace(ctx context.Context, q *control.WorkspaceVolum
 	for _, r := range state.Moves {
 		out.Moves = append(out.Moves, s.grantWithLostRange(r))
 	}
+	out.NeverPublished = !hasLine && state.Lease == nil && state.Ack == nil && len(state.Moves) == 0
 	return out, nil
 }
 

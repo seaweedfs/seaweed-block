@@ -291,3 +291,48 @@ func TestVolumeStartOlderMasterWithoutCurrentHolderNeverGuesses(t *testing.T) {
 		t.Fatalf("older master: code=%d enable=%d moves=%d %s", code, h.called("enable"), f.n("MoveWorkspace"), errs)
 	}
 }
+
+// Empty older replies are not proof that no authority line has ever existed.
+func TestVolumeStartNeverPublishedRequiresPositiveMasterProof(t *testing.T) {
+	for _, proof := range []bool{false, true} {
+		t.Run(fmt.Sprintf("proof-%v", proof), func(t *testing.T) {
+			h := newFakeHost(t)
+			env := h.env(t)
+			stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+			old := releaseQuery
+			releaseQuery = func(context.Context, string, string) (*control.WorkspaceStatus, error) {
+				return &control.WorkspaceStatus{NeverPublished: proof}, nil
+			}
+			t.Cleanup(func() { releaseQuery = old })
+			code, _, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second})
+			if proof {
+				if code != 0 || h.called("enable") != 1 {
+					t.Fatalf("first launch: code=%d enable=%d %s", code, h.called("enable"), errs)
+				}
+			} else if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") {
+				t.Fatalf("unproven: code=%d enable=%d %s", code, h.called("enable"), errs)
+			}
+		})
+	}
+}
+
+func TestVolumeStartNeverPublishedCannotOverrideAuthorityHistory(t *testing.T) {
+	for name, ws := range map[string]*control.WorkspaceStatus{
+		"line":  {NeverPublished: true, CurrentHolder: &control.WorkspaceIdentity{}},
+		"lease": {NeverPublished: true, Lease: &control.WorkspaceLeaseFact{}},
+		"ack":   {NeverPublished: true, RevocationAck: &control.WorkspaceRevocationAck{}},
+		"move":  {NeverPublished: true, Moves: []*control.WorkspaceGrant{{}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newFakeHost(t)
+			env := h.env(t)
+			stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+			old := releaseQuery
+			releaseQuery = func(context.Context, string, string) (*control.WorkspaceStatus, error) { return ws, nil }
+			t.Cleanup(func() { releaseQuery = old })
+			if code, _, errs := runStart(env, h.spec(true), startOpts{Wait: time.Second}); code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "volume_start_owner_unknown") {
+				t.Fatalf("contradiction: code=%d enable=%d %s", code, h.called("enable"), errs)
+			}
+		})
+	}
+}

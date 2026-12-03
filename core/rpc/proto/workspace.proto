@@ -101,6 +101,9 @@ message WorkspaceStatus {
   // move or committed placement. A prepared binding never selects this owner.
   // Absent when the master cannot prove the current holder.
   WorkspaceIdentity current_holder = 5;
+  // Positive first-launch proof: no published line or workspace history.
+  // Missing on older masters, which cannot prove this exception.
+  bool never_published = 6;
 }
 message WorkspaceBinding {
   string volume_id = 1; string server_id = 2;

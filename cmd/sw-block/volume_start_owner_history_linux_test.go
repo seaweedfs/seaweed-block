@@ -115,3 +115,38 @@ func TestVolumeStartPreparedTargetNeverBecomesTheLineOwner(t *testing.T) {
 		})
 	}
 }
+
+// Creating a spec precedes the holder's first report and authority publication.
+func TestVolumeStartFreshSpecBeforeAnyPublishedLine(t *testing.T) {
+	mh, stop := startDeleteMaster(t, master.Config{Listen: "127.0.0.1:0", AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true, WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) { return authority.WorkspaceHead{}, nil }})
+	defer stop()
+	conn, err := grpc.NewClient(mh.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if _, err = control.NewLifecycleServiceClient(conn).CreateVolume(ctx, &control.CreateVolumeRequest{VolumeId: "vol-a", SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
+		t.Fatal(err)
+	}
+	rpc := control.NewWorkspaceServiceClient(conn)
+	ws, err := rpc.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: "vol-a"})
+	if err != nil || !ws.GetNeverPublished() || ws.GetCurrentHolder() != nil || ws.GetLease() != nil || ws.GetRevocationAck() != nil || len(ws.GetMoves()) != 0 {
+		t.Fatalf("fresh reply=%v err=%v", ws, err)
+	}
+	h := newFakeHost(t)
+	env := h.env(t)
+	volumeReleaseSetup = 10 * time.Second
+	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+	old := releaseQuery
+	releaseQuery = func(ctx context.Context, _, v string) (*control.WorkspaceStatus, error) {
+		return rpc.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: v})
+	}
+	t.Cleanup(func() { releaseQuery = old })
+	v := h.spec(true)
+	v.Master = mh.Addr()
+	if code, _, errs := runStart(env, v, startOpts{Wait: time.Second}); code != 0 || h.called("enable") != 1 {
+		t.Fatalf("fresh start: code=%d enable=%d %s", code, h.called("enable"), errs)
+	}
+}

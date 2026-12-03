@@ -1090,8 +1090,11 @@ type WorkspaceStatus struct {
 	// move or committed placement. A prepared binding never selects this owner.
 	// Absent when the master cannot prove the current holder.
 	CurrentHolder *WorkspaceIdentity `protobuf:"bytes,5,opt,name=current_holder,json=currentHolder,proto3" json:"current_holder,omitempty"`
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	// Positive first-launch proof: no published line or workspace history.
+	// Missing on older masters, which cannot prove this exception.
+	NeverPublished bool `protobuf:"varint,6,opt,name=never_published,json=neverPublished,proto3" json:"never_published,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *WorkspaceStatus) Reset() {
@@ -1157,6 +1160,13 @@ func (x *WorkspaceStatus) GetCurrentHolder() *WorkspaceIdentity {
 		return x.CurrentHolder
 	}
 	return nil
+}
+
+func (x *WorkspaceStatus) GetNeverPublished() bool {
+	if x != nil {
+		return x.NeverPublished
+	}
+	return false
 }
 
 type WorkspaceBinding struct {
@@ -1405,13 +1415,14 @@ const file_workspace_proto_rawDesc = "" +
 	"\x0fhead_time_known\x18\f \x01(\bR\rheadTimeKnown\x12\x12\n" +
 	"\x04code\x18\r \x01(\tR\x04code\x12\x1f\n" +
 	"\vreason_code\x18\x0e \x01(\tR\n" +
-	"reasonCode\"\x85\x03\n" +
+	"reasonCode\"\xae\x03\n" +
 	"\x0fWorkspaceStatus\x12A\n" +
 	"\x05lease\x18\x01 \x01(\v2+.seaweedfs.block.control.WorkspaceLeaseFactR\x05lease\x12V\n" +
 	"\x0erevocation_ack\x18\x02 \x01(\v2/.seaweedfs.block.control.WorkspaceRevocationAckR\rrevocationAck\x12=\n" +
 	"\x05moves\x18\x03 \x03(\v2'.seaweedfs.block.control.WorkspaceGrantR\x05moves\x12E\n" +
 	"\bbindings\x18\x04 \x03(\v2).seaweedfs.block.control.WorkspaceBindingR\bbindings\x12Q\n" +
-	"\x0ecurrent_holder\x18\x05 \x01(\v2*.seaweedfs.block.control.WorkspaceIdentityR\rcurrentHolder\"\xa0\x01\n" +
+	"\x0ecurrent_holder\x18\x05 \x01(\v2*.seaweedfs.block.control.WorkspaceIdentityR\rcurrentHolder\x12'\n" +
+	"\x0fnever_published\x18\x06 \x01(\bR\x0eneverPublished\"\xa0\x01\n" +
 	"\x10WorkspaceBinding\x12\x1b\n" +
 	"\tvolume_id\x18\x01 \x01(\tR\bvolumeId\x12\x1b\n" +
 	"\tserver_id\x18\x02 \x01(\tR\bserverId\x12\x1b\n" +
