@@ -16,6 +16,34 @@ expect() { # expect RC NAME
 }
 echo "plain line" >> a.txt; git commit -q -am "add a plain line"
 expect 0 "clean change" "$mb" HEAD title body
+# Shapes copied from accidentally committed model-checker output.
+for leaked in \
+  'Parsing file /home/swtest/c01-tlc-ct6/CutTime.tla' \
+  'Running breadth-first search Model-Checking with fp 9 and seed 338827297138807345 with 4 workers on 8 cores with 14288MB heap and 64MB offheap memory [pid: 401720]' \
+  '[pid: 401720]' \
+  'pid=401720' \
+  '8 cores with 14288MB heap'; do
+  echo "$leaked" >> a.txt; git commit -q -am "model output"
+  expect 1 "raw run metadata in added text" "$mb" HEAD title body
+  git reset -q --hard HEAD~1
+done
+echo '/home/swtest/c01-tlc-ct6' > body
+expect 1 "home path in description" "$mb" HEAD title body; : > body
+echo 'docs/spec/cuttime/recorded-r6/RESULT.txt' > body
+expect 1 "artifact reference in description" "$mb" HEAD title body; : > body
+echo '[pid: 401720]' > title
+expect 1 "run metadata in title" "$mb" HEAD title body; : > title
+for artifact in docs/spec/cuttime/recorded-r6/RESULT.txt docs/spec/recorded-new.txt; do
+  mkdir -p "$(dirname "$artifact")"; echo 'all checks passed' > "$artifact"
+  git add "$artifact"; git commit -q -m "add model artifact"
+  expect 1 "artifact path even with clean contents" "$mb" HEAD title body
+  artifact_base=$(git rev-parse HEAD)
+  git rm -q "$artifact"; git commit -q -m "remove model artifact"
+  expect 0 "artifact removal is allowed" "$artifact_base" HEAD title body
+  git reset -q --hard HEAD~2
+done
+echo 'Model workers execute in parallel; heap limits and PID namespaces are documented.' > body
+expect 0 "ordinary explanatory prose" "$mb" HEAD title body; : > body
 seat="clau""de06"; path="V:/sha""re/x"; nas="share/rd""ma/y"
 echo "// asked by $seat" >> a.txt; git commit -q -am "comment"
 expect 1 "seat name in an added line" "$mb" HEAD title body
