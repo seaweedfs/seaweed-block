@@ -24,7 +24,9 @@ operators most often miss:
 
 - **Matching versions.** Use one release for `blockmaster`, `blockvolume` and `sw-block` ([get the matching
   files](standalone-deployment.md#get-the-matching-files)).
-- **Upgrade order.** Upgrade `blockmaster` first, then `blockvolume` ([upgrade order](standalone-deployment.md#upgrade-order)).
+- **Upgrade order.** Upgrade the `sw-block` CLI first, then `blockmaster`, then each `blockvolume`
+  ([upgrade order](standalone-deployment.md#upgrade-order)). A CLI works with holders of its own version and of one
+  version older. The reverse is not supported: an older CLI against a newer holder can fail.
 - **Host volume lock directory.** Install the tmpfiles.d entry, or `blockvolume` exits at start with `host volume lock
   directory unavailable` ([install](operator-guide.md#install)).
 - **Status listener.** Start each `blockvolume` with `--status-addr 127.0.0.1:<port>`. Monitoring and `cluster.check`
@@ -91,8 +93,9 @@ Planned hand-over, same-host restart, recovery after a crash and delete are in [
 v1.1 keeps writing the v1.0 format, and `blockmaster` keeps v1.0's lease semantics, until the operator finalizes the
 format. The [v1.1 release notes](releases/v1.1.md#upgrade) hold the full rules.
 
-1. **Upgrade the binaries.** Upgrade `blockmaster` first, then every `blockvolume`. Until you finalize, you can go back:
-   stop the v1.1 binaries and start v1.0.x.
+1. **Upgrade the binaries.** Upgrade the `sw-block` CLI first (it works with holders of its own version and one
+   older, not the reverse), then `blockmaster`, then every `blockvolume`. Until you finalize, you can go back: stop the
+   v1.1 binaries and start v1.0.x.
 2. **Finalize** when every host that holds a volume runs v1.1:
 
    ```sh
@@ -125,8 +128,10 @@ Give **each volume process its own cgroup**, either its own `io.max` share or an
 
 - **Why per volume.** One `io.max` shared by several volume processes is one queue. One process's writeback burst
   can hold another's sync for longer than its 30 s startup window, and recovery then reports `recovery_stalled`.
-  Each volume's recovery writes bypass the page cache, so they never wait behind writeback. They still wait in their
-  cgroup's queue.
+  Only one recovery step bypasses the page cache: the WAL fence's zero writes, on Linux, for their aligned bytes,
+  where the filesystem accepts O_DIRECT. Unaligned edges go through the page cache, and so does the whole fence where
+  O_DIRECT is refused. Every other write goes through it too. Even the direct writes still wait in their cgroup's
+  queue, so the separate share is what keeps one volume from starving another.
 - **Why the master.** A volume's first lease grant, and a primary's store attestation, are written durably by
   `blockmaster` before they are answered. On a master starved of I/O, those writes outlast the holder's 2 s request,
   and the volume reports no lease and serves nothing until the master's disk serves them. At format level 1,
@@ -145,8 +150,10 @@ than raising timeouts.
   its conditions. A volume whose holder is refused by the format gate has a condition with reason `binary_too_old`,
   naming the server and the format level it reported.
 - **Holder status** (the `--status-addr` listener, loopback only). Every field is in the [status schema](status-schema.md):
-  - `GET /status/recovery-progress`: `CounterProgressAt` (last completed recovery work), `Stalled`,
-    `AwaitingAuthority`, `FenceBytes`, `ReplayRecords`.
+  - `GET /status/recovery-progress`: `CounterProgressAt` (the last completed WAL replay record or synced fence
+    slice only), `LastProgress` (the last progress of any recovery phase, including the end of an authority wait),
+    `Stalled`, `AwaitingAuthority`, `FenceBytes`, `ReplayRecords`. An unchanged `CounterProgressAt` alone does not mean
+    a stall: other phases move only `LastProgress`.
   - `GET /status/durable`: `CheckpointPersistence`, the reclaim progress (`ReclaimedBytes`, `FlusherPhase`,
     `LastExtentWrite`) and the fence counters (`FenceZeroed`, `FenceSkips`).
   - `GET /status/recovery` and `GET /status/peers` for recovery and replication.
@@ -177,14 +184,34 @@ Volume status (`/status`, heartbeats, cluster status):
 | `remote_unavailable` (retryable) | The filer or master could not be reached. | Retry once it is reachable. |
 | `remote_full` | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | Reclamation work must drain before another producer publishes. | Retry later. |
-| `outcome_unknown` | The request may or may not have taken effect. | Retry with the same request id; the answer settles it. |
+| `outcome_unknown` | The request may or may not have taken effect. | Depends on the command, below the table. |
 | `snapshot_exists`, `snapshot_not_found`, `snapshot_deleting`, `snapshot_limit` | Snapshot name or count conflicts. | Use another name, wait for the delete, or delete old snapshots. |
 | `target_exists`, `geometry_mismatch`, `not_chunk_volume`, `invalid_name` | The restore target or the name does not fit. | Correct the command. |
+
+**After an unknown outcome.**
+
+- **Commands with `--request-id`** (`ops chunk snapshot`, `snapshot-delete`, `restore`, `volume-delete`,
+  `ops workspace move` and `clean`): repeat the command with the same request id. The answer settles what happened.
+- **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
+  whether the earlier cut committed; check the volume's snapshots and its last cut in status for that.
+- **`volume stop`**: run the same `sw-block volume stop` again. The unit keeps running until a stop succeeds.
 
 Exit codes differ per command. The command's page and its `--help` state them. Most commands use **0** done, **1**
 failed, **2** usage or refused, **75** transient (retry) and **78** final (do not retry).
 
 ## 9. Known limitations
+
+As released in v1.1.0 (see the v1.1 release notes on the release branch); a later v1.1.x may lift them:
+
+- **Long manual cuts.** A manual cut whose upload runs longer than about five minutes ends `cut_aborted`. The chunks
+  it uploaded are kept: repeat the cut, which reuses them, or give it a longer `--timeout`.
+- **Stopping right after a fill.** Stopping a large volume soon after it was filled can answer that the cut's outcome
+  is unknown, with the unit left running. Run the same `sw-block volume stop` again.
+- **Cleaning near 1 TiB.** On volumes near 1 TiB, a cleaning pass may not finish.
+- **CLI first.** The manual cut API changes in v1.1.1. Use the newest `sw-block` CLI, and upgrade it first
+  (section 1).
+
+In every v1.1.x:
 
 - **Volume size** is at most 1 TiB, and start time grows with size (section 3).
 - **The first restart right after a large fill** can take seconds longer than later restarts, while the kernel writes
