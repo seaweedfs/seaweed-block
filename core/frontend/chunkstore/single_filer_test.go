@@ -14,6 +14,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/connectivity"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
@@ -584,5 +585,75 @@ func TestDialBCatalogKeepsCallerCause(t *testing.T) {
 		if cat != nil || client != nil || !errors.Is(err, want) {
 			t.Fatalf("deadline=%v cat=%v client=%v cause=%v want=%v", deadline, cat, client, err, want)
 		}
+	}
+}
+
+// Hold the actual gRPC dial in Connecting until after the configuration RPC
+// ends. No TransientFailure transition can rescue the classification.
+func TestCheckSingleFilerSlowDialOrdering(t *testing.T) {
+	old := singleFilerWait
+	singleFilerWait = 40 * time.Millisecond
+	defer func() { singleFilerWait = old }()
+	for _, mode := range []string{"internal window", "progress window", "caller cancel", "caller deadline"} {
+		t.Run(mode, func(t *testing.T) {
+			started := make(chan struct{}, 1)
+			conn, err := grpc.NewClient("passthrough:///held-dial:1", grpc.WithTransportCredentials(insecure.NewCredentials()), grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+				select {
+				case started <- struct{}{}:
+				default:
+				}
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			c := &SWFS{cfg: SWFSConfig{FilerGRPC: "held-dial:1"}, conn: conn, fc: filerpb.NewSeaweedFilerClient(conn)}
+			bound, stop := context.WithTimeout(context.Background(), 5*time.Second)
+			defer stop()
+			conn.Connect()
+			select {
+			case <-started:
+			case <-bound.Done():
+				t.Fatal("dial did not start")
+			}
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			var want error
+			if mode == "caller deadline" {
+				next, stop := context.WithTimeout(ctx, 20*time.Millisecond)
+				defer stop()
+				ctx = next
+				want = context.DeadlineExceeded
+			}
+			result := make(chan error, 1)
+			go func() { result <- c.CheckSingleFiler(ctx) }()
+			switch mode {
+			case "progress window":
+				cancel(errors.New("no progress"))
+			case "caller cancel":
+				cancel(context.Canceled)
+				want = context.Canceled
+			}
+			select {
+			case err = <-result:
+			case <-bound.Done():
+				t.Fatal("configuration call did not end")
+			}
+			if state := conn.GetState(); state != connectivity.Connecting {
+				t.Fatalf("dial state=%v, want Connecting", state)
+			}
+			if !errors.Is(err, ErrNotSingleFiler) {
+				t.Fatalf("lost census refusal: %v", err)
+			}
+			if want != nil {
+				if !errors.Is(err, want) {
+					t.Fatalf("lost caller cause %v: %v", want, err)
+				}
+			} else if status.Code(err) != codes.Unavailable {
+				t.Fatalf("internal expiry lost remote provenance: %v", err)
+			}
+		})
 	}
 }

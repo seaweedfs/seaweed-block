@@ -12,7 +12,6 @@ import (
 
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/connectivity"
 	"google.golang.org/grpc/status"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/filerpb"
@@ -51,13 +50,13 @@ func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 	// The dial is lazy and the filer may still be starting: wait for it, within the bound.
 	cfg, err := c.fc.GetFilerConfiguration(ctx, &filerpb.GetFilerConfigurationRequest{}, grpc.WaitForReady(true))
 	if err != nil {
-		// Explicit caller cancellation/deadline wins over the connection state.
-		// Internal startup expiry and a custom no-progress cause still expose
-		// the observed transport failure, rather than a synthetic RPC timeout.
+		// Explicit caller cancellation/deadline wins. If only the startup or
+		// progress window ended, this configuration RPC never answered: report
+		// the remote failure without racing a connection-state transition.
 		cause := context.Cause(caller)
 		if errors.Is(cause, context.Canceled) || errors.Is(cause, context.DeadlineExceeded) {
 			err = fmt.Errorf("%w: %v", cause, err)
-		} else if c.conn != nil && c.conn.GetState() == connectivity.TransientFailure {
+		} else if ctx.Err() != nil {
 			err = fmt.Errorf("%w: %v", status.Error(codes.Unavailable, "filer transport unavailable"), err)
 		}
 		return fmt.Errorf("%w: filer %s configuration: %w", ErrNotSingleFiler, c.cfg.FilerGRPC, err)
