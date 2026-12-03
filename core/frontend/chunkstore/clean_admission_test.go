@@ -18,10 +18,15 @@ type publisherDelayKey struct{}
 type pausedPublisherFiler struct {
 	Filer
 	paused bool
+	skip   int
 }
 
 func (f *pausedPublisherFiler) LookupEntry(ctx context.Context, dir, name string) (*filerpb.Entry, error) {
 	if ctx.Value(publisherDelayKey{}) == true && name == layout.HeadName && !f.paused {
+		if f.skip > 0 {
+			f.skip--
+			return f.Filer.LookupEntry(ctx, dir, name)
+		}
 		f.paused = true
 		select {
 		case <-ctx.Done():
@@ -238,7 +243,7 @@ func TestMaintenanceRetainPublisherPrecedesANewCleanPass(t *testing.T) {
 		if err := cat.SetRetention(ctx, ref, retain.Policy{}); err != nil {
 			t.Fatal(err)
 		}
-		cat.f = &pausedPublisherFiler{Filer: cat.f}
+		cat.f = &pausedPublisherFiler{Filer: cat.f, skip: 1}
 		remote, err := NewLayoutRemote(cat, ref, cleanHolder)
 		if err != nil {
 			t.Fatal(err)
@@ -375,6 +380,13 @@ func TestMaintenanceNestedWriterInsideInitialCleanKeepsKernelSemantics(t *testin
 			if err == nil && h.Activity != (layout.Activity{Kind: layout.ActClean, Session: session}) {
 				return fmt.Errorf("nested publisher changed activity: %+v", h.Activity)
 			}
+			g := &cat.cleaningCursor(ref).admission
+			g.mu.Lock()
+			pending := g.publishers
+			g.mu.Unlock()
+			if pending != 0 {
+				return fmt.Errorf("A3 removal nested publisher registration: %d", pending)
+			}
 			return err
 		})
 		if err != nil || time.Since(started) != 0 {
@@ -453,4 +465,101 @@ func TestMaintenanceCrossVolumeCallbackDoesNotWaitWhileHoldingAClean(t *testing.
 			}
 		}
 	})
+}
+
+func TestMaintenanceRetainPlanningDoesNotRegister(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cat, ref, _, _ := cleanFixture(t)
+		cat.f = &pausedPublisherFiler{Filer: cat.f}
+		result := make(chan error, 1)
+		go func() {
+			_, err := cat.Retain(context.WithValue(ctx, publisherDelayKey{}, true), ref, time.Now(), false)
+			result <- err
+		}()
+		synctest.Wait() // Planning is paused in its first HEAD read.
+		g := &cat.cleaningCursor(ref).admission
+		g.mu.Lock()
+		pending := g.publishers
+		g.mu.Unlock()
+		if pending != 0 {
+			t.Fatalf("planning holds publisher interest: %d", pending)
+		}
+		release, err := g.batch(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		release()
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestMaintenancePublishingStoreScopesOneConditionalWrite(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cat, ref, plain, _ := cleanFixture(t)
+		view := cat.publishingStore(ref, plain)
+		g := &cat.cleaningCursor(ref).admission
+		release, err := g.batch(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, found, err := view.ReadHead(ctx)
+		if err != nil || !found {
+			t.Fatalf("read: %v %v", found, err)
+		}
+		g.mu.Lock()
+		pending := g.publishers
+		g.mu.Unlock()
+		if pending != 0 || plain.publicationAdmission != nil {
+			t.Fatal("read or plain low-level store registered")
+		}
+		result := make(chan error, 1)
+		go func() { result <- view.UpdateHead(ctx, h.Gen, h, layout.CauseDependentRelease) }()
+		synctest.Wait()
+		g.mu.Lock()
+		pending = g.publishers
+		g.mu.Unlock()
+		if pending != 1 {
+			t.Fatalf("conditional publication did not register: %d", pending)
+		}
+		release()
+		if err := <-result; err != nil {
+			t.Fatal(err)
+		}
+		g.mu.Lock()
+		pending = g.publishers
+		g.mu.Unlock()
+		if pending != 0 {
+			t.Fatal("publication retained interest after return")
+		}
+	})
+}
+
+func TestMaintenanceRetainReleasesBetweenRetirements(t *testing.T) {
+	cat, ref, _, _ := cleanFixture(t)
+	now := time.Now()
+	snapshotWithMeta(t, cat, ref, "expired", layout.SnapshotMeta{Class: layout.ClassSemantic, CreatedNs: now.Add(-2 * time.Hour).UnixNano(), ExpiresNs: now.Add(-time.Hour).UnixNano()}, "expiration", 2)
+	if err := cat.SetRetention(context.Background(), ref, retain.Policy{}); err != nil {
+		t.Fatal(err)
+	}
+	reports := 0
+	ctx := layout.WithMaintenanceProgress(context.Background(), func(layout.MaintenancePosition) {
+		reports++
+		g := &cat.cleaningCursor(ref).admission
+		g.mu.Lock()
+		pending := g.publishers
+		g.mu.Unlock()
+		if pending != 0 {
+			t.Errorf("retirement completion retained interest across decisions: %d", pending)
+		}
+	})
+	result, err := cat.Retain(ctx, ref, now, false)
+	if err != nil || len(result.Deleted) != 2 || reports != 2 {
+		t.Fatalf("retirements: %+v reports=%d err=%v", result, reports, err)
+	}
 }

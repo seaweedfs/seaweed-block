@@ -30,11 +30,12 @@ var ErrLegacyStore = errors.New("chunkstore: legacy store format; recreate the v
 // Objects carry their immutable bytes as file chunks; metadata updates preserve
 // those chunks, and deletion delegates their reclamation to the filer.
 type LayoutStore struct {
-	headWrites *headWriteCounters
-	f          Filer
-	b          Blobs
-	root       string
-	id         layout.VolumeID
+	publicationAdmission *cleanAdmission // only catalog publishing-step views
+	headWrites           *headWriteCounters
+	f                    Filer
+	b                    Blobs
+	root                 string
+	id                   layout.VolumeID
 }
 
 func NewLayoutStore(f Filer, b Blobs, root string, id layout.VolumeID) (*LayoutStore, error) {
@@ -100,6 +101,13 @@ func DecodeLayoutHeadEntry(e *filerpb.Entry, id layout.VolumeID) (layout.Head, e
 
 func (s *LayoutStore) UpdateHead(ctx context.Context, expectedGen uint64, next layout.Head, cause layout.HeadWriteCause) error {
 	started := time.Now()
+	if s.publicationAdmission != nil {
+		done, err := s.publicationAdmission.publisher(ctx)
+		if err != nil {
+			return err
+		}
+		defer done()
+	}
 	if !cause.Known() {
 		return fmt.Errorf("chunkstore: HEAD update with cause %q, not a census row", cause)
 	}

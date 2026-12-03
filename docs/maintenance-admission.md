@@ -1,91 +1,78 @@
 # Maintenance admission boundaries
 
-This is process-local scheduling for one `BCatalog` and a full volume identity.
-It never replaces a holder check, session, conditional HEAD write, or conditional
-Mark/Delete. An independent CLI/catalog has no shared waiter and keeps
-`layout_busy` and its own command window.
+Admission is process-local scheduling for one `BCatalog` and a full volume
+identity. It never adds an activity-idle guard or replaces a holder check,
+session, conditional HEAD write, or conditional Mark/Delete. Retain and legacy
+snapshot deletion remain legal during `ActClean` in the kernel.
 
 ## Publisher entries
 
-Every entry below registers before reading/planning its publication and releases
-on all exits. Publisher interests are not exclusive writer locks: simultaneous,
-nested and duplicate-volume interests coexist; their existing HEAD CAS decides.
+A publisher is a same-catalog non-cleaner HEAD publication, including one the
+kernel permits during cleaning. Register for an acquisition or one bounded
+publication, never for the surrounding multi-step operation.
 
-| Entry | Volumes marked | Publication |
-|---|---|---|
-| `LayoutRemote.beginSessionLocked` (Begin, first upload, empty-image snapshot) | its attached volume | initial snap activity; the subsequent commit is protected by that activity |
-| `BCatalog.Retain` (non-dry-run) | retained volume | automatic snapshot retirement |
-| `BCatalog.DeleteSnapshot` | named volume | legacy/name-only snapshot deletion |
-| `BCatalog.RunSnapshotDeleteOperation` | request volume | logical delete plus intent; staging/helper calls inherit this entry |
-| `BCatalog.Restore` | source and target | source dependency and target creation |
-| `BCatalog.ReleaseTarget` | source and target | target proof/tombstone and source dependency release |
-| `BCatalog.DeleteVolume` | target, then the sources discovered from its actual roots | deleting/deleted and source dependency release |
-| `BCatalog.CleanSnapshotDeletePage` | intent volume | persisted intent cursor publication |
-| `LayoutRemote.Clean` intent loop | its volume, per consumed page | persisted intent cursor publication; no clean activity is open yet |
+| Entry | Registration lifetime |
+|---|---|
+| `LayoutRemote.beginSessionLocked` | session acquisition, after cancelling and joining its own cleaner |
+| `BCatalog.Retain` | each individual `RunRetireSnapshot`; planning and other retirements hold no interest |
+| `BCatalog.DeleteSnapshot` | one legacy delete transition |
+| `BCatalog.RunSnapshotDeleteOperation` | its publishing store registers each conditional HEAD write; receipt reads, receipt settlement, callbacks and intent staging hold no interest |
+| `BCatalog.Restore` | publishing store views register each source or target HEAD write; root copying and dependency enumeration hold no interest |
+| `BCatalog.ReleaseTarget` | each source/target conditional HEAD write |
+| `BCatalog.DeleteVolume` | each target or discovered source conditional HEAD write; object enumeration and reclamation hold no interest |
+| `BCatalog.CleanSnapshotDeletePage` | one bounded intent-page continuation |
+| `LayoutRemote.Clean` intent loop | one bounded intent-page continuation at a time, before opening clean activity |
 
-A cut first cancels/joins its own cleaner, as before, then registers before
-waiting on another batch. Waiting is bounded by the existing caller context;
-cancellation withdraws interest. No storage call runs with the admission mutex
-held. Multi-volume operations release every earlier interest if a later wait is
-cancelled. The list of release callbacks is O(V) in the already-discovered source
-volumes for volume deletion, and at most two for restore/release; it contains no
-object identities. The per-volume cursor/admission state remains O(1).
+`publishingStore` is a shallow view with shared backends and counters. Its
+`UpdateHead` acquires admission around one conditional write; it does not reread,
+retry, or change the expected generation. If cleaning moved HEAD while it waited,
+the original CAS refuses stale preparation. Plain `Store` views remain unchanged
+for low-level/authority users. Multi-volume operations never hold several
+admissions while copying or enumerating; each publication releases before the
+next one. The scheduling state per volume is O(1).
 
 ## Clean entries and transfer
 
 | Entry | Admission lifetime |
 |---|---|
-| `LayoutRemote.Clean` initial `RunBeginClean` | acquired outside the remote mutex, before opening the initial activity |
-| `BCatalog.RemoveUnreachableAll` initial `endCleanBatch` | after durable close/settlement, releases the initial lease before any per-page acquisition |
-| optimistic/fallback page in `RemoveUnreachableAll` | acquired before Begin and released after close/settlement |
+| `LayoutRemote.Clean` initial `RunBeginClean` | acquired outside the remote mutex, before initial activity |
+| `RemoveUnreachableAll` initial `endCleanBatch` | releases initial admission after durable close/settlement, before any page admission |
+| optimistic and armed page batches | before Begin until close/settlement |
 
-The initial lease release uses `sync.Once`. The remote defers the same release
-for an error or a non-catalog callback. A synchronous publisher carrying the exact live batch context registers its
-interest without waiting on itself. It still executes every original kernel
-guard: name-only deletion may preserve clean activity, while a new snap Begin
-still refuses busy. Once that lease is released its context cannot bypass a
-later batch. The private context token is scheduling provenance, not authority. A callback
-holding a clean lease does not wait on another volume's held clean: it gets
-retryable `layout_busy`, and earlier interests unwind, preventing a cross-volume
-wait cycle. Ordinary multi-volume publishers hold no clean lease and wait within
-their existing caller context.
-Holding the initial lease while asking
-for a page lease would wait on itself; the transfer control rejects that case.
-Production compatibility cleaning uses the catalog callback; arbitrary callback
-code retains its existing caller cancellation/join contract and is not a new
-promise that arbitrary code completes in five seconds.
+The initial lease uses `sync.Once`; the remote defers the same release for errors
+and non-catalog callbacks. Publisher and clean acquisition never nest. No
+storage call runs with the admission mutex held. Cancellation withdraws the
+publisher mark.
 
-## Entries outside PubWaitOne
+A3: a synchronous reference-removing call carrying this exact live batch context
+is **unregistered**, rather than waiting on itself. SnapshotRemoval monotonicity
+keeps the cached superset safe; an armed batch's held-generation check fails
+safe after such a publication. The original kernel checks remain unchanged.
+The callback is not given layout authority. A released context cannot bypass a
+later batch. A callback holding a different volume's clean lease does not wait
+on a held clean admission; it returns retryable `layout_busy`.
 
-- Fresh `CreateVolume` and startup conditional-write probes: there is no attached
-  cleaner for that new full identity. These retain exclusive-create semantics.
-- `SetRetention`, receipt/index writes and admission-target reads: they do not
-  publish HEAD. A retention dry run is read-only and marks nothing.
-- Holder claim/start, fencing and abort/rollback/stop settlement: authority or
-  recovery boundaries, not publishers that wait behind cleaning. Their existing
-  checks and conditional updates remain unchanged.
-- Direct low-level `layout.Run*`/`LayoutStore.UpdateHead` users not entering
-  through this catalog/remote: no catalog scheduling guarantee. Kernel safety
-  still applies; those interfaces do not manufacture a shared waiter.
-- Another process/catalog: no PubWaitOne guarantee; typed retryable busy and the
-  command window apply.
+## Explicit scope and liveness assumptions
 
-PubWaitOne describes independently arriving publishers. Synchronous calls
-carrying the exact live batch context execute their existing kernel transition
-inside that batch; they are not queued behind their own return. SnapshotRemoval
-and StaleClean retain their safety checks for that case.
+- A2: publisher preference is not FIFO. Cleaning liveness assumes registrations
+  do not overlap continuously. An overlapping stream can delay an armed batch;
+  no unsafe effect follows, and its maintenance window can end the pass.
+- Other processes/catalogs (offline CLI or another holder) have no shared waiter;
+  they retain typed `layout_busy` and their own command window.
+- Authority transitions (claim, fence, takeover), rollback and stop settlement
+  are outside scheduling. Stop first joins maintenance. Cleaner-owned activity
+  writes, non-publishing calls and direct low-level users are also excluded.
+- Fresh volume creation has no attached cleaner. No new exclusive-create retry
+  is introduced.
 
-These exclusions define the model projection scope for review; they are not
-permission to bypass a public publisher entry in the holder path.
+## Controls
 
-## Discriminating control
-
-`TestMaintenanceRetainPublisherPrecedesANewCleanPass` registers real Retain behind
-a held batch, then pauses it before its HEAD read. A new real remote Clean must
-not enter until retention has actually retired the expired snapshot. Its callback
-then runs the real catalog sweep, proving initial-to-page transfer completes.
-Removing Retain registration, bypassing initial admission, or retaining the
-initial lease through page admission each makes this same control fail.
-Nested/duplicate catalog publication and partial multi-volume cancellation have
-separate controls. All timing controls use virtual time; Linux/race qualification
-is separate.
+`TestMaintenanceRetainPublisherPrecedesANewCleanPass` pauses the individual
+retirement after it registers: a real new `LayoutRemote.Clean` must let it publish
+first, then transfer initial admission to real catalog page batches.
+`TestMaintenanceRetainPlanningDoesNotRegister` proves planning does not hold the
+mark. `TestMaintenancePublishingStoreScopesOneConditionalWrite` proves reads and
+plain stores remain unregistered, a conditional publication waits and registers,
+and its interest ends on return. Existing delete-during-clean and released-token
+controls preserve A3 and the original kernel semantics. These native controls do
+not claim Linux/race or scale qualification.

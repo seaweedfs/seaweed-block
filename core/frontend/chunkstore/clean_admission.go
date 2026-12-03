@@ -27,9 +27,9 @@ func (g *cleanAdmission) signal() {
 }
 
 func (g *cleanAdmission) publisher(ctx context.Context) (func(), error) {
-	// Synchronous work carrying this exact live batch lease cannot wait on
-	// itself. This bypasses scheduling only; the kernel still decides whether
-	// its HEAD transition is legal while clean activity is open.
+	// Scheduling never changes the kernel's activity guards. A3 excludes
+	// synchronous reference-removing publications from registration inside
+	// their own live batch, preserving SnapshotRemoval semantics.
 	owned, _ := ctx.Value(heldCleanAdmissionKey{}).(*cleanAdmissionLease)
 	g.mu.Lock()
 	// Do not form a cross-volume wait cycle while a callback holds a clean
@@ -37,6 +37,13 @@ func (g *cleanAdmission) publisher(ctx context.Context) (func(), error) {
 	if owned != nil && !owned.released.Load() && owned.gate != g && g.cleaning {
 		g.mu.Unlock()
 		return nil, layout.ErrBusy
+	}
+	// A3: a synchronous reference-removing callback inside this batch is
+	// unregistered. Its original kernel guards and held-generation check
+	// still apply; scheduling never grants it layout authority.
+	if owned != nil && !owned.released.Load() && owned.gate == g {
+		g.mu.Unlock()
+		return func() {}, nil
 	}
 	g.publishers++
 	g.signal()
@@ -47,7 +54,7 @@ func (g *cleanAdmission) publisher(ctx context.Context) (func(), error) {
 			done()
 			return nil, err
 		}
-		if !g.cleaning || owned != nil && owned.gate == g && !owned.released.Load() {
+		if !g.cleaning {
 			g.mu.Unlock()
 			return done, nil
 		}
@@ -132,4 +139,13 @@ func releaseInitialCleanAdmission(ctx context.Context) {
 	if a, ok := ctx.Value(initialCleanAdmissionKey{}).(*cleanAdmissionLease); ok {
 		a.release()
 	}
+}
+
+// publishingStore scopes admission to each conditional HEAD write, never the
+// surrounding enumeration, object copying, receipt settlement, or delete loop.
+// The clone shares counters/backends; the plain Store remains a low-level view.
+func (c *BCatalog) publishingStore(v VolumeRef, s *LayoutStore) *LayoutStore {
+	view := *s
+	view.publicationAdmission = &c.cleaningCursor(v).admission
+	return &view
 }

@@ -247,3 +247,5 @@ core/frontend/chunkstore/clean_intent_b.go	CleanBatch.Request
 core/frontend/chunkstore/clean_intent_b.go	CleanBatch.Publish
 core/frontend/chunkstore/layout_remote.go	CleanBatch.Begin
 core/frontend/chunkstore/clean_admission.go	CleanBatch.Close
+core/frontend/chunkstore/layout_store.go	CleanBatch.Request
+core/frontend/chunkstore/layout_store.go	CleanBatch.Publish

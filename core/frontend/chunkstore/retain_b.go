@@ -112,13 +112,6 @@ type RetainResult struct {
 // which refuses a pinned snapshot or one with dependents. The policy is
 // advisory: a change made during a pass applies from the next one.
 func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRun bool) (RetainResult, error) {
-	if !dryRun {
-		done, err := c.acquirePublishers(ctx, v)
-		if err != nil {
-			return RetainResult{}, err
-		}
-		defer done()
-	}
 	s, err := c.Store(v)
 	if err != nil {
 		return RetainResult{}, err
@@ -152,7 +145,13 @@ func (c *BCatalog) Retain(ctx context.Context, v VolumeRef, now time.Time, dryRu
 			res.Deleted = append(res.Deleted, d.Name)
 			continue
 		}
-		if _, err := layout.RunRetireSnapshot(ctx, s, d.Name, now.UnixNano()); err != nil {
+		done, err := c.acquirePublishers(ctx, v)
+		if err != nil {
+			return res, err
+		}
+		_, err = layout.RunRetireSnapshot(ctx, s, d.Name, now.UnixNano())
+		done()
+		if err != nil {
 			if errors.Is(err, layout.ErrPinned) || errors.Is(err, layout.ErrHasDependents) {
 				res.Refused = append(res.Refused, d.Name)
 				report()
