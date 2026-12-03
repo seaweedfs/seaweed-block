@@ -96,11 +96,21 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 			var protocol struct {
 				Version json.RawMessage `json:"apiVersion"`
 			}
-			if json.Unmarshal(raw, &protocol) == nil && len(protocol.Version) > 0 {
-				var version string
-				if json.Unmarshal(protocol.Version, &version) != nil || version != chunkstore.CutAPIVersion {
-					return unknown("unsupported or invalid cut API version")
-				}
+			protocolErr := json.Unmarshal(raw, &protocol)
+			versionText := strings.TrimSpace(string(protocol.Version))
+			if versionText == "" {
+				versionText = "missing"
+			}
+			var version int
+			supported := protocolErr == nil && versionText != "null" && json.Unmarshal(protocol.Version, &version) == nil && version >= max(0, chunkstore.CutAPIVersion-1) && version <= chunkstore.CutAPIVersion
+			// Only an initial, unversioned synchronous 200 can be a v1.0 answer.
+			// A polling answer must always identify its response protocol.
+			legacy := protocolErr == nil && len(protocol.Version) == 0 && id == "" && resp.StatusCode == http.StatusOK
+			unsupported := func() int {
+				return chunkFail("cut", stdout, stderr, chunkExitFailed, "unsupported_api_version", fmt.Sprintf("server cut API version %s is unsupported by CLI version %d (supports %d and %d); cut outcome not established", versionText, chunkstore.CutAPIVersion, chunkstore.CutAPIVersion, max(0, chunkstore.CutAPIVersion-1)), false)
+			}
+			if !supported && !legacy {
+				return unsupported()
 			}
 			if resp.StatusCode == http.StatusOK {
 				var result struct {
@@ -109,13 +119,16 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 					CutLSN   *uint64 `json:"cutLSN"`
 					HeadGen  *uint64 `json:"headGen"`
 				}
-				if json.Unmarshal(raw, &result) == nil && (id == "" || result.CutID == id) && result.VolumeID == body["volumeID"] && result.CutLSN != nil && result.HeadGen != nil {
+				if json.Unmarshal(raw, &result) == nil && (id == "" || result.CutID == id) && result.VolumeID == body["volumeID"] && result.CutLSN != nil && result.HeadGen != nil && (!legacy || result.CutID == "") {
 					if err := writeAll(stdout, raw); err != nil {
 						fmt.Fprintf(stderr, "sw-block ops chunk cut: write the result: %v\n", err)
 						return chunkExitFailed
 					}
 					return 0
 				}
+			}
+			if legacy {
+				return unsupported()
 			}
 			var answer struct {
 				Code      string `json:"code"`

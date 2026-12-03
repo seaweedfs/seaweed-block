@@ -84,7 +84,7 @@ func TestOpsChunk_HTTPCommandsSendSpecRequests(t *testing.T) {
 }
 
 func TestOpsChunk_HTTPFailureIsTyped(t *testing.T) {
-	srv, _ := chunkServer(t, 409, `{"code":"not_primary","message":"volume v1 is not a healthy primary here","retryable":false}`)
+	srv, _ := chunkServer(t, 409, `{"apiVersion":1,"code":"not_primary","message":"volume v1 is not a healthy primary here","retryable":false}`)
 	code, out, errs := runChunk("cut", "--volume", "v1", "--status-addr", srv.URL)
 	if e := chunkErrorOut(t, out); code != chunkExitFailed || e.Code != "not_primary" || e.Message != "volume v1 is not a healthy primary here" || e.Retryable ||
 		!strings.Contains(errs, "not_primary: volume v1 is not a healthy primary here") {

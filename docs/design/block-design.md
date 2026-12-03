@@ -453,12 +453,17 @@ window; observation adds five seconds of slack. `--deadline` is an optional
 absolute RFC3339 timestamp. A stalled terminal answer exits 1; unanswered or
 unchanging observation expires as `outcome_unknown`, exit 3. An unknown ID
 after holder restart also exits unknown. Immediate admission `cut_busy` exits
-4 (retryable); it never re-POSTs the CLI's own cut. Replies use JSON HTTP. Every v1.1 cut-route answer includes `apiVersion: "v1.1"`; the version identifies the response protocol, without an opt-in or persisted-format change. An unsupported response version leaves the outcome unknown.
+4 (retryable); it never re-POSTs the CLI's own cut. Replies use JSON HTTP. Every cut-route answer includes integer `apiVersion: 1`; clients send no version field. A CLI supports N and N-1. Only a valid unversioned initial synchronous 200 uses the v1.0 fallback; other missing, malformed or unsupported versions return typed `unsupported_api_version` naming both versions, without another POST or a claim about the cut outcome. This changes neither persisted format nor the cut lifecycle.
 
 ```mermaid
 stateDiagram-v2
     [*] --> Admission: POST once
     Admission --> Polling: in_progress with cut ID
+    note right of Polling
+      Response version N/N-1 required.
+      Other versions refuse locally,
+      without claiming a cut outcome.
+    end note
     Admission --> Busy: capture lock held or four handles retained
     Polling --> Polling: same ID, sequence rise / renew Wc
     Polling --> Polling: same sequence or unanswered / do not renew

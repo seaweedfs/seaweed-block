@@ -488,9 +488,9 @@ func TestManualCutAPIVersionCoversEveryCutAnswer(t *testing.T) {
 		check := func(w *httptest.ResponseRecorder, status int) {
 			t.Helper()
 			var reply struct {
-				Version string `json:"apiVersion"`
+				Version int `json:"apiVersion"`
 			}
-			if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil || w.Code != status || reply.Version != "v1.1" {
+			if err := json.Unmarshal(w.Body.Bytes(), &reply); err != nil || w.Code != status || reply.Version != 1 {
 				t.Fatalf("HTTP=%d body=%s err=%v", w.Code, w.Body.String(), err)
 			}
 		}
@@ -504,6 +504,7 @@ func TestManualCutAPIVersionCoversEveryCutAnswer(t *testing.T) {
 		}
 		check(serve(t, server, http.MethodGet, "/chunk/cut?volumeID=v1&cutID=missing", "", ""), http.StatusNotFound)
 		check(serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","observe":true}`, ""), http.StatusBadRequest)
+		check(serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","apiVersion":1}`, ""), http.StatusBadRequest)
 		for i := 0; i < 3; i++ {
 			check(awaitManualCutAnswer(t, server, serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")), http.StatusOK)
 		}

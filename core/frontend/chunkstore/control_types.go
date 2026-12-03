@@ -15,8 +15,9 @@ import (
 // its final write (spec §2.3).
 const DefaultOpDeadline = 5 * time.Minute
 
-// CutAPIVersion is the response protocol of the v1.1 manual cut endpoints.
-const CutAPIVersion = "v1.1"
+// CutAPIVersion is the integer response protocol of the manual cut endpoints.
+// Clients accept this version and its predecessor; requests carry no version.
+const CutAPIVersion = 1
 
 // ErrNotAdmitted marks a delete admission error that is a definite refusal
 // (nothing was recorded). Any other admission error leaves the outcome

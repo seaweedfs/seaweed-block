@@ -104,7 +104,7 @@ const (
 	detachAborted = `{"code":"detach_aborted","message":"durable: detach aborted; the volume keeps serving on this host","retryable":true}`
 	detachFenced  = `{"code":"fenced","message":"HEAD belongs to a newer epoch or another holder","retryable":false}`
 	sealed        = `{"volumeID":"v1","cutLSN":9,"headGen":5,"headEpoch":1,"lastWrittenLSN":9}`
-	cutUnknown    = `{"code":"outcome_unknown","message":"storage: chunk HEAD CAS outcome unknown","retryable":true}`
+	cutUnknown    = `{"apiVersion":1,"code":"outcome_unknown","message":"storage: chunk HEAD CAS outcome unknown","retryable":true}`
 )
 
 // The request loop: a snapshot whose work outlasts one request finishes across requests, every request carrying
