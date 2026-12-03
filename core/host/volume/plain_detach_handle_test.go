@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/frontend/durable"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
@@ -209,4 +210,110 @@ func TestAnObservedPlainDetachIsPolledOnTheCutStatusRoute(t *testing.T) {
 		w := serve(t, s, http.MethodGet, "/chunk/cut?volumeID=v1&cutID="+a.CutID, "", "")
 		return w.Code == http.StatusOK && json.Unmarshal(w.Body.Bytes(), &a) == nil && a.CutLSN == 21
 	})
+}
+
+// scriptedDetachProvider answers each plain detach from its script, in order,
+// repeating the last answer.
+type scriptedDetachProvider struct {
+	handleCutProvider
+	mu        sync.Mutex
+	script    []error
+	calls     int
+	readBacks bool // each unknown answer follows a completed read-back
+}
+
+func (p *scriptedDetachProvider) DetachReadBacks(string) uint64 {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !p.readBacks {
+		return 0
+	}
+	return uint64(p.calls)
+}
+
+func (p *scriptedDetachProvider) DetachVolumePlain(ctx context.Context, volumeID string) (storage.ChunkCutResult, uint64, error) {
+	p.mu.Lock()
+	i := min(p.calls, len(p.script)-1)
+	p.calls++
+	err := p.script[i]
+	p.mu.Unlock()
+	if err != nil {
+		return storage.ChunkCutResult{}, 0, err
+	}
+	return storage.ChunkCutResult{H: 33}, 33, nil
+}
+
+// A stop whose publish answer was lost (outcome unknown) is settled by the
+// holder on the same handle: the detach runs again (its seal replay) and the
+// handle ends with that definite outcome; no second handle.
+func TestAStopWithALostPublishAnswerSettlesOnTheSameHandle(t *testing.T) {
+	p := &scriptedDetachProvider{script: []error{durable.ErrDetachOutcomeUnknown, nil}}
+	c := NewChunkControl(p, nil, chunkstore.VolumeRef{}).(*chunkControl)
+	defer c.closeSnapshotOperations(context.Background())
+	h, err := c.startPlainDetach("v1", time.Minute, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-h.done
+	p.mu.Lock()
+	calls := p.calls
+	p.mu.Unlock()
+	if h.err != nil || h.detach.CutLSN != 33 || calls != 2 {
+		t.Fatalf("a stop with a lost publish answer: %+v %v after %d run(s), want settled to its outcome on the second", h.detach, h.err, calls)
+	}
+	c.opMu.Lock()
+	n := c.handlesOfKindLocked(handleKindDetach)
+	c.opMu.Unlock()
+	if n != 1 {
+		t.Fatalf("detach handles: %d, want the one handle", n)
+	}
+}
+
+// A settlement that makes no progress for the window ends the handle with
+// outcome_unknown, typed (not cut_stalled).
+func TestAStopWhoseSettlementMakesNoProgressEndsTypedUnknown(t *testing.T) {
+	p := &scriptedDetachProvider{script: []error{durable.ErrDetachOutcomeUnknown}}
+	c := NewChunkControl(p, nil, chunkstore.VolumeRef{}).(*chunkControl)
+	defer c.closeSnapshotOperations(context.Background())
+	h, err := c.startPlainDetach("v1", 80*time.Millisecond, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the unsettled stop never ended")
+	}
+	if _, code, _ := chunkErrorCode(h.err); code != chunkstore.CodeOutcomeUnknown {
+		t.Fatalf("an unsettled stop: %v (code %q), want %s", h.err, code, chunkstore.CodeOutcomeUnknown)
+	}
+}
+
+// A settlement whose read-backs complete (each finds the stop not published,
+// and the retried publish's answer is lost again) outlives the window: each
+// completed read-back is one step, renewing the window and raising the
+// handle's sequence, until the outcome is decided (CutTime r8b Settle).
+func TestAStopWhoseSettlementReadBacksCompleteOutlivesItsWindow(t *testing.T) {
+	unknown := durable.ErrDetachOutcomeUnknown
+	p := &scriptedDetachProvider{script: []error{unknown, unknown, unknown, unknown, unknown, unknown, unknown, unknown, nil}, readBacks: true}
+	c := NewChunkControl(p, nil, chunkstore.VolumeRef{}).(*chunkControl)
+	defer c.closeSnapshotOperations(context.Background())
+	const window = 80 * time.Millisecond
+	start := time.Now()
+	h, err := c.startPlainDetach("v1", window, time.Time{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-h.done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the settling stop never ended")
+	}
+	elapsed := time.Since(start)
+	if h.err != nil || h.detach.CutLSN != 33 || elapsed <= window {
+		t.Fatalf("a settlement with completed read-backs: %+v %v after %s, want decided past the %s window", h.detach, h.err, elapsed, window)
+	}
+	if seq := storage.CutProgressSequence(h.ctx); seq < 8 {
+		t.Fatalf("handle sequence %d after 8 completed read-backs, want each to raise it", seq)
+	}
 }

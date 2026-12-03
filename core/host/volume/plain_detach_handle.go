@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
@@ -79,16 +80,30 @@ func (c *chunkControl) startPlainDetach(volume string, window time.Duration, dea
 			p.PreemptScheduledCapture(volume)
 		}
 	}
+	// Link to a running blocker at admission, so every step it completes
+	// after this admission renews the stop; mirrorBlockingCut links later
+	// only if the blocker's context is not set yet.
+	unlink, linked := func() {}, false
+	if blocker != nil {
+		c.opMu.Lock()
+		bctx := blocker.ctx
+		c.opMu.Unlock()
+		if bctx != nil {
+			unlink, linked = storage.LinkCutProgress(ctx, bctx), true
+		}
+	}
 	mirrored := make(chan struct{})
 	go func() {
 		defer close(mirrored)
 		if blocker != nil {
-			c.mirrorBlockingCut(ctx, blocker)
+			c.mirrorBlockingCut(ctx, blocker, unlink, linked)
 		}
 	}()
 	go func() {
-		res, err := c.DetachPlain(ctx, volume)
-		err = storage.CutWindowError(ctx, err)
+		res, err := c.settlePlainDetach(ctx, volume, window)
+		if !detachOutcomeUnknown(err) {
+			err = storage.CutWindowError(ctx, err)
+		}
 		stopWindow()
 		stopDeadline()
 		<-mirrored
@@ -102,17 +117,71 @@ func (c *chunkControl) startPlainDetach(volume string, window time.Duration, dea
 	return h, nil
 }
 
+// detachReadBacker is the provider's count of completed settlement
+// read-backs of a volume's unknown stop outcome.
+type detachReadBacker interface {
+	DetachReadBacks(volumeID string) uint64
+}
+
+// settlePlainDetach runs the plain detach and, while its outcome is unknown
+// (a lost publish answer), settles it on the same handle by running it
+// again: the provider's seal replay or read-back, inside the detach's
+// no-progress window (CutTime r8b Settle/SettleStall). Each read-back the
+// provider completes is reported as one completed step, which both renews
+// the window and raises the handle's sequence; a read-back that does not
+// complete reports nothing. It answers outcome_unknown, typed, only when
+// that settlement makes no progress for the window.
+func (c *chunkControl) settlePlainDetach(ctx context.Context, volume string, window time.Duration) (ChunkDetachResponse, error) {
+	rb, _ := c.p.(detachReadBacker)
+	readBacks := func() uint64 {
+		if rb == nil {
+			return 0
+		}
+		return rb.DetachReadBacks(volume)
+	}
+	seen := readBacks()
+	backoff, ceiling := 50*time.Millisecond, min(time.Second, max(window/4, 10*time.Millisecond))
+	for {
+		res, err := c.DetachPlain(ctx, volume)
+		if !detachOutcomeUnknown(err) {
+			return res, err
+		}
+		if n := readBacks(); n > seen {
+			seen = n
+			storage.MirrorCutStep(ctx)
+		}
+		select {
+		case <-ctx.Done():
+			return res, err
+		case <-time.After(min(backoff, ceiling)):
+		}
+		if n := readBacks(); n > seen {
+			seen = n
+			storage.MirrorCutStep(ctx)
+		}
+		backoff = min(2*backoff, ceiling)
+	}
+}
+
+// detachOutcomeUnknown reports whether err leaves a detach's outcome unknown.
+func detachOutcomeUnknown(err error) bool {
+	if err == nil {
+		return false
+	}
+	_, code, _ := chunkErrorCode(err)
+	return code == chunkstore.CodeOutcomeUnknown
+}
+
 // mirrorBlockingCut links the detach's window to the manual cut it is
 // queued behind (the capture owner): each step that cut completes from now
 // on also renews the detach and raises its sequence; steps before the link
 // are not credited. At that cut's end, whichever outcome, the link is
 // removed and the end counts as one step. The detach's own cancellation
 // removes it too.
-func (c *chunkControl) mirrorBlockingCut(ctx context.Context, blocker *manualCutHandle) {
+func (c *chunkControl) mirrorBlockingCut(ctx context.Context, blocker *manualCutHandle, unlink func(), linked bool) {
 	tick := time.NewTicker(mirrorPoll)
 	defer tick.Stop()
-	unlink := func() {}
-	for linked := false; ; {
+	for {
 		if !linked {
 			c.opMu.Lock()
 			bctx := blocker.ctx

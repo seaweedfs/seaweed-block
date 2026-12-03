@@ -2024,6 +2024,9 @@ func (p *DurableProvider) retryUnknownDetach(volumeID string, h *volHandle, laye
 				how, _, err = layer.SettleDetach(ctx)
 			}
 			cancel()
+			if err == nil {
+				h.readBacks.Add(1)
+			}
 			switch {
 			case err == nil && how == storage.DetachApplied:
 				log.Printf("durable: unknown stop of volume=%s resolved: detached", volumeID)

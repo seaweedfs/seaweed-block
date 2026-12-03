@@ -14,3 +14,17 @@ func (p *DurableProvider) PreemptScheduledCapture(volumeID string) bool {
 	}
 	return storage.PreemptScheduledCapture(layer)
 }
+
+// DetachReadBacks reports how many read-backs the settlement of volumeID's
+// unknown stop outcome has completed (CutTime r8b Settle). A plain detach
+// waiting on that settlement reports each new one as a completed step, so
+// one report both renews its window and raises its sequence.
+func (p *DurableProvider) DetachReadBacks(volumeID string) uint64 {
+	p.mu.Lock()
+	h, ok := p.volumes[volumeID]
+	p.mu.Unlock()
+	if !ok {
+		return 0
+	}
+	return h.readBacks.Load()
+}
