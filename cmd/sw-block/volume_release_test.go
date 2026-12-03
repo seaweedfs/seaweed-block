@@ -53,6 +53,7 @@ func newFakeLeaseMaster(t *testing.T) *fakeLeaseMaster {
 			return &control.WorkspaceStatus{}, nil
 		}
 		ws := &control.WorkspaceStatus{Lease: &control.WorkspaceLeaseFact{VolumeId: volume, ReplicaId: m.replica, Epoch: m.epoch, ValidForNs: m.validNs, Revoking: m.revoking}}
+		ws.Bindings = []*control.WorkspaceBinding{{VolumeId: volume, ServerId: "s7", DataAddr: "10.0.0.7:9201", CtrlAddr: "10.0.0.7:9202"}}
 		if m.acked {
 			// The master's own projection of the ACK its holder recorded
 			// (AckWorkspaceRevoked keeps Holder as "<server>/<replica>").

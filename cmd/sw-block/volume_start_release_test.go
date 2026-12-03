@@ -68,8 +68,8 @@ func TestVolumeStopThenStartMovesBeforeEnablingTheUnit(t *testing.T) {
 }
 
 // The master issued the move but its answer was lost. The next query has
-// no ACK: its stored move, not a new request id, recovers the same grant.
-func TestVolumeStartLostMoveAnswerReplaysTheSameMove(t *testing.T) {
+// no ACK: its stored move proves the grant without sending another move.
+func TestVolumeStartLostMoveAnswerUsesTheVisibleGrant(t *testing.T) {
 	h := newFakeHost(t)
 	env := h.env(t)
 	stubResolve(t, "00112233445566778899aabbccddeeff", nil)
@@ -110,8 +110,8 @@ func TestVolumeStartLostMoveAnswerReplaysTheSameMove(t *testing.T) {
 	if code, out, errs := runStart(env, v, startOpts{Wait: time.Second}); code != 0 {
 		t.Fatalf("rerun=%d %s %s", code, out, errs)
 	}
-	if f.n("MoveWorkspace") != 2 || len(f.moves) != 2 || f.moves[0].GetRequestId() != f.moves[1].GetRequestId() {
-		t.Fatalf("lost answer was not replayed: %v", f.moves)
+	if f.n("MoveWorkspace") != 1 || len(f.moves) != 1 {
+		t.Fatalf("visible grant caused another move: %v", f.moves)
 	}
 	h.lease.mu.Lock()
 	epoch := h.lease.epoch
@@ -141,6 +141,70 @@ func TestVolumeStartRevokedWithoutReleaseRefusesBeforeTheUnit(t *testing.T) {
 			want := "sw-block ops workspace force-move --master 10.0.0.1:9180 --volume vol-a --target-host s7 --target-data 10.0.0.7:9201 --target-ctrl 10.0.0.7:9202 --request-id volume-start-force:vol-a@3 --confirm-forced vol-a@3"
 			if code != 2 || enables != 0 || !strings.Contains(errs, "volume_start_revoked_without_release") || !strings.Contains(errs, want) || !strings.Contains(errs, "may lose writes after the last published HEAD") {
 				t.Fatalf("start=%d enables=%d %s", code, enables, errs)
+			}
+		})
+	}
+}
+
+func TestVolumeStartBindingMustBePreparedByAnAdmin(t *testing.T) {
+	for _, retired := range []bool{false, true} {
+		t.Run(fmt.Sprint(retired), func(t *testing.T) {
+			h := newFakeHost(t)
+			env := h.env(t)
+			stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+			h.lease.set(func(m *fakeLeaseMaster) { m.acked, m.revoking = true, true })
+			f := &fakeWorkspace{move: func(q *control.WorkspaceMove) (*control.WorkspaceGrant, error) {
+				g := cleanGrant(q)
+				g.OldHost = "s7"
+				return g, nil
+			}}
+			addr, _ := startFakeWorkspace(t, f)
+			v := h.spec(true)
+			v.Master = addr
+			old := releaseQuery
+			releaseQuery = func(ctx context.Context, a, b string) (*control.WorkspaceStatus, error) {
+				ws, e := old(ctx, a, b)
+				ws.Bindings = []*control.WorkspaceBinding{{VolumeId: v.VolumeID, ServerId: v.ServerID, DataAddr: v.DataAddr, CtrlAddr: v.CtrlAddr, Retired: retired}}
+				return ws, e
+			}
+			t.Cleanup(func() { releaseQuery = old })
+			code, _, errs := runStart(env, v, startOpts{Wait: time.Second})
+			if f.n("RegisterWorkspaceBinding") != 0 {
+				t.Fatal("start attempted admin binding registration")
+			}
+			if retired {
+				if code != 2 || h.called("enable") != 0 || f.n("MoveWorkspace") != 0 || !strings.Contains(errs, "volume_start_binding_requires_admin") || !strings.Contains(errs, "RegisterWorkspaceBinding") || !strings.Contains(errs, `"volume_id":"vol-a"`) || !strings.Contains(errs, `"server_id":"s7"`) || !strings.Contains(errs, "-import-path core/rpc/proto -proto workspace.proto") {
+					t.Fatalf("retired: code=%d %s", code, errs)
+				}
+			} else if code != 0 {
+				t.Fatalf("prepared: code=%d %s", code, errs)
+			}
+		})
+	}
+}
+
+func TestVolumeStartMovedAwayNeverPrintsAForceCommand(t *testing.T) {
+	for _, fromMove := range []bool{false, true} {
+		t.Run(fmt.Sprint(fromMove), func(t *testing.T) {
+			h := newFakeHost(t)
+			env := h.env(t)
+			stubResolve(t, "00112233445566778899aabbccddeeff", nil)
+			h.lease.set(func(m *fakeLeaseMaster) { m.revoking = true; m.acked = false })
+			old := releaseQuery
+			releaseQuery = func(ctx context.Context, a, b string) (*control.WorkspaceStatus, error) {
+				ws, e := old(ctx, a, b)
+				ws.Bindings = []*control.WorkspaceBinding{{VolumeId: "vol-a", ServerId: "host-b"}}
+				if fromMove {
+					ws.Bindings = append(ws.Bindings, &control.WorkspaceBinding{VolumeId: "vol-a", ServerId: "s7"})
+					ws.Moves = []*control.WorkspaceGrant{{VolumeId: "vol-a", NewReplicaId: "r3", NewEpoch: 3, OldEpoch: 2, Issued: true, NewHost: "host-b"}}
+				}
+				return ws, e
+			}
+			t.Cleanup(func() { releaseQuery = old })
+			v := h.spec(true)
+			code, _, errs := runStart(env, v, startOpts{Wait: time.Second})
+			if code != 2 || h.called("enable") != 0 || !strings.Contains(errs, "served by host-b") || strings.Contains(errs, "force-move") {
+				t.Fatalf("code=%d enable=%d %s", code, h.called("enable"), errs)
 			}
 		})
 	}

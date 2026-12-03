@@ -2,11 +2,11 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
-	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"github.com/seaweedfs/seaweed-block/core/rpc/wsclient"
 )
 
@@ -22,8 +22,17 @@ func prepareVolumeStart(ctx context.Context, v volumeSpec, stdout, stderr io.Wri
 	}
 	released, _ := leaseVerdict(ws, v.VolumeID, v.ReplicaID, v.ServerID, 0)
 	epoch := ws.GetLease().GetEpoch()
+	owner := startLineOwner(ws, v)
+	if owner != "" && owner != v.ServerID {
+		fmt.Fprintf(stderr, "sw-block volume start: volume_start_served_elsewhere: served by %s; the unit was not started\n", owner)
+		return wsExitRefusedLocally
+	}
 	if !released.Released {
 		if ws.GetLease().GetRevoking() {
+			if owner == "" {
+				fmt.Fprintln(stderr, "sw-block volume start: volume_start_owner_unknown: cannot prove this host owns the revoked line; the unit was not started")
+				return wsExitRefusedLocally
+			}
 			fmt.Fprintf(stderr, "sw-block volume start: volume_start_revoked_without_release: %s@%d has no recorded clean release for %s; the unit was not started\n", v.ReplicaID, epoch, v.ServerID)
 			fmt.Fprintln(stderr, "An explicit forced move may lose writes after the last published HEAD. It moves authority only; then rerun volume start:")
 			fmt.Fprintln(stderr, shellCommand("sw-block", "ops", "workspace", "force-move", "--master", v.Master, "--volume", v.VolumeID,
@@ -31,26 +40,22 @@ func prepareVolumeStart(ctx context.Context, v volumeSpec, stdout, stderr io.Wri
 				"--request-id", fmt.Sprintf("volume-start-force:%s@%d", v.VolumeID, epoch), "--confirm-forced", fmt.Sprintf("%s@%d", v.VolumeID, epoch)))
 			return wsExitRefusedLocally
 		}
-		epoch = 0
-		for _, g := range ws.GetMoves() {
-			if g.GetIssued() && g.GetKind() == "clean" && g.GetVolumeId() == v.VolumeID &&
-				g.GetOldHost() == v.ServerID && g.GetNewHost() == v.ServerID &&
-				g.GetOldReplicaId() == v.ReplicaID && g.GetNewReplicaId() == v.ReplicaID &&
-				g.GetNewEpoch() == ws.GetLease().GetEpoch() && g.GetNewEpoch() == g.GetOldEpoch()+1 &&
-				g.GetRequestId() == volumeStartMoveID(v.VolumeID, g.GetOldEpoch()) {
-				epoch = g.GetOldEpoch()
-				break
-			}
-		}
-		if epoch == 0 {
-			return 0
+		// QueryWorkspace already proves the current issued move. Starting does
+		// not resend it (which would read HEAD again) or mint another epoch.
+		return 0
+	}
+	prepared := false
+	for _, b := range ws.GetBindings() {
+		if b.GetVolumeId() == v.VolumeID && b.GetServerId() == v.ServerID && !b.GetRetired() && b.GetDataAddr() == v.DataAddr && b.GetCtrlAddr() == v.CtrlAddr {
+			prepared = true
+			break
 		}
 	}
-	if released.Released {
-		if err := reprepareStartBinding(setup, v); err != nil {
-			fmt.Fprintf(stderr, "sw-block volume start: volume_start_binding_not_confirmed: %v; the unit was not started; rerun the same volume start\n", err)
-			return 1
-		}
+	if !prepared {
+		payload, _ := json.Marshal(map[string]string{"volume_id": v.VolumeID, "server_id": v.ServerID, "data_addr": v.DataAddr, "ctrl_addr": v.CtrlAddr})
+		fmt.Fprintln(stderr, "sw-block volume start: volume_start_binding_requires_admin: matching live binding is not prepared; the unit was not started. An administrator must run from the source checkout with admin TLS credentials, then start again:")
+		fmt.Fprintln(stderr, `grpcurl -cacert "$SW_BLOCK_TLS_CA" -cert "$SW_BLOCK_TLS_CERT" -key "$SW_BLOCK_TLS_KEY" -import-path core/rpc/proto -proto workspace.proto `+shellCommand("-d", string(payload), v.Master, "seaweedfs.block.control.WorkspaceService/RegisterWorkspaceBinding"))
+		return wsExitRefusedLocally
 	}
 	q := &control.WorkspaceMove{RequestId: volumeStartMoveID(v.VolumeID, epoch),
 		VolumeId: v.VolumeID, ExpectedReplicaId: v.ReplicaID, ExpectedEpoch: epoch,
@@ -79,21 +84,24 @@ func volumeStartMoveID(volume string, epoch uint64) string {
 	return fmt.Sprintf("volume-start:%s@%d", volume, epoch)
 }
 
-// ACK retirement is per epoch. Re-prepare the same host's endpoints before
-// its clean move; a replay of an already-issued move does not re-prepare.
-func reprepareStartBinding(ctx context.Context, v volumeSpec) error {
-	conn, err := link.DialMasterFromEnv(v.Master)
-	if err != nil {
-		return err
+// Issued moves identify the current line owner even when a v1 move keeps
+// the replica id. With no move for this epoch, a unique registered binding
+// identifies the host; ambiguous membership never authorizes force advice.
+func startLineOwner(ws *control.WorkspaceStatus, v volumeSpec) string {
+	for _, g := range ws.GetMoves() {
+		if g.GetIssued() && g.GetVolumeId() == v.VolumeID && g.GetNewEpoch() == ws.GetLease().GetEpoch() && g.GetNewReplicaId() == ws.GetLease().GetReplicaId() {
+			return g.GetNewHost()
+		}
 	}
-	defer conn.Close()
-	b, err := control.NewWorkspaceServiceClient(conn).RegisterWorkspaceBinding(ctx, &control.WorkspaceBinding{
-		VolumeId: v.VolumeID, ServerId: v.ServerID, DataAddr: v.DataAddr, CtrlAddr: v.CtrlAddr})
-	if err != nil {
-		return err
+	owner := ""
+	for _, b := range ws.GetBindings() {
+		if b.GetVolumeId() != v.VolumeID || b.GetServerId() == "" {
+			continue
+		}
+		if owner != "" && owner != b.GetServerId() {
+			return ""
+		}
+		owner = b.GetServerId()
 	}
-	if b.GetVolumeId() != v.VolumeID || b.GetServerId() != v.ServerID || b.GetDataAddr() != v.DataAddr || b.GetCtrlAddr() != v.CtrlAddr || b.GetRetired() {
-		return fmt.Errorf("binding answer does not match the requested live target")
-	}
-	return nil
+	return owner
 }

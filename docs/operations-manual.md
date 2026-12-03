@@ -337,7 +337,7 @@ first`). Otherwise it:
 2. stops the unit;
 3. ends with `recovery point in the object store: the cut at <time>` (exit 0).
 
-After a clean lease release, a direct unit restart cannot reuse the old epoch (exit 79). Run `sudo /usr/local/bin/sw-block volume start v1 ...` with the same flags: it re-prepares the host binding and obtains epoch+1 through a clean move first. A lost-answer rerun replays the same move. If revocation was not acknowledged, start refuses with exit 2 and prints an explicit force-move command and its possible data loss; it never forces automatically. Without revocation, start uses the existing line.
+After a clean lease release, a direct unit restart cannot reuse the old epoch (exit 79). Run `sudo /usr/local/bin/sw-block volume start v1 ...` with the same flags: it uses an administrator-prepared live binding and obtains epoch+1 through a clean move first. A lost-answer rerun starts directly once the issued grant is visible, without resending the move. If revocation was not acknowledged, start refuses with exit 2 and prints an explicit force-move command and its possible data loss; it never forces automatically. Without revocation, start uses the existing line.
 
 Running the stop again on a stopped volume answers `not running (inactive): nothing to cut or stop` (exit 0). When
 you know no guest uses the volume (for example, a killed VM), add `--force`.
