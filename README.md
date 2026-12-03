@@ -15,7 +15,7 @@ snapshot a day), not a guaranteed bound; `--chunk-capture-interval` (5 minutes o
   <img src="docs/assets/seaweed-block-hero.svg" alt="Seaweed Block. Write path: an agent sandbox or microVM writes over NVMe/TCP or iSCSI to blockvolume, which completes the write and fsync on its local WAL and acknowledges; a write does not wait on SeaweedFS, except that a restored volume fetches each chunk from its snapshot once, on its first read or write. Background path: a cut (by default one scheduled snapshot a day; periodic cuts are optional) uploads only the changed 4 MiB chunks to your SeaweedFS, then updates the HEAD root with a conditional update on generation and epoch. blockmaster issues epochs and leases. Snapshots name a root and share chunks; a restore reads the snapshot's chunks on first use; a move hands the volume to another host at a higher epoch, and a stale holder's update is refused." width="100%">
 </p>
 
-**Branches.** v1.1.x releases ship from the `release-1.1` branch and v1.0.x releases from `release-1.0`. `main`
+**Branches.** v1.1.0 was tagged on the `release-1.1` branch and the v1.0.x releases on `release-1.0`. `main`
 carries the next v1.1.x fixes ([v1.1.1, unreleased](docs/releases/v1.1.1.md)) and later work: it is not a release.
 Do not run it for data you keep.
 
