@@ -24,7 +24,6 @@ func chunkObserveCut(addr string, window time.Duration, deadline time.Time, body
 		return chunkFail("cut", stdout, stderr, 2, codeBadRequestCLI, "--timeout must be at least 1ms and leave room for observation slack", false)
 	}
 	body["timeoutMs"] = window.Milliseconds()
-	body["observe"] = true
 	if !deadline.IsZero() {
 		body["deadlineNs"] = deadline.UnixNano()
 	}

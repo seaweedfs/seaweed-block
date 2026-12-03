@@ -438,7 +438,7 @@ per-attempt phase logs and rate samples retain their existing scope.
 
 ### Cut CLI observation projection (Draft)
 
-The observing client POSTs once with `observe:true`, then polls read-only status by the holder's in-memory
+Every manual POST enters the handle path. The client POSTs once, then polls read-only status by the holder's in-memory
 cut ID. It accepts only that cut's sequence rises
 as progress. `--timeout` remains 60 seconds by default, now an inactivity
 window; observation adds five seconds of slack. `--deadline` is an optional
@@ -475,4 +475,4 @@ real CLI qualification remain owed.
 Cuts do not use snapshot receipts. This section does not claim a complete or
 merge-ready cut API. The model and supplied run are in `docs/spec/cuttime`.
 
-Manual-cut compatibility: without `observe:true`, the holder returns one terminal answer within the legacy request deadline and allocates no polling handle. `TestManualCutLegacyPostKeepsTerminalAnswerWithoutHandle` and `TestManualCutLegacyPostRetainsItsRequestDeadline` cover this boundary.
+Manual POSTs have one path: a terminal result or 202 progress with a retained handle. There is no synchronous compatibility branch or opt-in field. The CLI polls only after 202, so a v1.0 holder's immediate terminal answer still completes without a poll. `TestManualCutDefaultPostUsesHandleAndPromptProgress`, `TestManualCutExplicitDeadlineCancelsTheHandleWorker` and `TestCutCLILegacyTerminalAnswerNeedsNoPolling` cover this boundary.

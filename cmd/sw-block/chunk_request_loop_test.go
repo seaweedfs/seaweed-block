@@ -352,8 +352,8 @@ func TestChunkCutUnknownIsNotRepostedAndPlainDetachRetries(t *testing.T) {
 	if code != chunkExitUnknown || !strings.Contains(out, `"code":"outcome_unknown"`) || len(s.recorded()) != 1 {
 		t.Fatalf("cut: exit %d stdout %q stderr %q, %d requests", code, out, errs, len(s.recorded()))
 	}
-	if s.recorded()[0].body["observe"] != true {
-		t.Fatal("cut did not opt in to read-only observation")
+	if s.recorded()[0].body["observe"] != nil {
+		t.Fatal("cut still sends the removed observe opt-in")
 	}
 	if strings.Contains(errs, "stopped guest I/O") {
 		t.Fatalf("cut stderr %q: an outcome_unknown cut does not stop guest I/O", errs)

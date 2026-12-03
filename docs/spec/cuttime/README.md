@@ -52,8 +52,10 @@ on reads. `TestManualCutHandlesKeepLostTerminalRepliesUntilTheirOwnWindow`,
 restart, cancellation and admission. Native/race and real CLI qualification
 remain owed; the PR remains Draft.
 
-The polling projection is opt-in: POST `observe:true`. Requests without it retain the legacy terminal-only answer and request deadline, allocate no handle, and never receive 202. The new CLI always opts in. Upload and successful own-object verification completions share the same sequence/window update; `timeoutMs` supplies the observed cut's own window.
+Every manual POST enters the handle path; the observe opt-in and synchronous compatibility branch are removed. The CLI only polls after 202 and accepts a v1.0 holder's terminal answer directly. Upload and successful own-object verification completions share the same sequence/window update; `timeoutMs` supplies the observed cut's own window.
 
 Server boundary witnesses: `TestManualCutBusyNamesTheRunningCaptureWithoutQueueing` uses the real provider; `TestManualCutHTTPRetentionUsesUncappedClientWindow` keeps an HTTP handle through a ten-minute window plus slack (a five-minute-retention mutant fails); `TestManualCutServerCloseCancelsCaptureBeforeJoiningSnapshot` closes the actual server while a real snapshot waits behind the observed cut. Both workers join after the shared operation root is canceled.
 
 `TestManualCutRealAdmissionCloseRaceJoinsBothSidesOfReservation` gates the real provider before and after capture reservation, closes the server while admission is registered, and proves the reservation can be acquired again after joining. `TestManualCutRealPostGetReportsPromptOwnProgress` exercises production POST/GET with real uploads, same-id nondecreasing sequence, a prompt initial progress answer, and the terminal result.
+
+Default-route controls: `TestManualCutDefaultPostUsesHandleAndPromptProgress` proves a field-free POST allocates a handle and returns progress. `TestManualCutExplicitDeadlineCancelsTheHandleWorker` proves only the selected absolute deadline ends its owned work. `TestCutCLILegacyTerminalAnswerNeedsNoPolling` proves a terminal answer completes without polling or an opt-in field.

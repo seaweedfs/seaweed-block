@@ -21,6 +21,11 @@ type manualCutHandle struct {
 	result     ChunkCutResponse
 	err        error
 }
+type manualCutExecutor interface {
+	startManualCut(context.Context, string, uint64, time.Duration, time.Time) (*manualCutHandle, error)
+	writeManualCut(http.ResponseWriter, *manualCutHandle)
+}
+
 type manualCutProvider interface {
 	AdmitManualCut(context.Context, string, uint64, string) (func(context.Context) (storage.ChunkCutResult, error), error)
 }

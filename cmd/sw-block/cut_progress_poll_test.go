@@ -31,8 +31,8 @@ func TestCutCLIStartsOnceThenOnlyPollsTheReturnedID(t *testing.T) {
 			if r.Method == http.MethodPost {
 				posts++
 				var admission map[string]any
-				if err := json.NewDecoder(r.Body).Decode(&admission); err != nil || admission["observe"] != true {
-					t.Errorf("missing observe opt-in: %v err=%v", admission, err)
+				if err := json.NewDecoder(r.Body).Decode(&admission); err != nil || admission["observe"] != nil {
+					t.Errorf("unexpected observe opt-in: %v err=%v", admission, err)
 				}
 				if posts > 1 {
 					return cutPollReply(503, `{"code":"cut_busy","retryable":true}`), nil
@@ -353,5 +353,21 @@ func TestCutCLIAdmittedPollCancellation(t *testing.T) {
 				}
 			})
 		})
+	}
+}
+
+func TestCutCLILegacyTerminalAnswerNeedsNoPolling(t *testing.T) {
+	calls := 0
+	installCutPollTransport(t, func(r *http.Request) (*http.Response, error) {
+		calls++
+		var body map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body["observe"] != nil {
+			t.Errorf("unexpected opt-in: %v err=%v", body, err)
+		}
+		return cutPollReply(200, `{"volumeID":"v1","cutLSN":7,"headGen":3}`), nil
+	})
+	code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", "http://cut")
+	if code != 0 || calls != 1 || !strings.Contains(out, `"cutLSN":7`) {
+		t.Fatalf("code=%d calls=%d out=%s", code, calls, out)
 	}
 }

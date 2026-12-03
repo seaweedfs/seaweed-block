@@ -104,7 +104,7 @@ func TestManualCutHTTPReturnsHandleAndCloseJoinsWorker(t *testing.T) {
 		defer c.closeSnapshotOperations(context.Background())
 		server := chunkServer(t, c, true)
 		start := time.Now()
-		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":1000}`, "")
+		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
 		if w.Code != 202 || time.Since(start) != 400*time.Millisecond {
 			t.Fatalf("admission HTTP=%d elapsed=%s body=%s", w.Code, time.Since(start), w.Body.String())
 		}
@@ -150,11 +150,11 @@ func TestManualCutBusyNamesTheRunningCaptureWithoutQueueing(t *testing.T) {
 		server := chunkServer(t, c, true)
 		first := make(chan *httptest.ResponseRecorder, 1)
 		go func() {
-			first <- serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":1000}`, "")
+			first <- serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
 		}()
 		<-entered
 		start := time.Now()
-		busy := serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":1000}`, "")
+		busy := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
 		var refusal chunkErrorBody
 		if err := json.Unmarshal(busy.Body.Bytes(), &refusal); err != nil {
 			t.Fatal(err)
@@ -191,7 +191,7 @@ func TestManualCutObserverCancellationDoesNotCancelAdmittedWork(t *testing.T) {
 		server := chunkServer(t, c, true)
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
-		request := httptest.NewRequest(http.MethodPost, "/chunk/cut", strings.NewReader(`{"observe":true,"volumeID":"v1","timeoutMs":1000}`)).WithContext(ctx)
+		request := httptest.NewRequest(http.MethodPost, "/chunk/cut", strings.NewReader(`{"volumeID":"v1","timeoutMs":1000}`)).WithContext(ctx)
 		request.RemoteAddr = "127.0.0.1:1"
 		returned := make(chan struct{})
 		go func() { defer close(returned); server.chunkMux().ServeHTTP(httptest.NewRecorder(), request) }()
@@ -216,35 +216,40 @@ func TestManualCutObserverCancellationDoesNotCancelAdmittedWork(t *testing.T) {
 	})
 }
 
-func TestManualCutLegacyPostKeepsTerminalAnswerWithoutHandle(t *testing.T) {
+func TestManualCutDefaultPostUsesHandleAndPromptProgress(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		p := &handleCutProvider{work: func(ctx context.Context) (storage.ChunkCutResult, error) {
 			storage.ReportCutObjectVerified(ctx)
 			time.Sleep(100 * time.Millisecond)
 			return storage.ChunkCutResult{H: 7}, nil
 		}}
-		p.fakeChunkProvider.cut = storage.ChunkCutResult{H: 7}
 		c := cutControlForHandles(p)
 		defer c.closeSnapshotOperations(context.Background())
 		server := chunkServer(t, c, true)
 		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
-		if w.Code != http.StatusOK || strings.Contains(w.Body.String(), "cutID") || p.calls != 0 || p.cuts != 1 || len(c.cuts) != 0 {
-			t.Fatalf("legacy answer HTTP=%d body=%s admissions=%d cuts=%d handles=%d", w.Code, w.Body.String(), p.calls, p.cuts, len(c.cuts))
+		if w.Code != http.StatusAccepted || !strings.Contains(w.Body.String(), "cutID") || p.calls != 1 || p.cuts != 0 || len(c.cuts) != 1 {
+			t.Fatalf("default POST HTTP=%d body=%s admissions=%d cuts=%d handles=%d", w.Code, w.Body.String(), p.calls, p.cuts, len(c.cuts))
+		}
+		if terminal := awaitManualCutAnswer(t, server, w); terminal.Code != http.StatusOK {
+			t.Fatalf("terminal: %d %s", terminal.Code, terminal.Body.String())
 		}
 	})
 }
 
-func TestManualCutLegacyPostRetainsItsRequestDeadline(t *testing.T) {
+func TestManualCutExplicitDeadlineCancelsTheHandleWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		p := &handleCutProvider{}
-		p.cutCheck = func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }
+		p := &handleCutProvider{work: func(ctx context.Context) (storage.ChunkCutResult, error) {
+			<-ctx.Done()
+			return storage.ChunkCutResult{}, ctx.Err()
+		}}
 		c := cutControlForHandles(p)
 		defer c.closeSnapshotOperations(context.Background())
 		server := chunkServer(t, c, true)
 		began := time.Now()
-		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
-		if time.Since(began) != time.Second || w.Code == http.StatusAccepted || p.calls != 0 || p.cuts != 1 || len(c.cuts) != 0 {
-			t.Fatalf("legacy bound elapsed=%s HTTP=%d body=%s admissions=%d cuts=%d", time.Since(began), w.Code, w.Body.String(), p.calls, p.cuts)
+		body := fmt.Sprintf(`{"volumeID":"v1","timeoutMs":1000,"deadlineNs":%d}`, began.Add(500*time.Millisecond).UnixNano())
+		w := serve(t, server, http.MethodPost, "/chunk/cut", body, "")
+		if time.Since(began) != 500*time.Millisecond || w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "cutID") || p.calls != 1 || p.cuts != 0 || len(c.cuts) != 1 {
+			t.Fatalf("explicit deadline elapsed=%s HTTP=%d body=%s admissions=%d cuts=%d", time.Since(began), w.Code, w.Body.String(), p.calls, p.cuts)
 		}
 	})
 }
@@ -255,7 +260,7 @@ func TestManualCutHTTPRetentionUsesUncappedClientWindow(t *testing.T) {
 		c := cutControlForHandles(p)
 		defer c.closeSnapshotOperations(context.Background())
 		server := chunkServer(t, c, true)
-		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":600000}`, "")
+		w := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":600000}`, "")
 		var answer ChunkCutResponse
 		if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil || w.Code != 200 || answer.CutID == "" {
 			t.Fatalf("admission HTTP=%d body=%s err=%v", w.Code, w.Body.String(), err)
@@ -443,7 +448,7 @@ func TestManualCutRealPostGetReportsPromptOwnProgress(t *testing.T) {
 		}()
 		server := chunkServer(t, c, true)
 		began := time.Now()
-		post := serve(t, server, http.MethodPost, "/chunk/cut", `{"observe":true,"volumeID":"v1","timeoutMs":1000}`, "")
+		post := serve(t, server, http.MethodPost, "/chunk/cut", `{"volumeID":"v1","timeoutMs":1000}`, "")
 		var first struct {
 			Code     string `json:"code"`
 			ID       string `json:"cutID"`

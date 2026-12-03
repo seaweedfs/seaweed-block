@@ -48,6 +48,25 @@ func (f *fakeChunkControl) Cut(ctx context.Context, vol string, minLSN uint64) (
 	f.lastMin = minLSN
 	return f.cut, f.err
 }
+
+// The route fixture supplies an immediately completed manual handle. Real
+// worker admission, ownership and polling are exercised in manual_cut_test.go.
+func (f *fakeChunkControl) startManualCut(ctx context.Context, volume string, minLSN uint64, window time.Duration, deadline time.Time) (*manualCutHandle, error) {
+	ctx, stop := storage.WithCutProgressWindow(ctx, window)
+	defer stop()
+	result, err := f.Cut(ctx, volume, minLSN)
+	if err != nil {
+		return nil, err
+	}
+	result.CutID = "fixture-cut"
+	done := make(chan struct{})
+	close(done)
+	return &manualCutHandle{id: result.CutID, volume: volume, ctx: ctx, done: done, ended: time.Now(), result: result}, nil
+}
+func (f *fakeChunkControl) writeManualCut(w http.ResponseWriter, h *manualCutHandle) {
+	(&chunkControl{}).writeManualCut(w, h)
+}
+
 func (f *fakeChunkControl) Snapshot(ctx context.Context, vol string, req ChunkSnapshotRequest) (chunkstore.SnapshotInfo, error) {
 	f.calls++
 	f.remember(ctx)
@@ -161,7 +180,7 @@ func TestStatusServer_ChunkSuccessBodiesUseSpecFields(t *testing.T) {
 		t.Fatalf("overflowed cut window: %d %s", w.Code, w.Body)
 	}
 	// The chunk layer fills the cut statistics (§3.1), so the body carries them.
-	wantKeys(t, "cut", jsonKeys(t, w.Body.Bytes()), "volumeID", "cutLSN", "headGen", "headEpoch", "holder", "noop", "fullHash", "stats")
+	wantKeys(t, "cut", jsonKeys(t, w.Body.Bytes()), "cutID", "volumeID", "cutLSN", "headGen", "headEpoch", "holder", "noop", "fullHash", "stats")
 
 	w = serve(t, s, http.MethodPost, "/chunk/snapshot", `{"volumeID":"v1","name":"s1","requestID":"r","labels":{"agent.step":"x"},"consistency":"app","expiresAtNs":9}`, "")
 	if w.Code != 200 || ctl.lastSnap.Name != "s1" || ctl.lastSnap.RequestID != "r" || ctl.lastSnap.Consistency != "app" || ctl.lastSnap.Labels["agent.step"] != "x" || ctl.lastSnap.ExpiresAtNs != 9 {
