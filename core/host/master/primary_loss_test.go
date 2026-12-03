@@ -166,11 +166,11 @@ func TestALineIsNotSilentBeforeTheMasterSawIt(t *testing.T) {
 	if h.primaryLostAt("vol-rf3", "r1", 1) {
 		t.Fatal("a line was lost at its first sighting")
 	}
-	h.notePrimaryLosses(rx(never, t0.Add(2*time.Second - time.Millisecond)), ptr(silentPrimary()))
+	h.notePrimaryLosses(rx(never, t0.Add(2*time.Second-time.Millisecond)), ptr(silentPrimary()))
 	if h.primaryLostAt("vol-rf3", "r1", 1) {
 		t.Fatal("lost inside a window of the first sighting")
 	}
-	h.notePrimaryLosses(rx(never, t0.Add(2 * time.Second)), ptr(silentPrimary()))
+	h.notePrimaryLosses(rx(never, t0.Add(2*time.Second)), ptr(silentPrimary()))
 	if !h.primaryLostAt("vol-rf3", "r1", 1) {
 		t.Fatal("not lost a window after the first sighting")
 	}
@@ -296,7 +296,7 @@ func TestAnIngestGapRestartsEverySilenceClock(t *testing.T) {
 	if !strings.Contains(buf.String(), "no report accepted from any server for 2s or more") {
 		t.Fatalf("the ingest gap was not logged:\n%s", buf.String())
 	}
-	gapEnd := now // the last tick of the gap restarted the clocks
+	gapEnd := now             // the last tick of the gap restarted the clocks
 	for i := 1; i <= 3; i++ { // reports accepted again: the survivors, not r1
 		h.notePrimaryLosses(rx(last, gapEnd.Add(time.Duration(i)*500*time.Millisecond)), ptr(silentPrimary()))
 	}
