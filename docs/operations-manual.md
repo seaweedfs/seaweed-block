@@ -42,7 +42,7 @@ systemd and root access.
 
    ```sh
    # Ubuntu / Debian
-   sudo apt-get update && sudo apt-get install -y nvme-cli chrony git curl
+   sudo apt-get update && sudo apt-get install -y nvme-cli chrony git curl xfsprogs
    sudo apt-get install -y open-iscsi                       # iSCSI guests only
    # Ubuntu cloud kernels (azure, aws, gcp) ship nvme_tcp in a separate package:
    sudo apt-get install -y linux-modules-extra-$(uname -r)  # if modprobe says "Module nvme_tcp not found"
@@ -54,9 +54,19 @@ systemd and root access.
    echo nvme_tcp | sudo tee /etc/modules-load.d/nvme_tcp.conf   # load it at every boot
    ```
 
-   Lease safety needs bounded clock skew between hosts. Any chrony `makestep` setting is fine (Ubuntu ships
-   `makestep 1 3`, EL9 `makestep 1.0 -1`; check with `grep makestep /etc/chrony/chrony.conf /etc/chrony.conf`)
-   ([clock safety](operator-guide.md#clock-safety-requirement)).
+   Lease safety needs bounded clock skew between hosts, and blockmaster's clock must be slewed, never stepped,
+   while volumes are served ([clock safety](operator-guide.md#clock-safety-requirement)). Configure chrony to step
+   only during its first updates at boot: `makestep 1 3`. Ubuntu ships that. EL9 ships `makestep 1.0 -1` (it may
+   step at any time), so change it on RHEL hosts before blockmaster starts:
+
+   ```sh
+   grep '^makestep' /etc/chrony.conf /etc/chrony/chrony.conf 2>/dev/null   # want: makestep 1 3
+   sudo sed -i 's/^makestep .*/makestep 1 3/' /etc/chrony.conf                # EL9
+   sudo systemctl restart chronyd
+   ```
+
+   On a cluster that already serves volumes, make this change only while no volume is served: do not restart
+   chronyd while leases are live.
 
 2. **A SeaweedFS 4.53 cluster with exactly one filer.** A volume keeps its chunks in SeaweedFS, through the filer's
    gRPC port (18888 by default). You need one master and one filer; a second filer is refused. For a single-host
@@ -97,6 +107,11 @@ systemd and root access.
    - **SeaweedFS host(s):** 9333 and 19333 (master), 8888 and 18888 (filer), 8080 and 18080 (volume servers), for
      the holders.
    - **Each volume host:** the guest port (4420 NVMe/TCP, or 3260 iSCSI) for its guests.
+
+   blockmaster must also listen on an address the other hosts reach: set `SWB_MASTER_LISTEN=<blockmaster host
+   address>:9180` in `/etc/sw-block/blockmaster.env` (section 2; the shipped value is loopback), and give that
+   address to every `--master`/`-master` in this manual instead of `127.0.0.1:9180`. The guest listeners
+   (`--nvme-listen`, `--iscsi-listen`) likewise need the volume host's address instead of loopback.
 
    A single host needs none of this: everything is on loopback.
 
@@ -769,22 +784,45 @@ In every v1.1.x:
 
 ## 12. Remove everything
 
-This deletes every volume's data, blockmaster's state and the SeaweedFS data on this host. Nothing can be recovered.
+**Only for the dedicated single-host installation this manual built**: its own `seaweedfs` unit with data in
+`/data/weed`, and blockmaster and every volume on this one host. It deletes every volume's data, blockmaster's state
+and that SeaweedFS data, and nothing can be recovered. Do not use it on several hosts, or where SeaweedFS was
+already running before this manual (skip step 3's SeaweedFS lines then; that SeaweedFS and its data stay).
 
-```sh
-# for each volume: unmount and disconnect its guest (section 4), then
-sudo /usr/local/bin/sw-block volume stop v1
-sudo systemctl disable sw-blockvolume@v1
-#   iSCSI: sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -o delete
-sudo systemctl disable --now sw-blockmaster seaweedfs
-sudo rm -rf /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block /data/weed
-sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blockvolume.service \
-  /etc/systemd/system/sw-blockvolume@.service /etc/systemd/system/sw-blockvolume-ublk.service \
-  /etc/systemd/system/seaweedfs.service /etc/tmpfiles.d/sw-block.conf \
-  /usr/local/bin/blockmaster /usr/local/bin/blockvolume /usr/local/bin/sw-block /usr/local/bin/weed
-sudo systemctl daemon-reload
-sudo userdel sw-block
-```
+1. **Stop every volume** (each guest unmounted and disconnected first, section 4). Each stop must end with
+   `recovery point in the object store: ...` or `nothing to cut or stop` (exit 0). If a stop refuses, fix the cause it
+   names and run it again; do not go on. `disable` alone does not stop a running holder.
+
+   ```sh
+   sudo /usr/local/bin/sw-block volume stop v1 && sudo systemctl disable sw-blockvolume@v1
+   #   iSCSI guests: sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -o delete
+   ```
+
+2. **Stop blockmaster, and check that nothing of it runs.** The last command must print nothing:
+
+   ```sh
+   sudo systemctl disable --now sw-blockmaster
+   systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend
+   ```
+
+3. **Remove sw-block**, only if step 2 printed nothing:
+
+   ```sh
+   test -z "$(systemctl list-units 'sw-blockvolume*' 'sw-blockmaster*' --state=active,activating,deactivating --no-legend)" &&
+     sudo rm -rf /var/lib/sw-block-volume /var/lib/sw-block-master /etc/sw-block &&
+     sudo rm -f /etc/systemd/system/sw-blockmaster.service /etc/systemd/system/sw-blockvolume.service \
+       /etc/systemd/system/sw-blockvolume@.service /etc/systemd/system/sw-blockvolume-ublk.service \
+       /etc/tmpfiles.d/sw-block.conf /usr/local/bin/blockmaster /usr/local/bin/blockvolume /usr/local/bin/sw-block &&
+     sudo systemctl daemon-reload && sudo userdel sw-block
+   ```
+
+   The SeaweedFS that section 0 created for this installation, and only that one:
+
+   ```sh
+   sudo systemctl disable --now seaweedfs && ! systemctl is-active --quiet seaweedfs &&
+     sudo rm -rf /data/weed && sudo rm -f /etc/systemd/system/seaweedfs.service /usr/local/bin/weed &&
+     sudo systemctl daemon-reload
+   ```
 
 ## Appendix A. Build from source
 
@@ -796,8 +834,9 @@ grep '^go ' go.mod                                   # go 1.25
 GOVER=1.25.X                                         # the newest 1.25 patch listed on https://go.dev/dl/
 curl -fsSLO https://go.dev/dl/go$GOVER.linux-amd64.tar.gz
 sha256sum go$GOVER.linux-amd64.tar.gz                # must equal the sha256 shown on https://go.dev/dl/
-sudo rm -rf /usr/local/go && sudo tar -C /usr/local -xzf go$GOVER.linux-amd64.tar.gz
-export PATH=$PATH:/usr/local/go/bin
+mkdir -p "$HOME/go$GOVER" && tar -C "$HOME/go$GOVER" -xzf go$GOVER.linux-amd64.tar.gz   # leaves any other Go alone
+export PATH="$HOME/go$GOVER/go/bin:$PATH"            # this Go first
+go version                                           # must print go$GOVER
 for b in blockmaster blockvolume sw-block; do go build -o $b ./cmd/$b; done
 ./blockvolume --version                              # revision=<the tag's commit>
 ```
