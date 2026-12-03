@@ -44,3 +44,25 @@ func TestASlotIsSilentFromItsReceiptOnTheStoresClock(t *testing.T) {
 		t.Fatalf("after GC removed s1: silent since %v, want the store's start", got)
 	}
 }
+
+// GC ages receipts on the store's clock, not on the holder's ObservedAt: a
+// holder whose clock runs an hour behind reports now, GC removes its
+// observation (its ObservedAt is an hour old), and the slot is still silent
+// only from that recent receipt, so a loss is never measured from before it.
+func TestGCKeepsARecentReceiptOfASkewedHolder(t *testing.T) {
+	start := time.Date(2026, 12, 3, 12, 0, 0, 0, time.UTC)
+	now := start.Add(10 * time.Minute)
+	s := NewObservationStore(FreshnessConfig{FreshnessWindow: 2 * time.Second}, func() time.Time { return now })
+	now = now.Add(5 * time.Minute) // the receipt comes well after the store's start
+	if err := s.Ingest(Observation{ServerID: "s1", ObservedAt: now.Add(-time.Hour), Slots: []SlotFact{{VolumeID: "v1", ReplicaID: "r1"}}}); err != nil {
+		t.Fatal(err)
+	}
+	received := now
+	now = now.Add(time.Second)
+	if n := s.GC(time.Minute); n != 1 {
+		t.Fatalf("GC removed %d observations; want the skewed holder's", n)
+	}
+	if got := s.Snapshot().SlotSilentSince("s1", "v1", "r1"); !got.Equal(received) {
+		t.Fatalf("after GC: silent since %v, want the recent receipt %v", got, received)
+	}
+}

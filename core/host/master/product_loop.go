@@ -385,6 +385,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			}
 		}
 		holdReason, holdWhy := "", ""
+		fencedReplace := false
 		if replacing && ok {
 			holdReason, holdWhy = automaticFailoverHold(result)
 		}
@@ -395,6 +396,7 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 			h.recordVolumeBlockedEvent(vol.VolumeID, holdReason)
 		} else if (len(allowed) > 0 || emptyVolumeSurvivors(result, ok)) && replacing {
 			result, allowed = h.fencedDecision(vol.VolumeID, vol.Authority, result, len(candidates))
+			fencedReplace = len(allowed) > 0
 			decision = fmt.Sprintf("replace(fenced_at=%d)", vol.Authority.Epoch+1)
 			if len(allowed) == 0 {
 				decision = "replace(fencing_round_published_nothing)"
@@ -436,6 +438,15 @@ func (h *Host) applyPromotionEvidenceGate(snap *authority.ClusterSnapshot) (int,
 				slot.PromotionEvidence = adapter.PrimaryEvidence{}
 				slot.PlannedMoveAllowed = false
 			}
+		}
+		// A fenced replacement of a lost primary reaches the controller as
+		// a failover: its slot no longer reads acceptable, so the controller
+		// publishes the fenced target with its fenced evidence (the line is
+		// minted only at the fenced epoch), never keeping the old line nor
+		// routing the target as a planned rebalance without that epoch.
+		if lost && fencedReplace {
+			current := &vol.Slots[currentIdx]
+			current.Reachable, current.ReadyForPrimary = false, false
 		}
 		// After the (blocking) probe, judge the current primary from its
 		// own fresh heartbeat slot as it is now, not from the snapshot

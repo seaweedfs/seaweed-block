@@ -662,15 +662,18 @@ func (s *ObservationStore) GC(retain time.Duration) int {
 		if now.Sub(obs.ObservedAt) > retain {
 			delete(s.observations, id)
 			s.indexServerLocked(id, obs.Slots, nil)
-			for k := range s.receivedAt {
-				if k[0] == id {
-					delete(s.receivedAt, k)
-				}
-			}
 			if s.deadlineSeq != nil {
 				s.deadlineSeq[id]++ // its pending deadline is void
 			}
 			removed++
+		}
+	}
+	// Receipts age on the store's own clock, never on the holder's
+	// ObservedAt: a recent receipt of a holder whose clock runs behind
+	// stays, so a loss is never measured from before it.
+	for k, t := range s.receivedAt {
+		if now.Sub(t) > retain {
+			delete(s.receivedAt, k)
 		}
 	}
 	if removed > 0 {
