@@ -50,10 +50,23 @@ var (
 func (c *SWFS) CheckSingleFiler(ctx context.Context) error {
 	ctx, cancel := context.WithTimeoutCause(ctx, singleFilerWait, ErrSingleFilerWindowExpired)
 	defer cancel()
+	// Every failure phase uses the same owned-context winner, including
+	// retry pauses, master RPCs and a canceled target-address lookup.
+	err := c.checkSingleFiler(ctx)
+	if err == nil {
+		return nil
+	}
+	err = singleFilerContextError(ctx, err)
+	if !errors.Is(err, ErrNotSingleFiler) {
+		return fmt.Errorf("%w: %w", ErrNotSingleFiler, err)
+	}
+	return err
+}
+
+func (c *SWFS) checkSingleFiler(ctx context.Context) error {
 	// The dial is lazy and the filer may still be starting: wait for it, within the bound.
 	cfg, err := c.fc.GetFilerConfiguration(ctx, &filerpb.GetFilerConfigurationRequest{}, grpc.WaitForReady(true))
 	if err != nil {
-		err = singleFilerConfigurationError(ctx, err)
 		return fmt.Errorf("%w: filer %s configuration: %w", ErrNotSingleFiler, c.cfg.FilerGRPC, err)
 	}
 	if len(cfg.GetMasters()) == 0 {
@@ -272,7 +285,7 @@ func grpcAddress(a string) (string, error) {
 
 // Inspect one owned context's completion before its immutable winning cause.
 // Do not mix the parent's pre-expiry cause with the child's later Err.
-func singleFilerConfigurationError(ctx context.Context, err error) error {
+func singleFilerContextError(ctx context.Context, err error) error {
 	done := ctx.Err()
 	if done == nil {
 		return err

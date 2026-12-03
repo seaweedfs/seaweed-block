@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"reflect"
 	"testing"
+	"time"
 )
 
 func TestSnapshotReplayFlagDoesNotRewriteOutcome(t *testing.T) {
@@ -20,16 +21,48 @@ func TestSnapshotReplayFlagDoesNotRewriteOutcome(t *testing.T) {
 	defer ctl.closeSnapshotOperations(ctx)
 	server := chunkServer(t, ctl, true)
 	body := `{"volumeID":"v1","name":"daily","requestID":"replay-flag"}`
-	first := serve(t, server, http.MethodPost, "/chunk/snapshot", body, "")
-	var initial struct {
-		Replayed bool `json:"replayed"`
+	request := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/chunk/snapshot", bytes.NewBufferString(body))
+		req.RemoteAddr = "127.0.0.1:5555"
+		req.Header.Set("Prefer", "respond-async")
+		w := httptest.NewRecorder()
+		server.chunkMux().ServeHTTP(w, req)
+		return w
 	}
-	if err := json.Unmarshal(first.Body.Bytes(), &initial); err != nil || first.Code != 200 || initial.Replayed {
-		t.Fatalf("first: %v %d %s", err, first.Code, first.Body)
+	first := request()
+	if first.Code != http.StatusAccepted {
+		t.Fatalf("first: %d %s", first.Code, first.Body)
 	}
 	var firstFields map[string]json.RawMessage
-	if err := json.Unmarshal(first.Body.Bytes(), &firstFields); err != nil {
-		t.Fatal(err)
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for {
+		poll := serve(t, server, http.MethodGet, first.Header().Get("Location"), "", "")
+		var answer struct {
+			State  string          `json:"state"`
+			Result json.RawMessage `json:"result"`
+		}
+		if err := json.Unmarshal(poll.Body.Bytes(), &answer); err != nil || poll.Code != http.StatusOK {
+			t.Fatalf("poll: %v %d %s", err, poll.Code, poll.Body)
+		}
+		if answer.State == "succeeded" {
+			raw := answer.Result
+			if err := json.Unmarshal(raw, &firstFields); err != nil {
+				t.Fatal(err)
+			}
+			if string(firstFields["replayed"]) != "false" {
+				t.Fatalf("first result: %s", raw)
+			}
+			break
+		}
+		if answer.State == "refused" || answer.State == "stalled" {
+			t.Fatalf("first: %+v", answer)
+		}
+		select {
+		case <-deadline.C:
+			t.Fatal("snapshot did not finish")
+		case <-time.After(time.Millisecond):
+		}
 	}
 	st, _ := f.Catalog.Store(f.Ref)
 	before, found, err := st.ReadSnapshotOperation(ctx, "replay-flag", "create")
@@ -37,37 +70,22 @@ func TestSnapshotReplayFlagDoesNotRewriteOutcome(t *testing.T) {
 		t.Fatal(err)
 	}
 	beforeHead := head()
-	for _, async := range []bool{false, true} {
-		prefer := ""
-		if async {
-			prefer = "respond-async"
+	for i := 0; i < 2; i++ {
+		w := request()
+		var envelope struct {
+			Result map[string]json.RawMessage `json:"result"`
 		}
-		req := httptest.NewRequest(http.MethodPost, "/chunk/snapshot", bytes.NewBufferString(body))
-		req.RemoteAddr = "127.0.0.1:5555"
-		req.Header.Set("Prefer", prefer)
-		w := httptest.NewRecorder()
-		server.chunkMux().ServeHTTP(w, req)
-		var answer map[string]json.RawMessage
-		if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil {
-			t.Fatal(err)
+		if err := json.Unmarshal(w.Body.Bytes(), &envelope); err != nil || w.Code != http.StatusAccepted {
+			t.Fatalf("replay: %v %d %s", err, w.Code, w.Body)
 		}
-		if async {
-			if w.Code != 202 {
-				t.Fatalf("async: %d %s", w.Code, w.Body)
-			}
-			if err := json.Unmarshal(answer["result"], &answer); err != nil {
-				t.Fatal(err)
-			}
-		} else if w.Code != 200 {
-			t.Fatalf("sync: %d %s", w.Code, w.Body)
-		}
+		answer := envelope.Result
 		for key, value := range firstFields {
 			if key != "replayed" && !bytes.Equal(value, answer[key]) {
 				t.Errorf("replay changed %s: %s -> %s", key, value, answer[key])
 			}
 		}
 		if string(answer["replayed"]) != "true" {
-			t.Errorf("repeat async=%v has replayed=%s: %s", async, answer["replayed"], w.Body)
+			t.Errorf("repeat %d has replayed=%s: %s", i, answer["replayed"], w.Body)
 		}
 	}
 	after, found, err := st.ReadSnapshotOperation(ctx, "replay-flag", "create")
