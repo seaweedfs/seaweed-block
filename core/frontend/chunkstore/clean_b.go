@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 )
@@ -70,6 +71,37 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 		return res, err
 	}
 	cleaner := layout.NewCleaner(s, r, s, me, session)
+	// Clean entered with this pass's activity. Release it before enumeration;
+	// each bounded candidate page below acquires its own activity and fresh view.
+	closed, err := endCleanBatch(ctx, s, me, session)
+	if err != nil {
+		return res, err
+	}
+	page := func(kind string, shard uint64, names []string) (out layout.RemovalResult, err error) {
+		if len(names) == 0 {
+			return out, nil
+		}
+		if err = ctx.Err(); err != nil {
+			return out, err
+		}
+		var opened layout.Head
+		if opened, err = layout.RunBeginClean(ctx, s, me, session); err != nil {
+			return out, err
+		}
+		// Keep a cached view only if the sole HEAD write since our acknowledged
+		// close is this begin. Any intervening write requires fresh reachability.
+		if opened.Gen != closed.Gen+1 {
+			cleaner.ResetReachability()
+		}
+		out, err = cleaner.Page(ctx, kind, shard, names)
+		var closeErr error
+		closed, closeErr = endCleanBatch(ctx, s, me, session)
+		// Cursor advancement is acknowledged only after the close has settled.
+		if closeErr != nil {
+			return layout.RemovalResult{}, errors.Join(err, closeErr)
+		}
+		return out, err
+	}
 	// Every new session starts at the first root: between sessions an operator
 	// may un-name one whose segments this session would otherwise remove first.
 	// Preserve segment/chunk progress, but never carry a root-phase view forward.
@@ -102,7 +134,7 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 		} else {
 			res.PlannedSegments += len(names)
 		}
-		out, err := cleaner.Page(ctx, kind, 0, names)
+		out, err := page(kind, 0, names)
 		res.Removed += len(out.Names)
 		if kind == layout.RootDir {
 			res.Roots += len(out.Names)
@@ -147,17 +179,17 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 			if err := ctx.Err(); err != nil {
 				return res, err
 			}
-			page, err := s.ListChunkCandidates(ctx, shard, cur.poolAfter, cleanPage)
+			candidates, err := s.ListChunkCandidates(ctx, shard, cur.poolAfter, cleanPage)
 			if err != nil {
 				return res, err
 			}
-			names := make([]string, len(page))
-			for i, n := range page {
+			names := make([]string, len(candidates))
+			for i, n := range candidates {
 				names[i] = n.String()
 			}
-			res.Planned += len(page)
-			res.PlannedChunks += len(page)
-			out, err := cleaner.Page(ctx, layout.PoolDir, shard, names)
+			res.Planned += len(candidates)
+			res.PlannedChunks += len(candidates)
+			out, err := page(layout.PoolDir, shard, names)
 			res.Removed += len(out.Names)
 			if out.After != "" {
 				cur.poolAfter = path.Base(out.After)
@@ -165,7 +197,7 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 			if err != nil {
 				return res, err
 			}
-			if uint32(len(page)) < cleanPage {
+			if uint32(len(candidates)) < cleanPage {
 				break
 			}
 		}
@@ -190,7 +222,7 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 		}
 		res.Planned += len(names)
 		res.PlannedLists += len(names)
-		out, err := cleaner.Page(ctx, layout.ListDir, 0, names)
+		out, err := page(layout.ListDir, 0, names)
 		res.Removed += len(out.Names)
 		res.Lists += len(out.Names)
 		if out.After != "" {
@@ -205,4 +237,41 @@ func (c *BCatalog) RemoveUnreachableAll(ctx context.Context, v VolumeRef, me lay
 	}
 	cur.phase, cur.shard, cur.after, cur.poolAfter, cur.listAfter = 0, "", "", "", ""
 	return res, nil
+}
+
+// endCleanBatch settles an applied-but-unanswered close before any re-entry.
+// Only this pass's activity may be retried; another session is never ended.
+func endCleanBatch(ctx context.Context, st layout.HeadStore, me layout.HolderID, session string) (layout.Head, error) {
+	for {
+		if err := ctx.Err(); err != nil {
+			return layout.Head{}, err
+		}
+		closed, err := layout.RunEndClean(ctx, st, me, session, layout.CauseCleanEnd)
+		if err != nil {
+			h, found, readErr := st.ReadHead(ctx)
+			if readErr != nil || !found {
+				return layout.Head{}, errors.Join(err, readErr)
+			}
+			if h.Epoch != me.Epoch || h.Holder != me.Holder || h.ClaimID != me.ClaimID {
+				return layout.Head{}, errors.Join(err, layout.ErrNotHolder)
+			}
+			switch h.Activity {
+			case layout.Activity{Kind: layout.ActIdle}:
+				// It closed, but another writer may have acted before this read.
+				// Do not attribute this observed generation to our cached view.
+				h.Gen = 0
+				return h, nil
+			case layout.Activity{Kind: layout.ActClean, Session: session}:
+				select {
+				case <-ctx.Done():
+					return layout.Head{}, ctx.Err()
+				case <-time.After(time.Second):
+				}
+				continue // Still ours: retry the same close, never a new begin.
+			default:
+				return layout.Head{}, err
+			}
+		}
+		return closed, nil
+	}
 }

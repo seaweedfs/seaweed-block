@@ -222,3 +222,6 @@ core/frontend/chunkstore/layout/list_chain.go	CutTime.Complete
 core/frontend/chunkstore/clean_b.go	CutTime.Complete
 core/frontend/chunkstore/layout/delete_intent.go	CutTime.Complete
 core/frontend/chunkstore/layout_remote.go	CutTime.Complete
+core/frontend/chunkstore/clean_b.go	SnapshotRemoval.BeginClean
+core/frontend/chunkstore/clean_b.go	SnapshotRemoval.EndClean
+core/frontend/chunkstore/clean_b.go	StaleClean.HeadRead

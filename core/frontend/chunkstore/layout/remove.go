@@ -35,6 +35,12 @@ func NewCleaner(st HeadStore, r *Reader, os ObjectStore, me HolderID, session st
 	return &Cleaner{st: st, r: r, os: os, me: me, session: session, tagParallel: 32}
 }
 
+// ResetReachability starts a newly entered clean batch. The finite page ordinal
+// remains scheduling state; every safety decision is rebuilt from fresh HEAD.
+func (c *Cleaner) ResetReachability() {
+	c.roots, c.rootsRead, c.metadata, c.chunks = nil, false, nil, nil
+}
+
 // RemovalResult advances through names examined (including live objects), not
 // merely deleted names. A failed candidate is left for the next pass to retry.
 type RemovalResult struct {
