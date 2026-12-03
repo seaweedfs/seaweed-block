@@ -14,6 +14,22 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/storage"
 )
 
+type publicationProbeKey struct{}
+
+type publicationBackendFiler struct {
+	Filer
+	beforeCAS func(context.Context) error
+}
+
+func (f *publicationBackendFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
+	if e.Name == layout.HeadName && ctx.Value(publicationProbeKey{}) == true {
+		if err := f.beforeCAS(ctx); err != nil {
+			return err
+		}
+	}
+	return f.Filer.UpdateEntry(ctx, dir, e, expected)
+}
+
 type publisherDelayKey struct{}
 type pausedPublisherFiler struct {
 	Filer
@@ -370,13 +386,25 @@ func TestMaintenanceNestedWriterInsideInitialCleanKeepsKernelSemantics(t *testin
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
 		cat, ref, st, _ := cleanFixture(t)
+		insideCAS := 0
+		cat.f = &publicationBackendFiler{Filer: cat.f, beforeCAS: func(context.Context) error {
+			insideCAS++
+			g := &cat.cleaningCursor(ref).admission
+			g.mu.Lock()
+			pending := g.publishers
+			g.mu.Unlock()
+			if pending != 0 {
+				return fmt.Errorf("A3 publication transiently registered INSIDE backend CAS: %d", pending)
+			}
+			return nil
+		}}
 		remote, err := NewLayoutRemote(cat, ref, cleanHolder)
 		if err != nil {
 			t.Fatal(err)
 		}
 		started := time.Now()
 		err = remote.Clean(ctx, func(ctx context.Context, _ layout.HolderID, session string) error {
-			h, err := cat.DeleteSnapshot(ctx, ref, "s")
+			h, err := cat.DeleteSnapshot(context.WithValue(ctx, publicationProbeKey{}, true), ref, "s")
 			if err == nil && h.Activity != (layout.Activity{Kind: layout.ActClean, Session: session}) {
 				return fmt.Errorf("nested publisher changed activity: %+v", h.Activity)
 			}
@@ -391,6 +419,9 @@ func TestMaintenanceNestedWriterInsideInitialCleanKeepsKernelSemantics(t *testin
 		})
 		if err != nil || time.Since(started) != 0 {
 			t.Fatalf("nested initial writer waited or changed kernel semantics: elapsed=%v err=%v", time.Since(started), err)
+		}
+		if insideCAS != 1 {
+			t.Fatalf("A3 proof did not observe its backend CAS: %d", insideCAS)
 		}
 		h, _, err := st.ReadHead(ctx)
 		if err != nil || h.Activity.Kind != layout.ActIdle {
@@ -622,6 +653,69 @@ func TestMaintenanceReleasePublicationReadsAfterBatchClose(t *testing.T) {
 		h, _, err = st.ReadHead(ctx)
 		if err != nil || h.Activity.Kind != layout.ActIdle || len(h.Snapshots["s"].Dependents) != 0 {
 			t.Fatalf("release did not publish after batch close: %+v %v", h, err)
+		}
+	})
+}
+
+func TestMaintenancePublisherInterestHeldThroughBackendCAS(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		cat, ref, _, _ := cleanFixture(t)
+		entered, finish := make(chan struct{}), make(chan struct{})
+		cat.f = &publicationBackendFiler{Filer: cat.f, beforeCAS: func(ctx context.Context) error {
+			close(entered)
+			select {
+			case <-finish:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}}
+		st, err := cat.Store(ref)
+		if err != nil {
+			t.Fatal(err)
+		}
+		published := make(chan error, 1)
+		go func() {
+			_, err := layout.RunDeleteSnapshot(context.WithValue(ctx, publicationProbeKey{}, true), cat.publishingStore(ref, st), "s")
+			published <- err
+		}()
+		<-entered // The actual backend HEAD CAS has not returned.
+		next := make(chan error, 1)
+		g := &cat.cleaningCursor(ref).admission
+		go func() {
+			done, err := g.batch(ctx)
+			if err == nil {
+				done()
+			}
+			next <- err
+		}()
+		synctest.Wait()
+		select {
+		case err := <-next:
+			t.Fatalf("clean batch entered before backend CAS returned: %v", err)
+		default:
+		}
+		g.mu.Lock()
+		pending := g.publishers
+		g.mu.Unlock()
+		if pending != 1 {
+			t.Fatalf("backend CAS lost publication interest: %d", pending)
+		}
+		close(finish)
+		if err := <-published; err != nil {
+			t.Fatal(err)
+		}
+		if err := <-next; err != nil {
+			t.Fatal(err)
+		}
+		h, _, err := st.ReadHead(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, present := h.Snapshots["s"]; present {
+			t.Fatal("backend CAS did not remove snapshot")
 		}
 	})
 }

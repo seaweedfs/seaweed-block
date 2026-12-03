@@ -86,3 +86,9 @@ activity, then starts the real dependent-release kernel transition. It must
 wait before reading HEAD, survive the close's generation advance, and remove
 the dependent successfully. The old CAS-only registration fails this control
 with ErrPrecondition. No stale-proposal retry is introduced.
+
+The A3 control observes the publisher count INSIDE the actual backend HEAD CAS,
+so a transient register/release cannot pass it. `TestMaintenancePublisherInterestHeldThroughBackendCAS`
+pauses the actual backend CAS and asserts a next clean batch cannot enter until
+that call returns. Both a transient-A3-registration mutant and a release-just-
+before-CAS mutant fail their named controls.
