@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"reflect"
 	"strings"
 	"time"
 
@@ -238,21 +239,30 @@ func (s inspectionShell) readHolder(ctx context.Context, path, volume string, ds
 	return err
 }
 
-// holderRead tries the given status addresses in order and returns the first
-// that answers path for volume. Every address answering 404 is
-// errVolumeNotServedHere; any other failure is returned as it is.
+// holderRead tries every given status address and returns the first that
+// answers path for volume. An address that does not answer (a stopped holder
+// on the same host) does not hide a later one that serves the volume. When
+// none serves it, the first failure other than 404 is returned; only when
+// every address answered 404 is it errVolumeNotServedHere.
 func (s inspectionShell) holderRead(ctx context.Context, path, volume string, dst any) (string, error) {
 	if len(s.statusAddrs) == 0 {
 		return "", errors.New("status page is off: start blockvolume with --status-addr 127.0.0.1:<port>")
 	}
+	var failed error
 	for _, addr := range s.statusAddrs {
+		if v := reflect.ValueOf(dst); v.Kind() == reflect.Pointer && !v.IsNil() {
+			v.Elem().SetZero() // nothing a failed address decoded survives
+		}
 		err := s.readHolderAt(ctx, addr, path, volume, dst)
 		if err == nil {
 			return addr, nil
 		}
-		if !errors.Is(err, errHolderStatusNotFound) {
-			return "", err
+		if !errors.Is(err, errHolderStatusNotFound) && failed == nil {
+			failed = err
 		}
+	}
+	if failed != nil {
+		return "", failed
 	}
 	return "", errVolumeNotServedHere
 }
