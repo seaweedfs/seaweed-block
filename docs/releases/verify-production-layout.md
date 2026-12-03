@@ -17,7 +17,7 @@ Inspect the exact old directory, rather than a logical name that may now name
 a replacement:
 
 ```text
-sw-block ops chunk verify --chunk-filer FILER --chunk-path /blocks --volume NAME-ID8 --orphans --json
+sw-block ops chunk verify --chunk-filer FILER --chunk-path /blocks --volume NAME-ID8 --orphans
 ```
 
 For manual cleanup, first retain the report and the old directory's VOLUME and
