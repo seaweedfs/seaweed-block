@@ -128,12 +128,17 @@ systemd and root access.
    curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
    curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
    sha256sum -c --ignore-missing SHA256SUMS     # sw-block-<TAG>-linux-amd64.tar.gz: OK
-   tar -xzf sw-block-$TAG-linux-amd64.tar.gz --strip-components=1
-   sha256sum -c SHA256SUMS                      # all four: OK
+   tar -xzf sw-block-$TAG-linux-amd64.tar.gz --strip-components=1   # v1.1.0 (see below for v1.1.1 and later)
+   sha256sum -c SHA256SUMS                      # v1.1.0: all four OK
 
    ./blockvolume --version      # revision=<commit>
    git rev-parse HEAD           # the same commit (v1.1.0 is ff6b0b1bb481d22ee2abc9206bf1ef19938787f5)
    ```
+
+   From v1.1.1 the archive is flat (`blockmaster`, `blockvolume` and `sw-block` at its top) and `SHA256SUMS` lists
+   only the archive: check the archive as above, then extract it without `--strip-components`
+   (`tar -xzf sw-block-$TAG-linux-amd64.tar.gz`). The binaries themselves are checked by `--version`: each must
+   print the tag's commit, as `git rev-parse HEAD` shows it.
 
    Releases without a tarball (v1.0.x) take the binaries from the **release image**, which needs Docker or Podman
    (`docker.io` on Ubuntu; `podman podman-docker` on RHEL):
