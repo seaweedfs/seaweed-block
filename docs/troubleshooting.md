@@ -1,7 +1,7 @@
 # Troubleshooting
 
 `cluster.check` in `sw-block shell` runs the checks below in the order a start-up fails and prints
-one line per check: `ok`, `FAIL`, `not checked here` or `not applicable`. A `FAIL` line names its section on this page. Each section
+one line per check: `ok`, `FAIL`, `stopped`, `not checked here` or `not applicable`. A `FAIL` line names its section on this page. Each section
 begins with the same one-sentence cure the command prints, then says what you see and how to fix it.
 
 - Checks of blockmaster and the filer run on any machine that reaches them.
@@ -13,6 +13,9 @@ begins with the same one-sentence cure the command prints, then says what you se
 - On the volume host, give `sw-block shell` the host's `-server-id` and one `-status-addr` per volume it serves,
   for example `-server-id s1 -status-addr 127.0.0.1:9203 -status-addr 127.0.0.1:9213`. A volume whose holder's
   status address is not given prints `not checked here: no given -status-addr serves <volume>`, never `FAIL`.
+- A volume stopped on purpose (its holder released its lease cleanly) prints `stopped` in every volume check,
+  never `FAIL`, and does not count against the cluster status. A lease that ran out or was taken by a forced move
+  is not a stop: its checks still fail.
 
 This page and the command come from one list; a test keeps them equal.
 

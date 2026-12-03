@@ -100,6 +100,14 @@ func (s inspectionControlServer) GetClusterStatus(ctx context.Context, q *contro
 		v2.VolumeId = "v2"
 		r.Volumes = append(r.Volumes, v2)
 	}
+	if s.mode == "second-volume-stopped" {
+		// A second volume on the same host, stopped cleanly: the master says
+		// so, its holder is gone (no observation) and its lease is revoked.
+		v2 := proto.Clone(r.Volumes[0]).(*control.VolumeEvidence)
+		v2.VolumeId, v2.Status, v2.Reason = "v2", ops.ObservationStatusStopped, ops.ReasonStoppedCleanly
+		v2.Replicas = []*control.ReplicaEvidence{{ReplicaId: "r2", ServerId: "host-b"}}
+		r.Volumes = append(r.Volumes, v2)
+	}
 	return r, err
 }
 func (s inspectionControlServer) QueryWorkspace(_ context.Context, q *control.WorkspaceVolume) (*control.WorkspaceStatus, error) {
@@ -122,12 +130,14 @@ func (s inspectionControlServer) QueryWorkspace(_ context.Context, q *control.Wo
 		l.Revoking = true
 	case "lease-wrong-holder":
 		l.ReplicaId = "r3"
+	case "second-volume-stopped":
+		l.Revoking = q.GetVolumeId() == "v2"
 	}
 	return &control.WorkspaceStatus{Lease: l}, nil
 }
 func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 	for _, tc := range []struct{ mode, id string }{
-		{"healthy", ""}, {"first-addr-unrelated", ""}, {"first-addr-down", ""}, {"holder-500", "volume.frontend"}, {"second-volume-elsewhere", "volume.frontend"}, {"disabled", "master.lifecycle"}, {"store-missing", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
+		{"healthy", ""}, {"first-addr-unrelated", ""}, {"first-addr-down", ""}, {"holder-500", "volume.frontend"}, {"second-volume-elsewhere", "volume.frontend"}, {"second-volume-stopped", ""}, {"disabled", "master.lifecycle"}, {"store-missing", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
 		{"frontend-false", "volume.frontend"}, {"cut-pending", "volume.cut"}, {"snapshot-overdue", "volume.cut"}, {"missing-cut-fields", "volume.cut"}, {"version-missing", "versions.equal"}, {"version-mismatch", "versions.equal"},
 		{"cleaning-error", "volume.cleaning"}, {"cleaning-not-run", "volume.cleaning"}, {"cleaning-running", "volume.cleaning"}, {"cleaning-missing", "volume.cleaning"},
 		{"missing-cleaning-head-gen", "volume.cleaning"}, {"null-cleaning-head-gen", "volume.cleaning"}, {"missing-cleaning-breakdown", "volume.cleaning"}, {"retention-only", "volume.cleaning"}, {"missing-cleaning-error", "volume.cleaning"}, {"null-cleaning-error", "volume.cleaning"}, {"completed-empty", ""}, {"completed-head-gen-note", ""}, {"failed-head-gen-note", "volume.cleaning"}, {"no-chunk-store", "volume.cut"},
@@ -149,7 +159,7 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 					http.Error(w, "holder failure", http.StatusInternalServerError)
 					return
 				}
-				if tc.mode == "second-volume-elsewhere" && r.URL.Query().Get("volume") == "v2" {
+				if (tc.mode == "second-volume-elsewhere" || tc.mode == "second-volume-stopped") && r.URL.Query().Get("volume") == "v2" {
 					http.NotFound(w, r) // this holder serves v1 only
 					return
 				}
@@ -316,6 +326,15 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 			}
 			if code != 3 {
 				t.Fatalf("expected incomplete only for missing filer, exit=%d out=%s", code, &out)
+			}
+			if tc.mode == "second-volume-stopped" {
+				// Every per-volume check answers stopped for v2, never FAIL, and
+				// v1's checks are unchanged (asserted ok below).
+				for _, id := range []string{"host.heartbeat", "volume.assigned", "volume.lease", "volume.frontend", "volume.chunkstore", "volume.cut", "volume.cleaning", "versions.equal", "clock.skew"} {
+					if r := rows[id]; !strings.Contains(r.Finding, "v2: stopped") {
+						t.Fatalf("a cleanly stopped volume: %+v, want v2 stopped", r)
+					}
+				}
 			}
 			if tc.mode == "completed-head-gen-note" {
 				if finding := rows["volume.cleaning"].Finding; !strings.Contains(finding, "HEAD read unavailable after completed cleaning") {

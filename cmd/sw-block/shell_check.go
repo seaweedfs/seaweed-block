@@ -38,6 +38,10 @@ func checkOK(s string) checkFinding        { return checkFinding{"ok", s, ""} }
 func checkFail(s string) checkFinding      { return checkFinding{"FAIL", s, ""} }
 func checkElsewhere(s string) checkFinding { return checkFinding{"not checked here", s, ""} }
 
+// stoppedFinding is every per-volume check's answer for a volume the master
+// reports stopped cleanly: nothing serves it, on purpose. Not a FAIL.
+var stoppedFinding = checkFinding{"stopped", "stopped cleanly (its holder released the lease); attach it to serve it", ""}
+
 // holderUnreachableCure is the cure of every holder check whose holder status
 // page did not answer: the check's own cure would name a fault it never saw.
 const holderUnreachableCure = "the volume's holder did not answer its status page: check that its blockvolume runs (systemctl status) and that -status-addr is that holder's --status-addr, then run the check again."
@@ -155,7 +159,7 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 				iv := inspectedVolume{evidence: v}
 				iv.lease, iv.leaseErr = client.QueryWorkspace(ctx, &control.WorkspaceVolume{VolumeId: v.VolumeID})
 				iv.local = primaryInspectionHost(v) != "" && primaryInspectionHost(v) == s.serverID
-				if iv.local {
+				if iv.local && v.Status != ops.ObservationStatusStopped {
 					addr, err := s.holderAddress(ctx, v.VolumeID, &iv.holder)
 					switch {
 					case errors.Is(err, errVolumeNotServedHere):
@@ -326,12 +330,14 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 		return checkElsewhere("no selected volume evidence")
 	}
 	state := "ok"
-	allNotApplicable := true
+	allNotApplicable, allStopped := true, true
 	cure, plain := "", false // the failing volumes' cause-specific cure; plain: one failed for the check's own reason
 	parts := []string{}
 	for _, v := range o.volumes {
 		var f checkFinding
-		if local && !v.local {
+		if v.evidence.Status == ops.ObservationStatusStopped {
+			f = stoppedFinding
+		} else if local && !v.local {
 			host := primaryInspectionHost(v.evidence)
 			if host == "" {
 				host = "unknown holder host"
@@ -344,6 +350,9 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 		}
 		if f.Status != "not applicable" {
 			allNotApplicable = false
+		}
+		if f.Status != "stopped" {
+			allStopped = false
 		}
 		if f.Status == "FAIL" {
 			state = "FAIL"
@@ -359,6 +368,8 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 	}
 	if state == "ok" && allNotApplicable {
 		state = "not applicable"
+	} else if state == "ok" && allStopped {
+		state = "stopped"
 	}
 	if plain {
 		cure = "" // a volume failed for the check's own reason: its own cure applies
