@@ -104,7 +104,7 @@ func reportCompletedCutStep(ctx context.Context) {
 // CutWindowError preserves the typed silence cause through storage adapters
 // that conventionally return ctx.Err() after joining their canceled workers.
 func CutWindowError(ctx context.Context, err error) error {
-	if errors.Is(err, ErrChunkCASOutcomeUnknown) {
+	if errors.Is(err, ErrChunkCASOutcomeUnknown) || errors.Is(err, ErrChunkLayerFenced) {
 		return err
 	}
 	if err != nil && !errors.Is(err, ErrCutStalled) && errors.Is(context.Cause(ctx), ErrCutStalled) {

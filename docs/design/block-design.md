@@ -410,7 +410,10 @@ read; retrying the same immutable payload does not renew progress. A silent
 cut returns `cut_stalled` and retains completed immutable work for retry,
 provided no publication is uncertain. An observed manual worker settles a
 lost publish answer by reading HEAD within the same window. A completed
-settlement read renews W and raises the same cut's sequence. A landed
+read of its own proposal renews W and raises its sequence only while authority
+is retained or that proposal is proved landed. A definite foreign-holder fence
+ends the worker without renewal. Inherited publication recovery precedes this
+invocation's own barrier and cannot supply its result. A landed
 proposal succeeds; an unapplied proposal is retried with its uploads kept.
 Unanswered settlement exhausts W as `outcome_unknown`, never `cut_stalled`.
 
@@ -429,6 +432,7 @@ stateDiagram-v2
     Settling --> Published: read-back proves landed / renew W and sequence
     Settling --> Settling: read-back and same-proposal retry / keep uploads
     Settling --> Unknown: W without completed settlement read
+    Settling --> Fenced: authoritative foreign-holder proof / no renewal
 ```
 
 Caller cancellation and explicitly selected absolute deadlines still end work;

@@ -1,8 +1,8 @@
 # CutTime r8b
 
 The supplied r8b refinement adds PublishLost, Settle, SettleStall and
-CliServerUnknown. A completed settlement read both renews the worker's
-window and raises its CLI sequence. The lost publication either succeeds
+CliServerUnknown. A completed own-proposal settlement read with retained authority or landed proof
+renews the worker's window and raises its CLI sequence. The lost publication either succeeds
 from HEAD or re-proposes with immutable uploads kept; unanswered settlement
 is typed unknown, never a false cut_stalled failure. `recorded-r8b/RESULT.txt`
 preserves the supplied exhaustive 42/42 result: four safe configurations,
@@ -11,15 +11,23 @@ The model also contains the separate detach waiter refinement; this change
 projects its manual-cut settlement path only.
 
 Projection: `captureManualCut` keeps capture and the original pending
-proposal while `resolvePendingWithProgress` reads/re-proposes it. A successful
-read reports the shared progress step. The registered worker follows layer
+proposal while `resolvePendingWithProgress` reads/re-proposes it. A successful read of this invocation's own proposal reports the shared progress
+step only if it proves publication or retains publication authority. A definite
+foreign-holder fence terminates without renewing the window or sequence.
+An inherited pending proposal is recovered before this invocation takes its own
+barrier; its old result cannot satisfy the new invocation. The registered worker follows layer
 and control cancellation and is joined before close. The CLI handles the
 same ID's terminal settlement unknown without another POST or another Wc.
 `TestManualCutSettlesLostPublicationWithoutUploadingAgain` covers landed and
 unapplied lost answers, one upload and own-sequence renewal;
 `TestManualCutUnansweredSettlementIsUnknownNeverStalled` covers silence;
 `TestCutCLISettlementUnknownEndsWithoutRepostingOrWaitingAnotherWindow`
-covers terminal observation. Native/race qualification remains owed.
+covers terminal observation. `TestManualCutForeignHeadFenceTerminatesSettlement`
+proves an authoritative fence ends settlement and releases capture without a
+foreign-read sequence rise. `TestManualCutInheritedPublicationCannotReplaceItsOwnBarrier`
+proves recovery of an earlier publication cannot skip the current barrier. These
+are projection corrections to own-proposal settlement and the existing holder
+fence, not new model transitions. Native/race qualification remains owed.
 
 ## Earlier r6 handle projection
 

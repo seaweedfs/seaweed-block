@@ -1,11 +1,88 @@
 package storage
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"testing"
 	"time"
 )
+
+func TestManualCutForeignHeadFenceTerminatesSettlement(t *testing.T) {
+	_, f, l, _ := precopyLayer(t, 1024, 1)
+	reads := 0
+	f.mu.Lock()
+	f.casModes = []fakeCASMode{casUnknownNotApplied}
+	f.afterCAS = func(f *fakeChunkRemote) {
+		f.onGetHead = func(f *fakeChunkRemote) {
+			reads++
+			if reads == 1 {
+				f.failGet = errors.New("lost read-back")
+				return
+			}
+			f.failGet = nil
+			if reads == 2 {
+				f.head.Gen++
+				f.head.Epoch++
+				f.head.Holder = "foreign-holder"
+			}
+		}
+	}
+	f.mu.Unlock()
+	// The independent deadline bounds a broken worker whose foreign reads
+	// keep renewing its window; the fixed worker must finish before it fires.
+	root, stop := context.WithTimeout(ctTimeout(t), 500*time.Millisecond)
+	defer stop()
+	ctx, cancel := WithCutProgressWindow(root, time.Second)
+	defer cancel()
+	work, err := AdmitManualChunkCut(ctx, l, "foreign-fence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = work(ctx)
+	if !errors.Is(err, ErrChunkLayerFenced) || errors.Is(err, ErrChunkCASOutcomeUnknown) || root.Err() != nil || reads != 2 {
+		t.Fatalf("fence did not terminate: err=%v root=%v reads=%d", err, root.Err(), reads)
+	}
+	if sequence := CutProgressSequence(ctx); sequence != 1 {
+		t.Fatalf("foreign HEAD renewed own progress: sequence=%d", sequence)
+	}
+	if !l.capMu.TryLock() {
+		t.Fatal("fenced worker retained capture")
+	}
+	l.capMu.Unlock()
+}
+
+func TestManualCutInheritedPublicationCannotReplaceItsOwnBarrier(t *testing.T) {
+	s, f, l, writes := precopyLayer(t, 1024, 1)
+	f.mu.Lock()
+	f.casModes = []fakeCASMode{casAppliedLost}
+	f.afterCAS = func(f *fakeChunkRemote) { f.failGet = errors.New("lost old publication read-back") }
+	f.mu.Unlock()
+	if _, err := l.Cut(ctTimeout(t)); !errors.Is(err, ErrChunkCASOutcomeUnknown) {
+		t.Fatalf("prepare inherited pending proposal: %v", err)
+	}
+	writes.write(t, s, 2, 0x77)
+	want := s.NextLSN() - 1
+	barriers := 0
+	l.testBeforeBarrierLockHook = func() { barriers++ }
+	f.mu.Lock()
+	f.onGetHead = func(f *fakeChunkRemote) {
+		// Recovery inside capture fails once; the wrapper's read then lands.
+		f.onGetHead = func(f *fakeChunkRemote) { f.failGet = nil }
+	}
+	f.mu.Unlock()
+	ctx, cancel := WithCutProgressWindow(ctTimeout(t), time.Second)
+	defer cancel()
+	work, err := AdmitManualChunkCut(ctx, l, "new-cut")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := work(ctx)
+	if err != nil || r.H != want || barriers != 1 {
+		t.Fatalf("inherited proposal substituted for new cut: H=%d want=%d barriers=%d err=%v", r.H, want, barriers, err)
+	}
+	assertEveryHeadIsPrefixImage(t, f, writes)
+}
 
 func TestManualCutSettlesLostPublicationWithoutUploadingAgain(t *testing.T) {
 	for _, mode := range []fakeCASMode{casAppliedLost, casUnknownNotApplied} {

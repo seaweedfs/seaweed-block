@@ -281,3 +281,4 @@ core/storage/chunk_manual_cut.go	CutTime.Settle
 core/storage/chunk_manual_cut.go	CutTime.SettleStall
 core/storage/chunk_layer.go	CutTime.Settle
 cmd/sw-block/cut_progress_poll.go	CutTime.CliServerUnknown
+core/storage/chunk_manual_cut.go	HolderInterface.Fence

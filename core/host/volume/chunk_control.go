@@ -406,6 +406,8 @@ func chunkErrorCode(err error) (int, string, bool) {
 		// A possibly landed publication cannot be reported as a failed cut,
 		// even when its settlement also exhausted the progress window.
 		return http.StatusServiceUnavailable, chunkstore.CodeOutcomeUnknown, true
+	case errors.Is(err, storage.ErrChunkLayerFenced):
+		return http.StatusConflict, codeFenced, false
 	case errors.Is(err, storage.ErrCutStalled):
 		return http.StatusServiceUnavailable, "cut_stalled", true
 	case errors.As(err, &pass):
@@ -437,8 +439,6 @@ func chunkErrorCode(err error) (int, string, bool) {
 		return http.StatusConflict, "layout_refused", false
 	case errors.As(err, &ce):
 		return catalogStatus(ce.Code), ce.Code, ce.Retryable
-	case errors.Is(err, storage.ErrChunkLayerFenced):
-		return http.StatusConflict, codeFenced, false
 	case errors.Is(err, storage.ErrChunkLSNBehind):
 		return http.StatusConflict, codeLSNBehind, false
 	case errors.Is(err, durable.ErrChunkAwaitingAuthority):

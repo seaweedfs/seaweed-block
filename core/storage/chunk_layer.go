@@ -2755,7 +2755,9 @@ func (l *chunkLayerImpl) resolvePendingWithProgress(ctx context.Context, complet
 	reproposed := false
 	read := func() (chunkHead, error) {
 		head, err := readChunkHead(ctx, l.remote)
-		if err == nil && completedRead != nil {
+		// A foreign owner that disproves our proposal is an authoritative
+		// fence, not progress of this cut's settlement.
+		if err == nil && completedRead != nil && (proposalLanded(head, *pending, base.Gen, changes, marked) || !l.publicationOwnerChanged(head)) {
 			completedRead()
 		}
 		return head, err

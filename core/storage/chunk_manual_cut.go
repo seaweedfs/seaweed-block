@@ -108,33 +108,51 @@ func (l *chunkLayerImpl) captureManualCut(ctx context.Context) (ChunkCutResult, 
 	defer done()
 	ctx, cancel := l.opCtx(ctx)
 	defer cancel()
+	l.stMu.Lock()
+	inherited := l.pending
+	l.stMu.Unlock()
+	definiteFence := func(err error) bool {
+		return errors.Is(err, errChunkLayerFenced) && !errors.Is(err, errChunkCASOutcomeUnknown)
+	}
 	r, err := l.captureLocked(ctx, false)
 	for err != nil {
+		if definiteFence(err) {
+			return r, err
+		}
 		l.stMu.Lock()
 		if l.pending == nil {
 			l.stMu.Unlock()
 			return r, CutWindowError(ctx, err)
 		}
 		proposal, base := copyHead(*l.pending), l.pendingBase
+		own := l.pending != inherited
 		changes, marked, result := l.pendingChanges, l.pendingMarked, l.pendingCut
 		l.stMu.Unlock()
 		if ctx.Err() != nil {
 			// Do not wrap the stalled cause: publication may already have landed.
 			return ChunkCutResult{}, fmt.Errorf("%w: manual cut settlement stopped: %v", errChunkCASOutcomeUnknown, context.Cause(ctx))
 		}
-		err = l.resolvePendingWithProgress(ctx, func() { reportCompletedCutStep(ctx) })
+		var completedRead func()
+		if own {
+			completedRead = func() { reportCompletedCutStep(ctx) }
+		}
+		err = l.resolvePendingWithProgress(ctx, completedRead)
 		if err == nil {
 			l.stMu.Lock()
 			head := l.wholeHeadLocked()
 			landed := proposalLanded(head, proposal, base.Gen, changes, marked)
 			result.Head = l.resultHead(head)
 			l.stMu.Unlock()
-			if landed {
+			if landed && own {
 				return result, nil
 			}
-			// A definite non-publication can retry capture using retained work.
+			// Recovery of an inherited proposal is not this invocation's cut.
+			// Take our own barrier even when that earlier publication landed.
 			r, err = l.captureLocked(ctx, false)
 			continue
+		}
+		if definiteFence(err) {
+			return ChunkCutResult{}, err
 		}
 		// Failed reads do not renew the window. Avoid a hot retry loop when
 		// an unavailable remote answers immediately rather than timing out.
