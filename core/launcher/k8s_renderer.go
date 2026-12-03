@@ -114,8 +114,8 @@ func RenderBlockVolumeDeployments(plan lifecycle.BlockVolumeWorkloadPlan, cfg K8
 		if err != nil {
 			return nil, err
 		}
-		volumeMounts := []volumeMount{{Name: "state", MountPath: stateMountPath}}
-		volumes := []volume{stateVolume(cfg)}
+		volumeMounts := []volumeMount{{Name: "state", MountPath: stateMountPath}, {Name: "locks", MountPath: durable.HostVolumeLockDir}}
+		volumes := []volume{stateVolume(cfg), lockVolume()}
 		if cfg.MasterTLSSecretPrefix != "" {
 			secret, err := masterTLSSecretName(cfg.MasterTLSSecretPrefix, replica.ServerID)
 			if err != nil {
@@ -402,22 +402,47 @@ func blockVolumeStatusPort(plan lifecycle.BlockVolumeWorkloadPlan, replica lifec
 	return port, nil
 }
 
+// blockVolumeUID is the image's user (the blockvolume container runs as it
+// unless it needs privileges).
+const blockVolumeUID = "65532:65532"
+
+// lockVolume is the node's host volume lock directory: one directory per
+// node, so a second process for a volume on that node is refused whichever
+// pod runs it.
+func lockVolume() volume {
+	return volume{Name: "locks", HostPath: &hostPath{Path: durable.HostVolumeLockDir, Type: "DirectoryOrCreate"}}
+}
+
 func blockVolumeInitContainers(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.BlockVolumeReplicaWorkload, cfg K8sRenderConfig) []container {
+	// The kubelet creates a missing lock directory as root; the image's user
+	// must own it to create its lock files (as the tmpfiles.d entry does on a
+	// systemd host).
+	out := []container{{
+		Name:    "lock-permissions",
+		Image:   cfg.Image,
+		Command: []string{"/bin/sh", "-c"},
+		Args:    []string{fmt.Sprintf("chown %s %q && chmod 0700 %q", blockVolumeUID, durable.HostVolumeLockDir, durable.HostVolumeLockDir)},
+		VolumeMounts: []volumeMount{{
+			Name:      "locks",
+			MountPath: durable.HostVolumeLockDir,
+		}},
+		SecurityContext: &containerSecurityContext{RunAsUser: int64Ptr(0)},
+	}}
 	if cfg.StateHostPathBase == "" {
-		return nil
+		return out
 	}
 	root := durableRoot(plan, replica, cfg)
-	return []container{{
+	return append(out, container{
 		Name:    "state-permissions",
 		Image:   cfg.Image,
 		Command: []string{"/bin/sh", "-c"},
-		Args:    []string{fmt.Sprintf("mkdir -p %q && chown -R 65532:65532 %q", root, root)},
+		Args:    []string{fmt.Sprintf("mkdir -p %q && chown -R %s %q", root, blockVolumeUID, root)},
 		VolumeMounts: []volumeMount{{
 			Name:      "state",
 			MountPath: stateMountPath,
 		}},
 		SecurityContext: &containerSecurityContext{RunAsUser: int64Ptr(0)},
-	}}
+	})
 }
 
 func durableRoot(plan lifecycle.BlockVolumeWorkloadPlan, replica lifecycle.BlockVolumeReplicaWorkload, cfg K8sRenderConfig) string {
