@@ -104,7 +104,11 @@ func TestOpsChunkTransportFailureMatrix(t *testing.T) {
 					var out, diag bytes.Buffer
 					exit := runOpsChunk(args, &out, &diag)
 					e := chunkErrorOut(t, out.String())
-					if calls.Load() == 0 || exit != 1 || e.Code != "remote_unavailable" || !e.Retryable {
+					wantCode, wantRetry := "remote_unavailable", true
+					if failure.name == "rpc-canceled" {
+						wantCode, wantRetry = "canceled", false
+					}
+					if calls.Load() == 0 || exit != 1 || e.Code != wantCode || e.Retryable != wantRetry {
 						t.Errorf("calls=%d exit=%d answer=%+v", calls.Load(), exit, e)
 					}
 				})

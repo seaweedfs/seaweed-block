@@ -99,7 +99,7 @@ func TestCatalogTransportClassificationKeepsDefiniteAnswers(t *testing.T) {
 	}{
 		{"wrapped", fmt.Errorf("lookup: %w", unavailable), "remote_unavailable", true},
 		{"deadline", errors.Join(context.DeadlineExceeded, unavailable), "deadline_exceeded", true},
-		{"caller cancellation", errors.Join(context.Canceled, unavailable), "internal", false},
+		{"caller cancellation", errors.Join(context.Canceled, unavailable), "canceled", false},
 		{"identity", errors.Join(layout.ErrIdentity, unavailable), "identity_mismatch", false},
 		{"catalog", &chunkstore.CatalogError{Code: "outcome_unknown", Retryable: true, Err: unavailable}, "outcome_unknown", true},
 		{"permission", status.Error(codes.PermissionDenied, "refused"), "internal", false},

@@ -44,7 +44,7 @@ func bCatalog(name, filer, base string, writes bool, timeout time.Duration, stdo
 	}
 	f, closeFn, err := dialChunkFiler(filer)
 	if err != nil {
-		if chunkTransportFailure(err) {
+		if chunkCanceled(err) || chunkTransportFailure(err) {
 			return nil, nil, chunkResult(name, nil, err, stdout, stderr)
 		}
 		return nil, nil, chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
@@ -145,7 +145,7 @@ func (c *bCommand) run(args []string, writes bool, refs func() error, do func(co
 		return chunkFail(name, c.stdout, c.stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
 	}
 	if err := refs(); err != nil {
-		if chunkTransportFailure(err) {
+		if chunkCanceled(err) || chunkTransportFailure(err) {
 			return chunkResult(name, nil, err, c.stdout, c.stderr)
 		}
 		if status.Code(err) == codes.NotFound { // the master does not know the volume

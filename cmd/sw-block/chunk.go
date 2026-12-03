@@ -76,7 +76,7 @@ func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunks
 	switch {
 	case err == nil:
 		return -1
-	case chunkTransportFailure(err):
+	case chunkCanceled(err) || chunkTransportFailure(err):
 		return chunkResult(name, nil, err, stdout, stderr)
 	case errors.Is(err, chunkstore.ErrNotSingleFiler):
 		return chunkFail(name, stdout, stderr, ops.VolumeStatusExitInvalid, codeBadRequestCLI, err.Error(), false)
@@ -353,6 +353,8 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 		switch {
 		case errors.As(err, &ce):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, ce.Code, ce.Detail(), ce.Retryable)
+		case chunkCanceled(err):
+			return chunkFail(name, stdout, stderr, chunkExitFailed, codeCanceledCLI, "operation interrupted by its caller", false)
 		case errors.Is(err, context.DeadlineExceeded):
 			return chunkFail(name, stdout, stderr, chunkExitFailed, chunkstore.CodeDeadlineExceeded, err.Error(), true)
 		case chunkTransportFailure(err):
@@ -378,6 +380,7 @@ func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 // CLI-side error codes, the same as the routes' (B9 §2.2 and the rulings
 // of 2026-11-15).
 const (
+	codeCanceledCLI    = "canceled"
 	codeBadRequestCLI  = "bad_request"
 	codeInternalCLI    = "internal"
 	codeUnavailableCLI = "remote_unavailable"

@@ -12,7 +12,9 @@ import (
 )
 
 // chunkTransportFailure classifies transport provenance, never diagnostic text.
-// A caller's own cancellation/deadline is not evidence of a remote failure.
+// Cancellation and wrapped caller deadlines are not remote failures. A gRPC
+// DeadlineExceeded status alone can be a remote request timeout; callers with
+// their own context must retain its cause separately.
 // Known catalog/kernel outcomes keep priority in chunkResult.
 func chunkTransportFailure(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
@@ -28,7 +30,7 @@ func chunkTransportFailure(err error) bool {
 		return false
 	}
 	switch status.Code(err) {
-	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled:
+	case codes.Unavailable, codes.DeadlineExceeded:
 		return true
 	}
 	var address *net.AddrError
@@ -38,4 +40,14 @@ func chunkTransportFailure(err error) bool {
 	}
 	var network net.Error
 	return errors.As(err, &network)
+}
+
+// gRPC cancellation does not wrap context.Canceled. Keep it distinct from an
+// unavailable remote, including when a boundary has wrapped the status.
+func chunkCanceled(err error) bool {
+	var catalog *chunkstore.CatalogError
+	if errors.As(err, &catalog) || (layoutCode(err) != "" && !errors.Is(err, layout.ErrHolderActive)) {
+		return false
+	}
+	return errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
 }

@@ -114,7 +114,7 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	}
 	f, closeFn, err := dialChunkFiler(filer)
 	if err != nil {
-		if chunkTransportFailure(err) {
+		if chunkCanceled(err) || chunkTransportFailure(err) {
 			return verifyIncomplete(layout.VerifyResult{}, err, stdout, stderr)
 		}
 		return usage(err.Error())
@@ -280,7 +280,9 @@ func verifyIncomplete(res layout.VerifyResult, err error, stdout, stderr io.Writ
 		Verify layout.VerifyResult `json:"verify"`
 	}{Verify: res}
 	body.Code, body.Message = codeInternalCLI, err.Error()
-	if chunkTransportFailure(err) {
+	if chunkCanceled(err) {
+		body.Code, body.Message = codeCanceledCLI, "operation interrupted by its caller"
+	} else if chunkTransportFailure(err) {
 		body.Code, body.Retryable = codeUnavailableCLI, true
 	}
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled) {
