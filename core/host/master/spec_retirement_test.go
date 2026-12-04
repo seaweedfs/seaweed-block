@@ -642,6 +642,15 @@ func TestRetireHostDeletionProofKeepsSecondLiveVolume(t *testing.T) {
 // reconstructs a conservative lease floor, although the delete already waited
 // out the real grant before writing its terminal HEAD.
 func TestRetireHostAfterDeletedVolumeSpecRemovalAndRestart(t *testing.T) {
+	testRetireHostDeletedVolumeRestart(t, false)
+}
+
+func TestRetireHostDeletedVolumeAfterRestartHorizon(t *testing.T) {
+	testRetireHostDeletedVolumeRestart(t, true)
+}
+
+func testRetireHostDeletedVolumeRestart(t *testing.T, afterHorizon bool) {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("Linux lifecycle/authority directory fsync restart witness")
 	}
@@ -696,7 +705,12 @@ func TestRetireHostAfterDeletedVolumeSpecRemovalAndRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	restarted := time.Now()
 	t.Cleanup(func() { closeTestMaster(t, fresh) })
+	// The original fixture's setup budget must not consume the real restart
+	// horizon. This control leaves the restarted publisher's clock untouched.
+	ctx, cancel := context.WithTimeout(t.Context(), 90*time.Second)
+	defer cancel()
 	if _, ok := fresh.noWork.Load("gone"); ok {
 		t.Fatal("restart retained the disposable cache")
 	}
@@ -715,6 +729,21 @@ func TestRetireHostAfterDeletedVolumeSpecRemovalAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer c.Close()
+	if afterHorizon {
+		// Production defaults: reload + 30 s TTL + 20 s clock-skew margin.
+		// Measuring from New's return is later than the actual reload point.
+		const restartHorizon = 30*time.Second + 20*time.Second
+		timer := time.NewTimer(time.Until(restarted.Add(restartHorizon)))
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			t.Fatalf("post-horizon control cancelled before waiting: %v", ctx.Err())
+		}
+		if err := fresh.Publisher().NoLiveWorkspaceLease(ctx, "gone"); err != nil {
+			t.Fatalf("lease still live after real restart horizon: %v", err)
+		}
+	}
 	if _, err := control.NewLifecycleServiceClient(c).RetireHost(ctx, &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"}); err != nil {
 		t.Fatalf("completed delete holds host after spec removal and restart (HEAD reads=%d): %v", reads.Load(), err)
 	}
