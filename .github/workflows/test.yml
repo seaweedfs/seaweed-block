@@ -272,6 +272,8 @@ jobs:
           # The known-zero acceptance's first-start crash step holds a test-only
           # blockvolume (build tag kzhold, never released) at a chosen point.
           go build -tags kzhold -o "$RUNNER_TEMP/blockvolume-kzhold" ./cmd/blockvolume
+          # sw-block demo's red: a test-only sw-block (build tag demofault, never released) that alters the restored volume.
+          go build -tags demofault -o "$bins/sw-block-demofault" ./cmd/sw-block
           echo "SWBLOCK_TEST_BINS=$bins" >>"$GITHUB_ENV"
           echo "KZ_HOLD_BIN=$RUNNER_TEMP/blockvolume-kzhold" >>"$GITHUB_ENV"
 

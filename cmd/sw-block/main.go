@@ -97,6 +97,9 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if args[0] == "mini" {
 		return runMini(args[1:], stdout, stderr)
 	}
+	if args[0] == "demo" {
+		return runDemo(args[1:], stdout, stderr)
+	}
 	if args[0] == "volume" {
 		return runVolume(args[1:], stdout, stderr)
 	}

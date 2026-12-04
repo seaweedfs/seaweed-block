@@ -319,6 +319,30 @@ func (r *miniRun) ready(ctx context.Context, c *miniChild, ports ...int) error {
 	}
 }
 
+// resolveLayoutID looks up volume's layout id through blockmaster,
+// retrying while blockmaster registers it, bounded by miniResolveWait.
+func (r *miniRun) resolveLayoutID(ctx context.Context, master, volume string) (string, error) {
+	deadline := time.Now().Add(miniResolveWait)
+	for {
+		rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
+		id, err := resolveVolumeID(rctx, master, volume)
+		rcancel()
+		if err == nil {
+			return id.String(), nil
+		}
+		if d := r.dead(); d != nil {
+			return "", fmt.Errorf("%s exited while resolving %s's layout id: %v", d.name, volume, d.err)
+		}
+		if ctx.Err() != nil || time.Now().After(deadline) {
+			return "", fmt.Errorf("resolve %s's layout id: %v", volume, err)
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+	}
+}
+
 // dead is the first child that has exited, if any.
 func (r *miniRun) dead() *miniChild {
 	for _, c := range r.children {
@@ -520,25 +544,8 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 	layoutID := ""
 	if chunk {
 		fmt.Fprintf(stdout, "+ sw-block ops volume resolve --master %s %s\n", loopback(cfg.Ports.Master), miniVolume)
-		deadline := time.Now().Add(miniResolveWait)
-		for {
-			rctx, rcancel := context.WithTimeout(ctx, 5*time.Second)
-			id, err := resolveVolumeID(rctx, loopback(cfg.Ports.Master), miniVolume)
-			rcancel()
-			if err == nil {
-				layoutID = id.String()
-				break
-			}
-			if d := r.dead(); d != nil {
-				return fail(fmt.Errorf("%s exited while resolving %s's layout id: %v", d.name, miniVolume, d.err))
-			}
-			if ctx.Err() != nil || time.Now().After(deadline) {
-				return fail(fmt.Errorf("resolve %s's layout id: %v", miniVolume, err))
-			}
-			select {
-			case <-ctx.Done():
-			case <-time.After(time.Second):
-			}
+		if layoutID, err = r.resolveLayoutID(ctx, loopback(cfg.Ports.Master), miniVolume); err != nil {
+			return fail(err)
 		}
 	}
 	vc, err := r.start("blockvolume", volume, miniVolumeArgs(cfg, chunk, layoutID))

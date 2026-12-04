@@ -121,8 +121,18 @@ export PATH="$PWD:$PATH"     # so the sw-block commands that mini prints run as 
 # blockvolume keeps one lock per volume here, so only one live process serves a volume on a host:
 sudo install -d -m 0755 -o root -g root /run/sw-block
 sudo install -d -m 0755 -o "$USER" -g "$(id -gn)" /run/sw-block/locks
+./sw-block demo --weed /path/to/weed           # from v1.1.2: the whole path once, then stops; no sudo
 ./sw-block mini --dir ./swb-mini --weed /path/to/weed
 ```
+
+`demo` runs the main path once and prints one `OK` line per step: it starts `weed mini`, `blockmaster` and volume
+`v1` (64 MiB) on loopback, writes 4 sample regions to `v1` over NVMe/TCP from its own process, takes a snapshot (an
+incremental checkpoint confirmed in SeaweedFS), overwrites `v1`, restores the snapshot into a new volume `v2` and
+checks that `v2` holds the snapshot's data byte for byte. It exits 1 at the first step that fails, with the
+services' logs in the run directory it names. Everything it writes, the volume locks included, is under that
+directory (`--dir`, default a new temporary directory, removed after a successful run unless `--keep`). It writes
+block regions, not files: for a filesystem, use `mini`, attach `v1` with the `nvme connect` it prints, then `mkfs` and
+`mount` it as any disk (root).
 
 A failed start leaves `--dir` behind: start again with a new `--dir`, or on the same one with `--reuse`.
 
@@ -132,7 +142,7 @@ A failed start leaves `--dir` behind: start again with a new `--dir`, or on the 
   snapshot commands. After the connect, `sudo nvme list` shows the disk's device (for example `/dev/nvme0n1`).
 - Snapshots of `v1` work at once, through the `sw-block ops chunk snapshot` command it prints. A scheduled
   `sched-<time>` snapshot also appears soon after the start. A restore into a new volume does not run inside `mini`
-  yet; use the standalone setup for it.
+  yet (`demo` shows one); use the standalone setup for it.
 - To stop: unmount `v1`, run the `sudo nvme disconnect` that `mini` printed, then press Ctrl-C.
 
 **Next:**
