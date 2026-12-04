@@ -8,6 +8,8 @@ package link
 import (
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
+
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/backoff"
 	"google.golang.org/grpc/credentials/insecure"
@@ -18,6 +20,7 @@ import (
 func Dial(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	all := make([]grpc.DialOption, 0, len(opts)+1)
 	all = append(all, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	all = append(all, answer.ClientOptions()...)
 	all = append(all, opts...)
 	return grpc.NewClient(target, all...)
 }
@@ -26,7 +29,7 @@ func Dial(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
 // caller supplies the transport credentials (no default is added). It is the
 // one place a link with caller-chosen options is built.
 func DialWith(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
-	return grpc.NewClient(target, opts...)
+	return grpc.NewClient(target, append(answer.ClientOptions(), opts...)...)
 }
 
 // ServerConfig is a server's interceptor chain; the zero value has none.

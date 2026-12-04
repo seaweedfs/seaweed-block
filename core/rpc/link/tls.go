@@ -7,6 +7,8 @@ import (
 	"os"
 	"time"
 
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
+
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
@@ -103,7 +105,13 @@ func ClientCredentials(f TLSFiles, serverName string) (grpc.DialOption, error) {
 			return f.loadPair()
 		},
 	}
-	return grpc.WithTransportCredentials(credentials.NewTLS(cfg)), nil
+	creds, evidence := answer.ObserveCredentials(credentials.NewTLS(cfg))
+	return clientTLSOption{DialOption: grpc.WithTransportCredentials(creds), evidence: evidence}, nil
+}
+
+type clientTLSOption struct {
+	grpc.DialOption
+	evidence *answer.HandshakeEvidence
 }
 
 // MasterConnectionAge is how long blockmaster keeps one client connection
@@ -128,6 +136,9 @@ func ConnectionAge(age time.Duration) grpc.ServerOption {
 func DialMaster(target string, tls grpc.DialOption, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	if tls == nil {
 		return Dial(target, opts...)
+	}
+	if observed, ok := tls.(clientTLSOption); ok {
+		opts = append([]grpc.DialOption{grpc.WithChainUnaryInterceptor(observed.evidence.UnaryInterceptor), grpc.WithChainStreamInterceptor(observed.evidence.StreamInterceptor)}, opts...)
 	}
 	return DialWith(target, append([]grpc.DialOption{tls}, opts...)...)
 }
