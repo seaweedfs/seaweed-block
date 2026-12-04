@@ -128,12 +128,17 @@ systemd and root access.
    curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/sw-block-$TAG-linux-amd64.tar.gz
    curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/$TAG/SHA256SUMS
    sha256sum -c --ignore-missing SHA256SUMS     # sw-block-<TAG>-linux-amd64.tar.gz: OK
-   tar -xzf sw-block-$TAG-linux-amd64.tar.gz --strip-components=1
-   sha256sum -c SHA256SUMS                      # all four: OK
+   tar -xzf sw-block-$TAG-linux-amd64.tar.gz --strip-components=1   # v1.1.0 (see below for v1.1.1 and later)
+   sha256sum -c SHA256SUMS                      # v1.1.0: all four OK
 
    ./blockvolume --version      # revision=<commit>
    git rev-parse HEAD           # the same commit (v1.1.0 is ff6b0b1bb481d22ee2abc9206bf1ef19938787f5)
    ```
+
+   From v1.1.1 the archive is flat (`blockmaster`, `blockvolume` and `sw-block` at its top) and `SHA256SUMS` lists
+   only the archive: check the archive as above, then extract it without `--strip-components`
+   (`tar -xzf sw-block-$TAG-linux-amd64.tar.gz`). The binaries themselves are checked by `--version`: each must
+   print the tag's commit, as `git rev-parse HEAD` shows it.
 
    Releases without a tarball (v1.0.x) take the binaries from the **release image**, which needs Docker or Podman
    (`docker.io` on Ubuntu; `podman podman-docker` on RHEL):
@@ -343,8 +348,9 @@ first`). Otherwise it:
 2. stops the unit;
 3. ends with `recovery point in the object store: the cut at <time>` (exit 0).
 
-The unit stays enabled and starts again at boot. To start it now, run `sudo /usr/local/bin/sw-block volume start v1 ...`
-with the same flags.
+A stop prints its mode. With this host's live binding, it performs a clean release and retains that binding; `sudo /usr/local/bin/sw-block volume start v1 ...` with the same flags obtains epoch+1 through a same-host clean move before enabling the unit. No admin preparation is needed between stop and start. A direct unit restart cannot reuse the released old epoch (exit 79). A lost-answer rerun uses the master's visible grant without resending the move. Without a binding for this host, stop uses the v1.1.0 path (cut, unit stop, no revoke), and start uses the existing line after checking the master-reported owner. START reads the master's current-holder fact, never infers ownership from prepared bindings. An unknown/inconsistent owner or a volume served elsewhere is refused without force advice. A revoked bound line without its recorded ACK is refused with exit 2; only a proven local owner gets an explicit force-move command and the warning that it may lose writes after the last published HEAD. Start never forces automatically. During a CLI-first upgrade, a successful reply from the preceding master version omits the current-holder, never-published and owner-unreadable markers. Start and stop use the legacy path then: cut and unit stop without a new revoke, and start on the existing authority path. A new master sets owner-unreadable when it cannot prove the current owner; automatic start/release refuse, while repair and read-only queries keep the full status. An operator who independently knows the correct host must select any forced move's `--target-host`; START does not select it. See [ownership observation](design/volume-start-ownership.md).
+
+A successful `volume stop` disables the unit so it stays stopped across reboot. `volume start` enables it again. If disabling fails after the unit stops, stop returns an error and asks for a rerun.
 
 Running the stop again on a stopped volume answers `not running (inactive): nothing to cut or stop` (exit 0). When
 you know no guest uses the volume (for example, a killed VM), add `--force`.
@@ -366,8 +372,8 @@ sw-block ops chunk snapshots --volume v1 --master 127.0.0.1:9180 --chunk-filer 1
 `sudo /usr/local/bin/sw-block volume backup v1 --name bk1` takes the same kind of snapshot through the volume's unit.
 
 - **Scheduled snapshots.** Holders take them by default, so a `sched-...` snapshot also appears.
-- **`chunkCount`.** v1.1.0 does not fill this field of the answer; it is always 0. To count a volume's chunks, run
-  verify (below).
+- **`chunkCount`.** v1.1.0 does not fill this field of the answer; it is always 0. v1.1.1 omits the field. To count
+  a volume's chunks, run verify (below).
 - **Repeating a request.** The same name with a new request id is refused (`snapshot_exists`, exit 1). The same
   request id replays the first answer.
 
@@ -487,8 +493,9 @@ A deleted name is never created again. To delete the restored volume `v2`:
    sudo rm /etc/sw-block/volumes/v2.env
    ```
 
-5. **(v1.1.0) Remove the leftover list pages** (section 11). This step is needed only if a snapshot of the volume
-   was deleted; otherwise there is nothing to remove, and the command answers the same way (HTTP 204). The `v2-<id8>`
+5. **(v1.1.0 only) Remove the leftover list pages** (section 11). From v1.1.1 the delete removes them itself. On
+   v1.1.0 this step is needed only if a snapshot of the volume was deleted; otherwise there is nothing to remove,
+   and the command answers the same way (HTTP 204). The `v2-<id8>`
    value is the directory from the delete's answer:
 
    ```sh
@@ -571,10 +578,11 @@ writing the v1.0 format until you finalize. Until then you can go back.
    - **JSON only.** The typed codes (`FORMAT_HOSTS_TOO_OLD`, and `HOST_HOLDS_WORK` below) appear only with `--json`.
      Plain output says `refused`.
 
-6. **Restart each holder after the finalize** (`sudo systemctl restart sw-blockvolume@<volume>`). A holder keeps the
-   format level it attached at until it restarts: its `/status` shows `"FormatLevel":0`. Until then, its cuts fail
-   with `format_level_below_head_version`, and snapshots answer `no_progress ... snapshot stalled`. After the
-   restart, the same snapshot request id settles within about a minute.
+6. **The holders take the finalized level.** A v1.1.1 holder adopts it at its next lease renewal, with no restart:
+   its `/status` shows `"FormatLevel":1` and its cuts and snapshots follow. A v1.1.0 holder keeps the level it
+   attached at until it restarts (`sudo systemctl restart sw-blockvolume@<volume>`): its `/status` shows
+   `"FormatLevel":0`, its cuts fail with `format_level_below_head_version`, and snapshots answer
+   `no_progress ... snapshot stalled`. After the restart, the same snapshot request id settles within about a minute.
 
 7. **Retire** a host that holds nothing and will not come back:
 
@@ -716,18 +724,18 @@ says otherwise.
 | `BINARY_TOO_OLD` | move preview | The move target runs an older binary. | Upgrade the target, or choose another. |
 | `SIZE_REQUIRES_FORMAT_LEVEL_1` (exit 78) | `ops volume create` | A volume above 256 GiB before the finalize. | Finalize (section 7), or use a smaller volume. (From the cluster spec, this is a blockmaster log line, section 3.) |
 | `deadline_exceeded` (retryable) | verify and others | The window or deadline passed: a verify pass stopped without progress. | Retry. If it repeats, look for a slow filer or a starved disk. |
-| `remote_unavailable` (retryable) | holder calls | The filer or master could not be reached. | Retry once it is reachable. |
-| `internal` | `ops chunk` commands with `--chunk-filer` | In v1.1.0, also what an unreachable filer gives (not yet typed `remote_unavailable`). `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. | Check the filer address and that the filer runs, then retry. |
+| `remote_unavailable` (retryable) | holder calls; from v1.1.1 every `ops chunk` command that contacts a filer or master | The filer or master could not be reached. From v1.1.1 the CLI exits 75. | Retry once it is reachable, with the same request id. |
+| `internal` | `ops chunk` commands with `--chunk-filer` | v1.1.0 only: also what an unreachable filer gives, and `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. From v1.1.1 these are `remote_unavailable`. | Check the filer address and that the filer runs, then retry. |
 | `not_admitted` | restore | The target is not in the cluster spec. The printed cure (`--lifecycle-product-loop-interval`) does not apply to this setup. | Add the target without `size_bytes` and restart blockmaster (section 5). |
 | `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. | Repeat with the same request id after that time (section 6). |
 | `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
-| `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | Restart the holder (section 7). |
+| `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
 | `no_progress` (retryable) | snapshot, snapshot-delete | Either (a) a snapshot stalled: retrying with the same request id settles it, which can take several minutes (for example right after a finalize, section 7); or (b) a snapshot delete is blocked by a restored volume that depends on the snapshot, and retrying does not help until that volume is deleted; or (c) `another transaction is open`: an earlier snapshot delete on the same volume waits for its cleaning pass, which can take up to `--chunk-maintenance-interval` (1 h). | (a) Keep retrying with the same id. (b) Delete the dependent volume first (section 6), or keep the snapshot. (c) Keep retrying with the same id; it settles after that pass. |
 | `outcome_unknown` | various | The request may or may not have taken effect. | See below. |
 | `snapshot_exists`, `snapshot_limit` | snapshot | The name is taken, or there are too many snapshots. | Use another name, or delete old snapshots. |
 | `snapshot_not_found` | restore | No snapshot has that name. (To see it, you need a target in the spec; there is no need to provoke it.) | Check `ops chunk snapshots`. |
-| `not_found` | snapshot-delete | No snapshot has that name. | Nothing to delete. |
+| `not_found` (v1.1.0), `snapshot_not_found` (v1.1.1) | snapshot-delete | No snapshot has that name. | Nothing to delete. |
 | `snapshot_deleting` | snapshot, restore | The snapshot is being deleted. | Wait for the delete. |
 | `target_exists` | restore | The target already exists: an entry with `size_bytes`, or another restore request's target. | Use a new target name (a deleted name is never created again). |
 | `volume_not_found` | volume-delete | No volume has that name. | Check the name. (A spec entry backed out before a restore, section 6.) |
@@ -742,8 +750,9 @@ says otherwise.
   request id until it answers. The answer settles what happened. This can take several minutes.
 - **`ops chunk cut`** has no request id. Repeat the cut: a later cut gives a later durable point. It does not tell you
   whether the earlier cut committed; for that, check the volume's snapshots and its last cut in status.
-- **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. The unit keeps running
-  until a stop succeeds.
+- **`volume stop`**: run the same `sudo /usr/local/bin/sw-block volume stop <volume>` again. Before its cut succeeds
+  the unit keeps running. A stop that printed `not released` or `release not confirmed` has stopped the unit; running it again reads
+  blockmaster's lease record and gives the final answer (released, moved, or the lease ended without a release).
 
 Exit codes differ per command, and each command's `--help` states them. Most commands use:
 
@@ -755,20 +764,24 @@ Exit codes differ per command, and each command's `--help` states them. Most com
 
 ## 11. Known limitations
 
-As released in v1.1.0 ([release notes](https://github.com/seaweedfs/seaweed-block/releases/tag/v1.1.0)). A later
-v1.1.x may lift them:
+As released in v1.1.0 ([release notes](https://github.com/seaweedfs/seaweed-block/releases/tag/v1.1.0)); the items
+marked "v1.1.0 only" are lifted in v1.1.1 ([v1.1.1 notes](releases/v1.1.1.md)):
 
-- **Long manual cuts.** A manual cut whose upload runs longer than about five minutes ends `cut_aborted`. The chunks
-  it uploaded are kept: repeat the cut, which reuses them, or give it a longer `--timeout`.
+- **Long manual cuts (v1.1.0 only).** A manual cut whose upload runs longer than about five minutes ends
+  `cut_aborted`. The chunks it uploaded are kept: repeat the cut, which reuses them, or give it a longer `--timeout`.
+  In v1.1.1 a cut runs while it makes progress, and ends `cut_stalled` only after its no-progress window.
 - **Stopping right after a fill.** Stopping a large volume soon after it was filled can answer that the cut's outcome
   is unknown, with the unit left running. Run the same `sudo /usr/local/bin/sw-block volume stop` again.
-- **Cleaning near 1 TiB.** On volumes near 1 TiB, a cleaning pass may not finish.
-- **List pages after a volume delete.** The snapshot-delete list pages under the deleted volume's directory
-  (`lists/`) may remain: up to about 21 MB per deleted snapshot of a fully written 1 TiB volume. Nothing reads them,
-  so they are data-safe, and `verify --orphans` does not list them. Remove them as in section 6, step 5.
+- **Cleaning near 1 TiB (v1.1.0 only).** On volumes near 1 TiB, a cleaning pass may not finish. In v1.1.1 a pass runs
+  while it advances and ends `no_progress` only after a minute without progress.
+- **List pages after a volume delete (v1.1.0 only).** The snapshot-delete list pages under the deleted volume's
+  directory (`lists/`) may remain: up to about 21 MB per deleted snapshot of a fully written 1 TiB volume. Nothing
+  reads them, so they are data-safe, and `verify --orphans` does not list them. Remove them as in section 6, step 5.
+  In v1.1.1 the delete removes them, and the layout verifier reports pages left by earlier deletes.
 - **CLI first.** The manual cut API changes in v1.1.1. Use the newest `sw-block` CLI, and upgrade it first
   (section 1).
-- **After the finalize**, restart each holder (section 7).
+- **After the finalize (v1.1.0 holders only)**, restart each holder; a v1.1.1 holder adopts the finalized level at its
+  next lease renewal (section 7).
 - **Backing out an unused restore target** leaves its placement behind (section 6).
 - **`cluster.check` FAILs** that are not faults (section 9).
 
@@ -796,7 +809,7 @@ already running before this manual (skip step 3's SeaweedFS lines then; that Sea
    names and run it again; do not go on. `disable` alone does not stop a running holder.
 
    ```sh
-   sudo /usr/local/bin/sw-block volume stop v1 && sudo systemctl disable sw-blockvolume@v1
+   sudo /usr/local/bin/sw-block volume stop v1
    #   iSCSI guests: sudo iscsiadm -m node -T iqn.2026-12.io.seaweedfs:v1 -o delete
    ```
 
@@ -913,15 +926,16 @@ Then start blockmaster as in section 2. Check `cluster format-level` and `ops wo
 ### Start the holder and guest on A
 
 `volume start` writes the instance settings but has no flags for the holder's mTLS credentials. Before its first
-start, on **both** hosts add those flags to a per-instance systemd override. Run this from the release repository
-installed in section 1; it copies the shipped `ExecStart` unchanged except for appending the three TLS flags.
-The settings file's `--layout-id` and other extra arguments remain in use:
+start, on **both** hosts add those flags to a per-instance systemd override. The root shell from `sudo -i`
+starts in root's home, so this block reads the installed template by its absolute path. It copies the shipped
+`ExecStart` unchanged except for appending the three TLS flags. The settings file's `--layout-id` and other extra
+arguments remain in use:
 
 ```sh
 mkdir -p /etc/systemd/system/sw-blockvolume@v1.service.d
-test "$(grep -c '^  \$SWB_VOLUME_EXTRA_ARGS$' deploy/systemd/sw-blockvolume@.service)" = 1 &&
+test "$(grep -c '^  \$SWB_VOLUME_EXTRA_ARGS$' /etc/systemd/system/sw-blockvolume@.service)" = 1 &&
   { printf '[Service]\nExecStart=\n';
-    sed -n '/^ExecStart=/,/^  \$SWB_VOLUME_EXTRA_ARGS$/p' deploy/systemd/sw-blockvolume@.service |
+    sed -n '/^ExecStart=/,/^  \$SWB_VOLUME_EXTRA_ARGS$/p' /etc/systemd/system/sw-blockvolume@.service |
       sed 's|^  \$SWB_VOLUME_EXTRA_ARGS$|  $SWB_VOLUME_EXTRA_ARGS --master-tls-cert /etc/sw-block/tls/node.crt --master-tls-key /etc/sw-block/tls/node.key --master-ca /etc/sw-block/tls/ca.crt|';
   } > /etc/systemd/system/sw-blockvolume@v1.service.d/master-tls.conf
 systemctl daemon-reload
