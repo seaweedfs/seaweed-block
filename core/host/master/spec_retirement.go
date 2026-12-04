@@ -194,7 +194,11 @@ func (h *Host) refreshHostDeletionProofs(ctx context.Context, server string) err
 		}
 		readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		head, err := h.cfg.LayoutReadHead(readCtx, rec.Spec)
+		ended := readCtx.Err()
 		cancel()
+		if ended != nil {
+			continue
+		}
 		state := head.State
 		if errors.Is(err, layout.ErrHeadAbsent) {
 			state = layout.StateDeleted
