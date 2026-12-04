@@ -420,7 +420,7 @@ When you are done with the example, delete its pods and its PVC before you
 uninstall (see [Cleanup](#cleanup); in v1.1.x the volume itself may stay):
 
 ```bash
-kubectl delete pod sw-block-example-writer sw-block-example-reader --ignore-not-found
+kubectl delete -f examples/kubernetes/basic-app/writer-pod.yaml -f examples/kubernetes/basic-app/reader-pod.yaml --ignore-not-found
 kubectl delete -f examples/kubernetes/basic-app/pvc.yaml --ignore-not-found
 ```
 
