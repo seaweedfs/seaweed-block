@@ -499,12 +499,12 @@ func TestRetireHostRefreshesDeletedWorkProof(t *testing.T) {
 			if _, err := h.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "gone", DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: "gone", ServerID: "node-a", ReplicaID: "r1"}}}); err != nil {
 				t.Fatal(err)
 			}
-			reads := 0
+			var reads atomic.Int32
 			h.cfg.LayoutReadHead = func(_ context.Context, spec lifecycle.VolumeSpec) (layout.Head, error) {
 				if spec.VolumeID != "gone" {
 					t.Errorf("read unrelated volume %s", spec.VolumeID)
 				}
-				reads++
+				reads.Add(1)
 				switch state {
 				case "absent":
 					return layout.Head{}, layout.ErrHeadAbsent
@@ -523,8 +523,8 @@ func TestRetireHostRefreshesDeletedWorkProof(t *testing.T) {
 			if (err == nil) != wantRetired {
 				t.Fatalf("retire state %s: %v", state, err)
 			}
-			if reads != 1 {
-				t.Fatalf("HEAD reads=%d want1", reads)
+			if reads.Load() != 1 {
+				t.Fatalf("HEAD reads=%d want1", reads.Load())
 			}
 			if _, ok := h.Lifecycle().Volumes.GetVolume("gone"); !ok {
 				t.Fatal("retire-host removed volume metadata")
@@ -536,5 +536,34 @@ func TestRetireHostRefreshesDeletedWorkProof(t *testing.T) {
 				t.Fatal("retire-host removed tombstone")
 			}
 		})
+	}
+}
+
+func TestRetireHostDoesNotReadHeadBeforeCreatingLeaseEnds(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux lifecycle directory fsync")
+	}
+	h, lc, _, _, now := neverCreatedVolume(t, false)
+	if err := h.VolumeDeleteAuthority("v", "retire-live").Reserve(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	var reads atomic.Int32
+	h.cfg.LayoutReadHead = func(context.Context, lifecycle.VolumeSpec) (layout.Head, error) {
+		reads.Add(1)
+		return layout.Head{State: layout.StateDeleted}, nil
+	}
+	req := &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"}
+	if _, err := lc.RetireHost(t.Context(), req); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("retire with live creating lease: %v", err)
+	}
+	if reads.Load() != 0 {
+		t.Fatal("read HEAD before no-live-lease proof")
+	}
+	now.Add(int64(2 * time.Minute))
+	if _, err := lc.RetireHost(t.Context(), req); err != nil {
+		t.Fatalf("retire after lease and deleted proof: %v", err)
+	}
+	if reads.Load() != 1 {
+		t.Fatalf("HEAD reads=%d want1", reads.Load())
 	}
 }

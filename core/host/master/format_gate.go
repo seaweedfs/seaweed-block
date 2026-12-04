@@ -568,6 +568,11 @@ func (s *services) RetireHost(ctx context.Context, req *control.RetireHostReques
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if req.GetServerId() != "" && req.GetConfirm() == req.GetServerId() {
+		if err := s.host.refreshHostDeletionProofs(ctx, req.GetServerId()); err != nil {
+			return nil, workspaceError(err)
+		}
+	}
 	s.host.workspaceMu.Lock()
 	defer s.host.workspaceMu.Unlock()
 	err := s.host.RetireHost(req.GetServerId(), req.GetConfirm())

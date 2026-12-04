@@ -165,11 +165,6 @@ func (verifyStallError) Error() string {
 	return "verify: no object read completed within the --timeout no-progress window"
 }
 
-// During startup this is an internal window, not a caller deadline.
-func (verifyStallError) Is(target error) bool {
-	return target == chunkstore.ErrSingleFilerWindowExpired
-}
-
 var errVerifyStalled error = verifyStallError{}
 
 // verifyWatch is a pass's no-progress window. Renewal and expiry are decided
