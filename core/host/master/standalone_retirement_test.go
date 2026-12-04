@@ -16,6 +16,8 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/lifecycle"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // The standalone default has no lifecycle product tick. After the startup
@@ -59,7 +61,7 @@ func TestStandaloneRestartRetriesSpecRetirementAfterLeaseFloor(t *testing.T) {
 	if _, err := first.Lifecycle().Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: "live", SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := first.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "live", DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: "live", ServerID: "node-a", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
+	if _, err := first.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "live", DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: "live", ServerID: "node-b", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
 		t.Fatal(err)
 	}
 	cfg := first.cfg
@@ -127,8 +129,24 @@ func TestStandaloneRestartRetriesSpecRetirementAfterLeaseFloor(t *testing.T) {
 	if _, ok := fresh.Lifecycle().Volumes.GetVolume("live"); !ok {
 		t.Fatal("retirement removed an unreserved volume")
 	}
-	if work := fresh.volumesServedBy("node-a"); !slices.Equal(work, []string{"live"}) {
-		t.Fatalf("host work after retirement=%v, want only live", work)
+	if work := fresh.volumesServedBy("node-a"); len(work) != 0 {
+		t.Fatalf("retired volume still holds host work: %v", work)
+	}
+	if work := fresh.volumesServedBy("node-b"); !slices.Equal(work, []string{"live"}) {
+		t.Fatalf("unrelated host work after retirement=%v, want only live", work)
+	}
+	for _, volume := range fresh.ObservationSnapshot(time.Now()).Volumes {
+		if volume.VolumeID == "gone" {
+			t.Fatalf("retired volume remains in status: %+v", volume)
+		}
+	}
+	freshConn, err := grpc.NewClient(fresh.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer freshConn.Close()
+	if _, err := control.NewLifecycleServiceClient(freshConn).RetireHost(ctx, &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"}); err != nil {
+		t.Fatalf("retired volume still blocks retire-host: %v", err)
 	}
 	for _, reason := range []string{"reason=lease_not_proven_ended", "reason=not_reserved"} {
 		if !strings.Contains(logs.String(), reason) {
