@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -12,14 +13,28 @@ import (
 	"testing/synctest"
 )
 
+// Keep the refused-dial fixture independent of port reuse and host forwarding:
+// net/http still builds and sends the request through its real Transport,
+// whose dial boundary supplies the kernel's typed refusal.
+func installRefusedHolderDial(t *testing.T) *atomic.Int32 {
+	t.Helper()
+	calls := new(atomic.Int32)
+	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		calls.Add(1)
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
+	}}
+	old := chunkHTTPClient
+	chunkHTTPClient = &http.Client{Transport: transport}
+	t.Cleanup(func() { transport.CloseIdleConnections(); chunkHTTPClient = old })
+	return calls
+}
+
 func TestPlainDetachRefusedDialIsRemoteUnavailable(t *testing.T) {
-	dead := httptest.NewServer(http.NotFoundHandler())
-	addr := dead.URL
-	dead.Close()
-	code, out, errOut := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", addr)
+	calls := installRefusedHolderDial(t)
+	code, out, errOut := runChunk("detach", "--plain", "--volume", "v1", "--status-addr", "http://holder")
 	e := chunkErrorOut(t, out)
-	if code != 75 || e.Code != codeUnavailableCLI || !e.Retryable || strings.Contains(errOut, "outcome_unknown") {
-		t.Fatalf("refused dial: exit=%d stdout=%s stderr=%s", code, out, errOut)
+	if code != 75 || e.Code != codeUnavailableCLI || !e.Retryable || strings.Contains(errOut, "outcome_unknown") || calls.Load() != 1 {
+		t.Fatalf("refused dial: exit=%d dials=%d stdout=%s stderr=%s", code, calls.Load(), out, errOut)
 	}
 }
 
