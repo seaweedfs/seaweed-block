@@ -65,13 +65,7 @@ func refuseUnlessSingleFiler(name string, f chunkstore.Filer, timeout time.Durat
 // too (a caller's whole-pass deadline or cancellation); a refusal names the
 // parent's cancellation cause.
 func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunkstore.Filer, timeout time.Duration, stdout, stderr io.Writer) int {
-	// Verify owns this budget as its no-progress window. Preserve that
-	// provenance even if the child timer wins the race with its watch.
-	cause := chunkstore.ErrSingleFilerWindowExpired
-	if name == "verify" {
-		cause = errVerifyStalled
-	}
-	ctx, cancel := context.WithTimeoutCause(parent, timeout, cause)
+	ctx, cancel := context.WithTimeoutCause(parent, timeout, chunkstore.ErrSingleFilerWindowExpired)
 	defer cancel()
 	err := checkSingleFiler(ctx, f)
 	if err != nil && !errors.Is(err, chunkstore.ErrSingleFilerWindowExpired) && parent.Err() != nil {

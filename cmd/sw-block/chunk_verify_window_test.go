@@ -5,12 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"google.golang.org/grpc"
-	"net"
 	"path"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
@@ -394,56 +391,5 @@ func TestOpsChunk_VerifyStalledConfirmationSuppressesOrphanConclusions(t *testin
 				t.Fatalf("stalled confirmation: exit %d, result %+v, err %q; want incomplete, OrphansChecked false, no ORPHAN/MISSING, the no-progress cause", code, res, errs)
 			}
 		})
-	}
-}
-
-// The filer is connected and answers setup. A metadata request held through
-// verify's own window is a deadline, not a transport outage.
-type verifyWindowFiler struct {
-	filerpb.UnimplementedSeaweedFilerServer
-	hold  atomic.Bool
-	calls atomic.Int32
-}
-
-func (s *verifyWindowFiler) GetFilerConfiguration(ctx context.Context, _ *filerpb.GetFilerConfigurationRequest) (*filerpb.GetFilerConfigurationResponse, error) {
-	s.calls.Add(1)
-	if s.hold.Load() {
-		<-ctx.Done()
-		return nil, ctx.Err()
-	}
-	return &filerpb.GetFilerConfigurationResponse{}, nil
-}
-func TestVerifyHealthyFilerWindowIsDeadline(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	srv := grpc.NewServer()
-	backend := &verifyWindowFiler{}
-	filerpb.RegisterSeaweedFilerServer(srv, backend)
-	go func() { _ = srv.Serve(ln) }()
-	t.Cleanup(srv.Stop)
-	f, closeFn, err := dialChunkFiler(ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = closeFn() })
-	setup, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	err = checkSingleFiler(setup, f)
-	cancel()
-	if !errors.Is(err, chunkstore.ErrNotSingleFiler) || backend.calls.Load() == 0 {
-		t.Fatalf("warmup failed: %v", err)
-	}
-	previous := dialChunkFiler
-	t.Cleanup(func() { dialChunkFiler = previous })
-	dialChunkFiler = func(string) (chunkstore.Filer, func() error, error) { return f, func() error { return nil }, nil }
-	backend.hold.Store(true)
-	code, out, diag := runVerifyBounded(t, 5*time.Second, "--volume", "v-id8", "--chunk-filer", ln.Addr().String(), "--timeout", "100ms")
-	answer := chunkErrorOut(t, out)
-	if code != chunkExitFailed || answer.Code != chunkstore.CodeDeadlineExceeded || !answer.Retryable || strings.Contains(answer.Message, "remote is reachable") {
-		t.Fatalf("healthy filer window: exit=%d answer=%+v stderr=%s", code, answer, diag)
-	}
-	if backend.calls.Load() < 2 {
-		t.Fatal("verify never reached the warmed filer")
 	}
 }

@@ -17,7 +17,7 @@ import (
 // their own context must retain its cause separately.
 // Known catalog/kernel outcomes keep priority in chunkResult.
 func chunkTransportFailure(err error) bool {
-	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errVerifyStalled) {
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
 	var catalog *chunkstore.CatalogError
