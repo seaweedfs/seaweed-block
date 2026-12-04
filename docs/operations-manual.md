@@ -493,16 +493,21 @@ A deleted name is never created again. To delete the restored volume `v2`:
      (`host.heartbeat`, `volume.lease`, `volume.frontend` and others). All of this is expected, and it does not
      affect other volumes.
    - From v1.1.1, the deleted volume reads `deleting` (reason `deletion_reserved`, `delete committed; awaiting
-     metadata retirement`), the cluster stays `ok`, and `cluster.check` exits 0 (its holder checks print `deleting
-     ... no serving checks apply`). `ops workspace show --volume v2` still answers `workspace: volume is being
-     deleted`. After step 4, blockmaster retries metadata retirement once its restart lease floor has passed,
-     even with the lifecycle product loop disabled. With the default lease settings this is about 50 seconds after
-     restart; the volume disappears from status after retirement and no longer blocks `cluster retire-host`.
-     Skipped retirement work is logged with its reason.
+     metadata retirement`), and the cluster stays `ok`. The deleted volume's holder checks print `deleting ... no
+     serving checks apply`. `cluster.check` still exits 1 while another volume's holder has not completed its first
+     cleaning pass since it started (`volume.cleaning`, section 9), and exits 3 when no volume is left to check
+     (every holder check prints `not checked here ... no selected volume evidence`): nothing was checked, which is
+     not a failure. `ops workspace show --volume v2` still answers `workspace: volume is being deleted`.
+   - After step 4, blockmaster retries metadata retirement once its restart lease floor has passed, even with the
+     lifecycle product loop disabled. With the default lease settings this is about 50 seconds after restart. The
+     volume then disappears from status and no longer blocks `cluster retire-host`, and `ops workspace show
+     --volume v2` answers `workspace move requires an existing RF1 volume` (exit 1): the name is no longer known.
+     Skipped retirement work is logged with its reason. A `reason=not_reserved` line names a volume that was not
+     deleted, and is normal for every running volume.
 
 4. **Remove the volume from the cluster spec** (edit it as root, as in section 2), restart blockmaster, and remove the
-   settings file on every host that ran the volume. If it was the last volume, leave the `volumes:` key with no
-   entries (`volumes: []`):
+   settings file on the host that runs the volume now. On a host the volume moved away from (appendix B step 3), the
+   file is already gone. If it was the last volume, leave the `volumes:` key with no entries (`volumes: []`):
 
    ```sh
    sudo rm /etc/sw-block/volumes/v2.env
@@ -684,14 +689,17 @@ exits 1, because of the known FAILs listed below.
   status shows the cluster `blocked` or `degraded` until the volume runs again. A volume deleted in v1.1.0 stays
   `degraded` (section 6). From v1.1.1, a deleted volume reads `deleting`, its checks print `no serving checks apply`,
   and the cluster stays `ok` (section 6, step 3).
+- **`volume.cleaning`** fails with `no cleaning pass completed since start` for up to `--chunk-maintenance-interval`
+  (1 h by default) after each holder start, in v1.1.0 and v1.1.1. `cluster.check` exits 1 for it until that
+  holder's first cleaning pass.
+- **No volume left:** `cluster.check` exits 3 and every holder check prints `not checked here ... no selected volume
+  evidence`. Nothing was checked; it is not a failure.
 
 These FAILs do not mean a fault in v1.1.0:
 
 - **`master.lifecycle`** fails with `workspace move requires an existing RF1 volume` on a correct cluster-spec setup.
   Its printed cure (`blockmaster runs without --lifecycle-store`) does not apply. Check the setup with
   `sw-block ops workspace show --master 127.0.0.1:9180 --volume v1` (exit 0) instead.
-- **`volume.cleaning`** fails with `no cleaning pass completed since start` for up to `--chunk-maintenance-interval`
-  (1 h) after each holder start.
 - **The holder checks of a deleted volume** keep failing (section 6, step 3).
 
 **Cluster status.** `sw-block shell -master 127.0.0.1:9180 -c "cluster.status -o json"` prints every volume and node,
@@ -858,7 +866,7 @@ two hosts, follow the host-by-host order there. Where SeaweedFS was already runn
        /etc/tmpfiles.d/sw-block.conf /usr/local/bin/blockmaster /usr/local/bin/blockvolume /usr/local/bin/sw-block &&
      sudo rm -rf /etc/systemd/system/sw-blockvolume@*.service.d /run/sw-block &&
      sudo systemctl daemon-reload && sudo userdel sw-block
-   sudo rmdir /mnt/v1 2>/dev/null || true      # the guest mount points, if empty
+   sudo rmdir /mnt/v1 /mnt/v2 2>/dev/null || true   # the guest mount points (section 5's restore target too), if empty
    ```
 
    The SeaweedFS that section 0 created for this installation, and only that one:
