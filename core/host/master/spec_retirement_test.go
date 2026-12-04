@@ -494,7 +494,7 @@ func TestRetireHostRefreshesDeletedWorkProof(t *testing.T) {
 	for _, state := range []string{"deleting", "deleted", "absent", "live", "unread", "timeout", "partial"} {
 		t.Run(state, func(t *testing.T) {
 			h, _ := retirementScanHost(t, "gone", "other")
-			if _, err := h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-a"}); err != nil {
+			if _, err := h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-a", Addr: "127.0.0.1:9200"}); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := h.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "gone", DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: "gone", ServerID: "node-a", ReplicaID: "r1", Source: lifecycle.PlacementSourceExistingReplica}}}); err != nil {
@@ -607,7 +607,7 @@ func TestRetireHostDeletionProofKeepsSecondLiveVolume(t *testing.T) {
 	if _, err := h.Lifecycle().Volumes.CreateVolume(lifecycle.VolumeSpec{VolumeID: "live", SizeBytes: 1 << 20, ReplicationFactor: 1}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-a"}); err != nil {
+	if _, err := h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-a", Addr: "127.0.0.1:9200"}); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range []string{"gone", "live"} {
