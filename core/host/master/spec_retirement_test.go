@@ -486,3 +486,55 @@ func TestSpecRetirementLocalFailureDoesNotStopOtherVolumesOrProductTick(t *testi
 		t.Fatalf("retirement retry must take a new post-lease HEAD proof: %v", reads)
 	}
 }
+
+// Retiring a host must refresh a missing disposable proof on demand, without
+// waiting for a product tick or retiring unrelated volume metadata.
+func TestRetireHostRefreshesDeletedWorkProof(t *testing.T) {
+	for _, state := range []string{"deleting", "deleted", "absent", "live", "unread"} {
+		t.Run(state, func(t *testing.T) {
+			h, _ := retirementScanHost(t, "gone", "other")
+			if _, err := h.Lifecycle().Nodes.RegisterNode(lifecycle.NodeRegistration{ServerID: "node-a"}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := h.Lifecycle().Placements.ApplyPlan(lifecycle.PlacementPlan{VolumeID: "gone", DesiredRF: 1, Candidates: []lifecycle.PlacementCandidate{{VolumeID: "gone", ServerID: "node-a", ReplicaID: "r1"}}}); err != nil {
+				t.Fatal(err)
+			}
+			reads := 0
+			h.cfg.LayoutReadHead = func(_ context.Context, spec lifecycle.VolumeSpec) (layout.Head, error) {
+				if spec.VolumeID != "gone" {
+					t.Errorf("read unrelated volume %s", spec.VolumeID)
+				}
+				reads++
+				switch state {
+				case "absent":
+					return layout.Head{}, layout.ErrHeadAbsent
+				case "unread":
+					return layout.Head{}, errors.New("unavailable")
+				}
+				return layout.Head{State: state}, nil
+			}
+			conn, err := grpc.NewClient(h.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			_, err = control.NewLifecycleServiceClient(conn).RetireHost(t.Context(), &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"})
+			wantRetired := state == "deleting" || state == "deleted" || state == "absent"
+			if (err == nil) != wantRetired {
+				t.Fatalf("retire state %s: %v", state, err)
+			}
+			if reads != 1 {
+				t.Fatalf("HEAD reads=%d want1", reads)
+			}
+			if _, ok := h.Lifecycle().Volumes.GetVolume("gone"); !ok {
+				t.Fatal("retire-host removed volume metadata")
+			}
+			if _, ok := h.Lifecycle().Volumes.GetVolume("other"); !ok {
+				t.Fatal("retire-host removed unrelated work")
+			}
+			if !h.Lifecycle().Deletions.CommittedSnapshot("gone") {
+				t.Fatal("retire-host removed tombstone")
+			}
+		})
+	}
+}
