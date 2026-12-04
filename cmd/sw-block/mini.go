@@ -83,6 +83,9 @@ type miniConfig struct {
 	// Explicit names the flags given on the command line (fs.Visit); a
 	// --reuse refuses one that differs from the recorded run.
 	Explicit map[string]bool
+	// Self and WeedPath are the absolute paths of this sw-block and of the
+	// weed it runs, for the commands mini prints; empty in unit tests.
+	Self, WeedPath string
 }
 
 // miniRecord is what a fresh start records in <dir>/mini.json and --reuse
@@ -186,9 +189,16 @@ func miniMasterArgs(c miniConfig, chunk bool) []string {
 }
 
 // miniVolumeArgs is blockvolume as swb_start runs it, plus, with a chunk
-// store, the walstore-chunk settings and the volume's layout id.
+// store, the walstore-chunk settings and the volume's layout id. Its volume
+// lock is under the run's dir, so mini needs no root and no tmpfiles.d entry
+// (a trial override, which blockvolume refuses under systemd); with a chunk
+// store it takes no scheduled snapshot (mini prints how to take one).
 func miniVolumeArgs(c miniConfig, chunk bool, layoutID string) []string {
-	return miniVolumeSpec(c, chunk, layoutID).args()
+	a := append(miniVolumeSpec(c, chunk, layoutID).args(), "--volume-lock-dir", filepath.Join(c.Dir, "locks"))
+	if chunk {
+		a = append(a, "--chunk-snapshot-schedule", "off")
+	}
+	return a
 }
 
 // miniVolumeSpec is mini's v1: the same settings volume start writes for a
@@ -506,7 +516,11 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 			return 1, err
 		}
 	}
-	for _, d := range []string{filepath.Join(cfg.Dir, "master"), filepath.Join(cfg.Dir, "vol")} {
+	if exe, err := os.Executable(); err == nil {
+		cfg.Self = exe
+	}
+	cfg.WeedPath = weed
+	for _, d := range []string{filepath.Join(cfg.Dir, "master"), filepath.Join(cfg.Dir, "vol"), filepath.Join(cfg.Dir, "locks")} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
 			return 1, err
 		}
@@ -515,6 +529,8 @@ func mini(ctx context.Context, cfg miniConfig, stdout, stderr io.Writer) (int, e
 	defer r.stop()
 	fail := func(err error) (int, error) {
 		r.tail(20)
+		r.stop()
+		fmt.Fprintf(stderr, "sw-block mini: not started; logs in %s/*.log. After fixing the cause, start again on it with\n  %s\nor remove %s and start fresh.\n", shQuote(cfg.Dir), miniResume(cfg), shQuote(cfg.Dir))
 		return 1, err
 	}
 	if chunk {
@@ -605,9 +621,18 @@ func shQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// miniSelf is how a printed command names this sw-block: its absolute path
+// when known, so the command runs from any directory.
+func miniSelf(c miniConfig) string {
+	if c.Self == "" {
+		return "sw-block"
+	}
+	return shQuote(c.Self)
+}
+
 // miniResume is the command that starts the recorded run in c.Dir again.
 func miniResume(c miniConfig) string {
-	return "sw-block mini --dir " + shQuote(c.Dir) + " --reuse"
+	return miniSelf(c) + " mini --dir " + shQuote(c.Dir) + " --reuse"
 }
 
 // miniNextSteps prints what to run next; mini runs none of it.
@@ -623,9 +648,14 @@ func miniNextSteps(w io.Writer, c miniConfig, chunk bool) {
 		return
 	}
 	cmds := miniCommands(c, chunk)
-	fmt.Fprintf(w, "\nCheck the volume:\n  sw-block %s\n  sw-block %s\n", strings.Join(cmds[0], " "), strings.Join(cmds[1], " "))
-	fmt.Fprintf(w, "\nSnapshot:\n  sw-block %s\n", strings.Join(cmds[2], " "))
-	fmt.Fprintf(w, "\nSeaweedFS itself: weed shell -master=%s\n", loopback(c.Ports.WeedMaster))
+	self := miniSelf(c)
+	fmt.Fprintf(w, "\nCheck the volume:\n  %s %s\n  %s %s\n", self, strings.Join(cmds[0], " "), self, strings.Join(cmds[1], " "))
+	fmt.Fprintf(w, "\nSnapshot (mini takes no scheduled snapshot):\n  %s %s\n", self, strings.Join(cmds[2], " "))
+	weed := "weed"
+	if c.WeedPath != "" {
+		weed = shQuote(c.WeedPath)
+	}
+	fmt.Fprintf(w, "\nSeaweedFS itself: %s shell -master=%s\n", weed, loopback(c.Ports.WeedMaster))
 }
 
 // miniBeforeStop reminds the user, before the target goes away, to have
