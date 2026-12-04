@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"sync"
 )
@@ -106,6 +107,10 @@ func (s *PlacementIntentStore) ApplyPlan(plan PlacementPlan) (PlacementIntent, e
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Equal input already has a durable record; preserve it on restart.
+	if old, ok := s.records[intent.VolumeID]; ok && old.DesiredRF == intent.DesiredRF && slices.Equal(old.Slots, intent.Slots) {
+		return copyPlacementIntent(old), nil
+	}
 	if err := s.putLocked(intent); err != nil {
 		return PlacementIntent{}, err
 	}
