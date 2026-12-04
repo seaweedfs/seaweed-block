@@ -13,22 +13,9 @@ Seaweed Block gives each agent sandbox or microVM its own block disk on the host
 changed data to your own [SeaweedFS](https://github.com/seaweedfs/seaweedfs). Writes and `fsync` complete locally;
 checkpoints, named snapshots and restores carry the workspace's state beyond that host.
 
-```mermaid
-flowchart LR
-  subgraph L["Local disk: fast, tied to one host"]
-    direction TB
-    L1["VM"] -->|"every I/O"| L2[("host disk")]
-  end
-  subgraph N["Network block: the network on every I/O"]
-    direction TB
-    N1["VM"] -->|"every I/O, over the network"| N2[("remote volume")]
-  end
-  subgraph S["Seaweed Block: local speed, portable state"]
-    direction TB
-    S1["VM"] -->|"every I/O"| S2[("host disk")]
-    S2 -.->|"changed chunks, in the background"| S3[("your SeaweedFS")]
-  end
-```
+<p align="center">
+  <img src="docs/assets/seaweed-block-storage-models.svg" alt="Three ways to give an agent VM a disk. Local disk: every I/O stays on the host, fast, but the state is tied to that host. Network block storage: every I/O crosses the network to a remote volume, so the state outlives the host, but the network is on every I/O. Seaweed Block: every I/O stays on the host's local disk and changed chunks go to your SeaweedFS in the background, so it runs at local speed and the state outlives the host." width="100%">
+</p>
 
 ## Why Seaweed Block
 
