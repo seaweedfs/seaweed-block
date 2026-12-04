@@ -43,11 +43,13 @@ func (f *holdSnapshotHeadFiler) UpdateEntry(ctx context.Context, dir string, e *
 }
 
 func TestDetachCancelsScheduledSnapshotHeadAndStillSeals(t *testing.T) {
-	for _, landed := range []bool{false, true} {
-		t.Run(fmt.Sprint("landed=", landed), func(t *testing.T) { testDetachCanceledSnapshot(t, landed) })
+	for _, plain := range []bool{false, true} {
+		for _, landed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("plain=%t/landed=%t", plain, landed), func(t *testing.T) { testDetachCanceledSnapshot(t, plain, landed) })
+		}
 	}
 }
-func testDetachCanceledSnapshot(t *testing.T, landed bool) {
+func testDetachCanceledSnapshot(t *testing.T, plain, landed bool) {
 	fixture := testutil.NewLayoutFixture(t, "v1", pcBlocks, pcChunkBlocks)
 	f := &holdSnapshotHeadFiler{Filer: fixture.Filer, landOnCancel: landed, entered: make(chan struct{}), release: make(chan struct{})}
 	cat, err := chunkstore.NewBCatalog(f, fixture.Blobs, "/provider-test")
@@ -92,7 +94,12 @@ func testDetachCanceledSnapshot(t *testing.T, landed bool) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	r, _, err := p.DetachVolume(ctx, "v1")
+	var r storage.ChunkCutResult
+	if plain {
+		r, _, err = p.DetachVolumePlain(ctx, "v1")
+	} else {
+		r, _, err = p.DetachVolume(ctx, "v1")
+	}
 	if err != nil || r.Head.State != storage.ChunkHeadDetached {
 		t.Fatalf("detach after canceled snapshot HEAD: state=%q err=%v", r.Head.State, err)
 	}
