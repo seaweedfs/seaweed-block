@@ -23,7 +23,7 @@ func TestEphemeralStateIsAnOptInThatSaysItLosesData(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"stateHostPath: /var/lib/sw-block/k8s/master", "stateHostPath: /var/lib/sw-block/k8s/volumes", "mode: hostpath", "acknowledgeEphemeralDataLoss: false", sentence} {
+	for _, want := range []string{"stateHostPath: /var/lib/sw-block/k8s/master", "mode: hostpath", "acknowledgeEphemeralDataLoss: false", sentence} {
 		if !strings.Contains(string(values), want) {
 			t.Fatalf("chart values lack %q", want)
 		}

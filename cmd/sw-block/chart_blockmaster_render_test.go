@@ -2,8 +2,10 @@ package main
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"reflect"
 	"strconv"
@@ -14,11 +16,23 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// renderChartTemplate renders one chart template, with the chart's helpers,
-// from its values.yaml changed by edit, using the Helm functions the chart
-// uses (lookup answers nothing: a new release). It returns the rendered
-// documents decoded as YAML.
+// renderChartTemplate renders one chart template for a new release (lookup
+// answers nothing) and fails the test if the template refuses to render.
 func renderChartTemplate(t *testing.T, name string, edit func(values map[string]any)) []map[string]any {
+	t.Helper()
+	docs, refused := renderChart(t, name, edit, nil)
+	if refused != "" {
+		t.Fatalf("render %s refused: %s", name, refused)
+	}
+	return docs
+}
+
+// renderChart renders one chart template, with the chart's helpers, from its
+// values.yaml changed by edit, using the Helm functions the chart uses;
+// lookup answers the release's existing blockmaster Deployment with running
+// (nil: none). It returns the rendered documents decoded as YAML, or the
+// template's fail message when it refuses to render.
+func renderChart(t *testing.T, name string, edit func(values map[string]any), running map[string]any) ([]map[string]any, string) {
 	t.Helper()
 	chart := filepath.Join("..", "..", "charts", "seaweed-block")
 	read := func(p ...string) []byte {
@@ -91,7 +105,15 @@ func renderChartTemplate(t *testing.T, name string, edit func(values map[string]
 			}
 			return 0
 		},
-		"lookup":     func(string, string, string, string) map[string]any { return map[string]any{} },
+		"lookup": func(apiVersion, kind, namespace, name string) map[string]any {
+			if apiVersion != "apps/v1" || kind != "Deployment" || namespace != "sw" || name != "sw-blockmaster" || running == nil {
+				return map[string]any{} // Helm answers an absent object with an empty map
+			}
+			return running
+		},
+		"clean":      path.Clean,
+		"base":       path.Base,
+		"dir":        path.Dir,
 		"replace":    func(old, new, s string) string { return strings.ReplaceAll(s, old, new) },
 		"hasPrefix":  func(prefix, s string) bool { return strings.HasPrefix(s, prefix) },
 		"trimSuffix": func(suffix, s string) string { return strings.TrimSuffix(s, suffix) },
@@ -116,6 +138,10 @@ func renderChartTemplate(t *testing.T, name string, edit func(values map[string]
 		"Chart":   map[string]any{"Name": meta["name"], "Version": meta["version"]},
 	}
 	if err := tp.ExecuteTemplate(&out, name, data); err != nil {
+		var f *templateFail
+		if errors.As(err, &f) {
+			return nil, f.msg
+		}
 		t.Fatalf("render %s: %v", name, err)
 	}
 	var docs []map[string]any
@@ -128,7 +154,7 @@ func renderChartTemplate(t *testing.T, name string, edit func(values map[string]
 			docs = append(docs, doc)
 		}
 	}
-	return docs
+	return docs, ""
 }
 
 // blockmaster uses the host network and, with a state path, is pinned to one
@@ -202,12 +228,27 @@ func TestHolderStateIsApartFromBlockmasterStores(t *testing.T) {
 	if m, h := paths(pinned); m != "/var/lib/sw-block/k8s/master" || h != "/var/lib/sw-block/k8s/volumes" {
 		t.Errorf("default paths: blockmaster %q, holders %q; want /var/lib/sw-block/k8s/master and /var/lib/sw-block/k8s/volumes", m, h)
 	}
+	v110 := map[string]func(map[string]any){
+		"a v1.1.0 values file that sets only blockmaster.stateHostPath": func(v map[string]any) {
+			pinned(v)
+			section(v, "blockmaster")["stateHostPath"] = "/var/lib/sw-block"
+		},
+		"a v1.1.0 generated values file (both paths the same)": func(v map[string]any) {
+			pinned(v)
+			section(v, "blockmaster")["stateHostPath"] = "/var/lib/sw-block"
+			section(v, "restartPersistence")["stateHostPath"] = "/var/lib/sw-block"
+		},
+	}
+	for name, edit := range v110 {
+		if m, h := paths(edit); m != "/var/lib/sw-block" || h != "/var/lib/sw-block" {
+			t.Errorf("%s: blockmaster %q, holders %q; want both /var/lib/sw-block (its volumes stay where they are)", name, m, h)
+		}
+	}
 	if m, h := paths(func(v map[string]any) {
 		pinned(v)
-		section(v, "blockmaster")["stateHostPath"] = "/var/lib/sw-block"
-		section(v, "restartPersistence")["stateHostPath"] = ""
-	}); m != "/var/lib/sw-block" || h != "/var/lib/sw-block" {
-		t.Errorf("a v1.1.0 install's one path: blockmaster %q, holders %q; want both /var/lib/sw-block (its volumes stay where they are)", m, h)
+		section(v, "blockmaster")["stateHostPath"] = "/srv/sw/master/"
+	}); m != "/srv/sw/master/" || h != "/srv/sw/volumes" {
+		t.Errorf("a master path ending in /master: blockmaster %q, holders %q; want the volumes directory beside it", m, h)
 	}
 	if m, h := paths(func(v map[string]any) { section(v, "blockmaster")["stateHostPath"] = "" }); m != "" || h != "" {
 		t.Errorf("ephemeral: blockmaster %q, holders %q; want no host paths", m, h)
