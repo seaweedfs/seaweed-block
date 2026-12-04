@@ -9,14 +9,17 @@
 
 **Block storage for AI agent workspaces, with checkpoints, restore and moves in your own
 [SeaweedFS](https://github.com/seaweedfs/seaweedfs).** Each sandbox or microVM gets a plain virtio block disk: writes
-and `fsync` complete on the host's local disk, at local-disk speed. A checkpoint copies the changed data to SeaweedFS,
-from where the workspace restores, or moves to another host.
+and `fsync` complete on the host's local disk, close to local-disk speed (`fsync` about 1.3x local). A checkpoint
+copies the changed data to SeaweedFS.
 
-- **Checkpoint on demand** with `sw-block ops chunk snapshot` (a named restore point), or **on a schedule** with
-  `--chunk-capture-interval` (5 minutes or more).
-- **A checkpoint is confirmed only once it is in SeaweedFS:** the command answers ok after the upload, not before.
-- **Losing the host returns the workspace to its last confirmed checkpoint.** The default schedule, one snapshot a
-  day (attempted, not guaranteed), suits sandboxes you can rebuild; a persistent agent should checkpoint at its task
+- **Named checkpoints restore:** `sw-block ops chunk snapshot` takes one on demand, and a restore makes a new volume
+  from it. **Scheduled cuts protect:** `--chunk-capture-interval` (5 minutes or more) publishes the volume's current
+  state, which a move or a lost host resumes from; a cut is not a restore point by name.
+- **A checkpoint is confirmed only once it is in SeaweedFS:** the command answers ok after its commit there, which
+  follows the upload.
+- **After a lost host,** an operator's forced move (after the lease barrier) continues the workspace from its last
+  confirmed checkpoint; the writes after it are lost, and reported. The default schedule, one snapshot a day
+  (attempted, not guaranteed), suits sandboxes you can rebuild; a persistent agent should checkpoint at its task
   boundaries.
 
 The same core serves Kubernetes block volumes (alpha).
@@ -43,12 +46,13 @@ below with the release, for example `v1.1.0`.
 ```bash
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/TAG/sw-block-TAG-linux-amd64.tar.gz
 curl -fsSLO https://github.com/seaweedfs/seaweed-block/releases/download/TAG/SHA256SUMS
-sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-TAG-linux-amd64.tar.gz   # v1.1.0: add --strip-components=1
+sha256sum -c --ignore-missing SHA256SUMS && tar -xzf sw-block-TAG-linux-amd64.tar.gz --strip-components=1
 ./blockvolume --version      # must print the tag's commit
 ```
 
-From v1.1.1 the archive holds the three binaries at its top and `SHA256SUMS` lists the archive; v1.1.0's archive keeps
-them in a directory, hence `--strip-components=1` for it ([operations manual](docs/operations-manual.md#1-install-the-binaries-and-units)).
+This is for v1.1.0, whose archive keeps the binaries in a directory. From v1.1.1 the archive holds the three binaries
+at its top and `SHA256SUMS` lists the archive: extract it without `--strip-components`
+([operations manual](docs/operations-manual.md#1-install-the-binaries-and-units)).
 
 **Option 1b:** copy them from the release image `ghcr.io/seaweedfs/seaweed-block:TAG` (the release page gives its
 index digest):
@@ -115,12 +119,12 @@ engine only, with no snapshots and a banner saying so; a `--weed` path that does
   1.3 times local ([measured results](#measured-results), [how each was measured](docs/workspace-measurements.md)).
 - **`fsync` is durable on the host that serves the volume.** Every guest `fsync` reaches the host's disk; no write
   cache is turned off to get the speed (a gate counts flushes against backend syncs, with an unsafe-cache control).
-  In fault injection on the release candidate (process kills and a store pause on one host; not a power-loss test),
+  In fault injection on v1.0.0-rc.3 (process kills and a store pause on one host; not a power-loss test),
   0 acknowledged writes were lost across 253 judged; the same runs failed other operation checks, listed with the
   record. If the host itself is lost, the volume comes back from its last cut
   ([records](docs/workspace-measurements.md)).
 - **Snapshots in your object store.** A cut uploads only the changed 4 MiB chunks. A snapshot names a root of about
-  2 KB and shares its chunks; a restore makes a new volume that reads them on first use
+  2 KB for a 10 GiB volume (host-side proxy; it grows with the volume's chunk count) and shares its chunks; a restore makes a new volume that reads them on first use
   ([agent workspace design](docs/design/agent-workspace-design.md)).
 - **Safe moves between hosts.** One blockmaster issues epochs and leases, and a holder admits I/O only while its own
   lease is current; run exactly one blockmaster per cluster. Separately, every HEAD update is conditional on
@@ -173,8 +177,7 @@ measured.
   no cut, and writes acknowledged after its last cut are on that host's disk only
   ([operator guide](docs/operator-guide.md)).
 - **v1.1.x supports** the single-replica volume (`--durable-impl walstore-chunk`), backed up to SeaweedFS with
-  snapshots, restore, moves and volume delete. New volumes are at most 1 TiB; above 256 GiB they need the v1.1
-  format, which `sw-block cluster finalize-format` switches on. See the
+  snapshots, restore, moves and volume delete. New volumes are at most 1 TiB; above 256 GiB they need format level 1: a new cluster starts at it, an upgraded cluster gets it from `sw-block cluster finalize-format`, and no volume above 256 GiB is created until every host runs v1.1. See the
   [operations manual](docs/operations-manual.md), its
   [known limitations](docs/operations-manual.md#11-known-limitations) and the [v1.1 notes](docs/releases/v1.1.md).
 - **Replicated volumes** are a preview in v1.0 and v1.1
@@ -193,7 +196,8 @@ Seaweed Block is block storage for AI agent workspaces: one local-speed disk per
   systemd units. Since v1.0.1: `sw-block mini`, a single-host trial; whole-job volume commands (`sw-block volume
   start`, `stop`, `backup`, `restore`); `sw-block shell` for inspection, with `cluster.check` and a troubleshooting
   page; a log bundle without secrets; and `ops chunk verify` ([v1.0.1 note](docs/releases/v1.0.1.md)). v1.1 adds
-  volumes above 256 GiB, up to 1 TiB, after the format finalize ([v1.1 notes](docs/releases/v1.1.md)).
+  volumes above 256 GiB, up to 1 TiB, at format level 1 (new clusters start at it; upgraded clusters finalize)
+  ([v1.1 notes](docs/releases/v1.1.md)).
 - **After that, planned:** replicated volumes beyond the preview; export of a snapshot to another object store, and
   import from it; `volume fork` and `volume move` commands.
 

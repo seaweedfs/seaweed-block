@@ -7,7 +7,7 @@ is still outside the supported boundary.
 What each release line supports, in one table: [Capabilities by release](capabilities.md).
 
 - [v1.1.1 (unreleased)](v1.1.1.md)
-- [v1.1 (unreleased)](v1.1.md)
+- [v1.1](v1.1.md) (v1.1.0 released 2026-12-03)
 - [v1.0.1](v1.0.1.md)
 - [v1.0.0](v1.0.0.md)
 - [Cleaning changes in v1.0.1](cleaning-convergence.md)

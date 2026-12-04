@@ -412,7 +412,8 @@ What isolates one workspace from another today:
 
 Not done yet:
 
-- No authentication on the control plane (blockmaster), the status and chunk control endpoints, the replication channel or the filer client. Anyone who can reach the filer can read or change any volume's entries. **Planned:** mTLS and role checks for destructive operations ([core known issues](block-design.md#24-known-issues-and-work-in-progress)).
+- **The control plane (blockmaster)** authenticates with mutual TLS when it is configured (required off loopback): client certificates verified against `--tls-client-ca`, pinned roles from `--role-file` (viewer, operator, admin, node), and an append-only `--audit-log` ([operator guide](../operator-guide.md#authenticate-the-control-api)).
+- **No authentication** on the status and chunk control endpoints (loopback-only by default), the replication channel or the filer client. Anyone who can reach the filer can read or change any volume's entries ([core known issues](block-design.md#24-known-issues-and-work-in-progress)).
 - No encryption of chunks in SeaweedFS or of traffic to it.
 - The NVMe/TCP H2CData bound check can wrap and panic the process on one malformed PDU; it is reachable from loopback ([core known issues](block-design.md#24-known-issues-and-work-in-progress)).
 - ublk at high density: unprivileged per-volume servers need a privileged control broker, which is not done.
@@ -483,7 +484,7 @@ Measurements, not SLOs; each is the median of 3 runs. [Workspace measurements](.
 These are tracked for fixes. Gaps that apply to the whole codebase (authentication, formats, power-loss testing) are in the [core known issues](block-design.md#24-known-issues-and-work-in-progress).
 
 - **Moving back to a host with a surviving local file** fails closed with `ErrChunkStaleLocalRoot` (§7). **Follow-up:** recreate the local root from HEAD automatically instead of refusing.
-- **Default RPO is unbounded.** No automatic cut is enabled by default (§2).
+- **Default RPO is about a day, not a bound.** A holder takes a scheduled snapshot once a day by default (keeping 7), which is attempted, not guaranteed; the periodic cut is off by default (§2).
 - **The master is a single point of failure.** A master outage longer than the lease stops I/O on every workspace, and recovery is a forced move.
 - **Cut cost.** The barrier pause includes copying every non-staged candidate chunk (up to the dirty threshold, 512 chunks by default), held in RAM until upload. A 4 KiB write re-uploads its 4 MiB chunk, and a read miss after a move fetches the whole chunk with no request coalescing. **Proposed:** copy-before-write takes the copy out of the barrier (§5); it does not change the upload volume.
 - **GC is manual.** Needles uploaded without a persisted key binding are never reclaimed. An intent stamped by a host clock running ahead of the GC runner fails the whole pass (liveness, not safety).
