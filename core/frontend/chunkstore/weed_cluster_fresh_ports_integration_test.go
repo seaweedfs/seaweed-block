@@ -4,6 +4,7 @@ package chunkstore
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -38,12 +39,19 @@ func TestIntegration_WeedStartsAgainOnFreshPortsWhenTheFilerCannotBind(t *testin
 	if len(c.Starts) < 2 {
 		t.Fatalf("the cluster came up on its first start although its filer gRPC port %d was held", held)
 	}
-	b, err := os.ReadFile(filepath.Join(c.Starts[0], "filer.log"))
-	if err != nil {
-		t.Fatal(err)
+	// The held port went to the first start that picked a filer pair, which
+	// need not be the first start (one can fail before its filer starts):
+	// some discarded start's filer must have failed to bind it.
+	bound := false
+	for _, dir := range c.Starts[:len(c.Starts)-1] {
+		b, err := os.ReadFile(filepath.Join(dir, "filer.log"))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		bound = bound || strings.Contains(string(b), "address already in use")
 	}
-	if !strings.Contains(string(b), "address already in use") {
-		t.Fatalf("the first start's filer did not fail to bind %d:\n%s", held, b)
+	if !bound {
+		t.Fatalf("no discarded start's filer failed to bind the held port %d (starts %v)", held, c.Starts)
 	}
 	if c.filerGRPC == fmt.Sprintf("127.0.0.1:%d", held) {
 		t.Fatalf("the cluster kept the held filer gRPC port %d", held)
