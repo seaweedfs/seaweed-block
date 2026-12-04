@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"sync"
 	"time"
@@ -137,24 +138,35 @@ func (s *NodeInventoryStore) HoldWritesForTest() (release func()) {
 }
 
 // RegisterNode records the latest observed inventory for a server.
-// Repeating registration replaces observation fields, but still does not
-// publish authority or readiness.
+// Changed registration replaces observation fields, but still does not
+// publish authority or readiness. An unchanged declaration retains SeenAt
+// (INV-NODE-REGISTRATION-FRESHNESS-001); only a heartbeat adds fresh evidence.
 func (s *NodeInventoryStore) RegisterNode(reg NodeRegistration) (NodeRegistration, error) {
 	if err := validateNodeRegistration(reg); err != nil {
 		return NodeRegistration{}, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// Retain an independent value: a caller may reuse its pool slices.
+	reg = copyNodeRegistration(reg)
+	if old, ok := s.records[reg.ServerID]; ok {
+		unchanged := reg
+		unchanged.SeenAt = old.SeenAt
+		if reflect.DeepEqual(old, unchanged) {
+			// Declarative replay is not a new observation. Heartbeats supply
+			// freshness independently of this durable registration.
+			return copyNodeRegistration(old), nil
+		}
+	}
 	if reg.SeenAt.IsZero() {
 		reg.SeenAt = time.Now().UTC()
 	}
-	reg = normalizeNodeRegistration(reg)
 	if err := s.putLocked(reg); err != nil {
 		return NodeRegistration{}, err
 	}
 	s.records[reg.ServerID] = reg
 	s.published.Store(reg.ServerID, copyNodeRegistration(reg)) // committed: the file is in place
-	return reg, nil
+	return copyNodeRegistration(reg), nil
 }
 
 // RemoveNode deletes one registration record. Missing nodes are a
