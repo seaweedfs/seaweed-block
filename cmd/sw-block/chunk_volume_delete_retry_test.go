@@ -6,6 +6,10 @@ import (
 	"fmt"
 	"github.com/seaweedfs/seaweed-block/core/authority"
 	"github.com/seaweedfs/seaweed-block/core/host/master"
+	"github.com/seaweedfs/seaweed-block/core/rpc/control"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/protobuf/types/known/timestamppb"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -18,6 +22,10 @@ import (
 
 func TestVolumeDeleteAdmissionRetryAnswer(t *testing.T) {
 	lease := finalLeaseBarrierErr(status.Error(codes.FailedPrecondition, "workspace delete: live until 2026-12-03T13:00:00Z: lease expiry plus clock-skew margin has not elapsed"))
+	cleanBarrier, err := status.New(codes.FailedPrecondition, "workspace delete: live until 2026-12-03T13:00:00Z: lease expiry plus clock-skew margin has not elapsed").WithDetails(&control.WorkspaceLeaseRefusal{Kind: control.WorkspaceLeaseRefusal_BARRIER})
+	if err != nil {
+		t.Fatal(err)
+	}
 	for _, tc := range []struct {
 		name  string
 		err   error
@@ -26,6 +34,7 @@ func TestVolumeDeleteAdmissionRetryAnswer(t *testing.T) {
 		retry bool
 	}{
 		{"Reserve live-holder horizon", authorityErr(status.Error(codes.FailedPrecondition, "workspace delete: live until 2026-12-03T13:00:00Z: lease expiry plus clock-skew margin has not elapsed")), 1, "not_admitted", false},
+		{"Reserve clean-stop typed horizon", authorityErr(cleanBarrier.Err()), 75, "not_admitted", true},
 		{"HEAD boundary horizon", fmt.Errorf("%w: %w", layout.ErrHolderActive, lease), 75, "not_admitted", true},
 		{"invalid admission", authorityErr(status.Error(codes.InvalidArgument, "invalid token")), 1, "not_admitted", false},
 		{"dependents", layout.ErrHasDependents, 1, "snapshot_has_dependents", false},
@@ -55,6 +64,20 @@ func TestVolumeDeleteCleanMoveLeaseBarrierAnswer(t *testing.T) {
 	authority.WithWorkspaceLeaseConfig(30*time.Second, func() time.Time { return time.Unix(0, now.Load()) })(p)
 	seedForcedVolumeLease(t, h, true)
 	ctx := context.Background()
+	conn, err := grpc.NewClient(h.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	// End creation: otherwise the never-created-volume exception reserves
+	// without ACK and bypasses the ordinary Reserve refusal under test.
+	if _, err := control.NewObservationServiceClient(conn).ReportHeartbeat(ctx, &control.HeartbeatReport{
+		ReadsLevel: 1, ServerId: "node-a", SentAt: timestamppb.Now(), Reachable: true, Eligible: true,
+		Slots:            []*control.HeartbeatSlot{{VolumeId: "vol-f", ReplicaId: "r1", DataAddr: "127.0.0.1:19200", CtrlAddr: "127.0.0.1:19100"}},
+		StoreAttestation: &control.StoreAttestation{VolumeId: "vol-f", ReplicaId: "r1", Epoch: 1, Stores: []*control.AttestedStore{{ReplicaId: "r1", StoreId: bytes.Repeat([]byte{7}, 16)}}},
+	}); err != nil {
+		t.Fatal(err)
+	}
 	ack := func(epoch uint64, holder string) authority.WorkspaceHead {
 		t.Helper()
 		head := authority.WorkspaceHead{Gen: epoch + 8, Epoch: epoch, Holder: holder, Detached: true}
@@ -80,6 +103,9 @@ func TestVolumeDeleteCleanMoveLeaseBarrierAnswer(t *testing.T) {
 	answer := chunkErrorOut(t, out)
 	if code != 75 || answer.Code != "not_admitted" || !answer.Retryable || !strings.Contains(answer.Message, "retry the same --request-id after ") || strings.Contains(answer.Message, "forced move") || strings.Contains(answer.Message, "stop the volume first") {
 		t.Fatalf("exit=%d answer=%+v stderr=%s", code, answer, diag)
+	}
+	if h.Lifecycle().Deletions.Reserved("vol-f") {
+		t.Fatal("barrier answer changed the reservation guard")
 	}
 	// Waiting never bypasses the barrier; the same request succeeds afterwards.
 	now.Add(int64(2 * time.Minute))
