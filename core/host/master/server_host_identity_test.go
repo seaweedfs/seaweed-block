@@ -120,6 +120,14 @@ func TestDisplayedPrimaryIsTheIssuedHolderNotThePlacementSlot(t *testing.T) {
 	if vol == nil || vol.node != "node-a" || vol.target != "127.0.0.1:3260" || vol.rowServer != "node-a" || vol.rowNode != "node-a" || vol.rowFrontend != "127.0.0.1:3260" {
 		t.Fatalf("displayed primary %+v, want node-a at 127.0.0.1:3260 in the volume and its primary row (the issued holder, not the placement slot or the old host)", vol)
 	}
+	// Each node counts the replica rows that name it: the moved primary on node-a, none left on node-b.
+	counts := map[string]int{}
+	for _, n := range m.ObservationSnapshot(time.Now().UTC()).Nodes {
+		counts[n.NodeName] = n.ReplicaCount
+	}
+	if counts["node-a"] != 1 || counts["node-b"] != 0 {
+		t.Fatalf("node replica counts %v after the move, want node-a 1 and node-b 0 (the rows' issued holder, not the placement slot)", counts)
+	}
 	resp, err := newServices(m).QueryVolumeStatus(ctx, &control.StatusRequest{VolumeId: "a2"})
 	if err != nil || len(resp.Frontends) == 0 || resp.Frontends[0].Addr != "127.0.0.1:3260" {
 		t.Fatalf("CSI portal %v %v, want the issued holder's 127.0.0.1:3260", resp.GetFrontends(), err)
