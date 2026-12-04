@@ -81,7 +81,7 @@ completes (`sync-quorum`, `sync-all`).
 |---|---|---|
 | Built for | Agent workspaces: many independent, portable disks | Workloads that need online copies on other hosts |
 | When `fsync` completes | Once the data is on the host's local disk | With `sync-quorum` or `sync-all`, once a quorum or every replica has it (the default `best-effort` waits for none) |
-| After a host is lost | An operator's forced move continues from the last checkpoint in SeaweedFS | With `--cluster-spec` and the lifecycle loop enabled (`--lifecycle-product-loop-interval`, off by default), blockmaster fails a `sync-quorum` or `sync-all` volume over to a replica when its fencing round decides, and the guest is started again on the new primary's host. `best-effort` is not failed over automatically; the operator's forced failover may lose the last acknowledged writes |
+| After a host is lost | An operator's forced move continues from the last checkpoint in SeaweedFS | With `--cluster-spec` and the lifecycle loop enabled (`--lifecycle-product-loop-interval`, off by default), blockmaster fails a `sync-quorum` or `sync-all` volume over to a replica when its fencing round decides; the operator then starts the guest on the new primary's host (no path failover in the guest). `best-effort` is not failed over automatically; the operator's forced failover may lose the last acknowledged writes |
 | Snapshots, restore, moves | Yes | Not yet: the two profiles cannot be combined in v1.1.x |
 | Status in v1.1.x | Supported | Preview, with [known limits](docs/releases/replicated-volumes-preview.md) |
 
