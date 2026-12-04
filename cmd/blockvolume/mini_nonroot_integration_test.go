@@ -85,6 +85,9 @@ func TestMiniStartsWithoutRootAndNamesItsBinaries(t *testing.T) {
 		t.Fatalf("the holder's lock is not under --dir")
 	}
 	text := out.String()
+	if strings.Contains(text, "+ sw-block ") || strings.Contains(text, "  sw-block ") {
+		t.Errorf("mini prints a sw-block command without its absolute path")
+	}
 	for _, want := range []string{"  " + cli + " ops workspace show", "  " + cli + " ops chunk snapshot", weed + " shell -master=", "mini takes no scheduled snapshot", cli + " mini --dir "} {
 		if !strings.Contains(text, want) {
 			t.Errorf("mini's output lacks %q", want)
