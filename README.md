@@ -78,8 +78,10 @@ NVMe/TCP loopback, against a local file-backed disk.
 - **The first four rows** come from a pre-release build (`f7a6305`) on the `walstore` engine, which the released path
   builds on. They time the operation itself. With the guest's final `syncfs` included on both sides, the first three
   are 11-23% slower than the local disk, and untar of 5,000 small files takes about 2.2 times as long.
-- **The last two rows** come from the released `walstore-chunk` path after the group-commit fix
-  ([#173](https://github.com/seaweedfs/seaweed-block/pull/173)), on the same host.
+- **The 2,000 × create + write + `fsync` row and the guest `fsync` median** come from a later pre-release run of the
+  `walstore-chunk` path after the group-commit fix ([#173](https://github.com/seaweedfs/seaweed-block/pull/173)), on
+  the same host; that run's build commit is not recorded. They are not measurements of a tagged release.
+- **The checkpoint pause** is not published yet.
 
 Every number, and how it was measured: [workspace measurements](docs/workspace-measurements.md). Measurements of
 v1.1.1 will replace these.
@@ -162,7 +164,7 @@ and the [TLA+ specifications](docs/spec/README.md) of the protocols where a bug 
 | Incremental checkpoints | Supported |
 | Named snapshots and lazy restore into a new volume | Supported |
 | Planned moves between hosts (operator-run, fenced) | Supported |
-| Volumes up to 1 TiB | Supported; above 256 GiB only at format level 1 (new clusters start at it; upgraded clusters run `sw-block cluster finalize-format`) |
+| Volumes up to 1 TiB | Supported; above 256 GiB only at format level 1 (new clusters start at it; upgraded clusters run `sw-block cluster finalize-format`) and only after every host runs v1.1 |
 | Replicated volumes | Preview |
 | Kubernetes CSI | Alpha; in v1.1.x a PVC cannot be removed once it is provisioned (removal comes with v1.2) |
 | Remote guests, authenticated remote NVMe/TCP | Not in v1.1.x |
