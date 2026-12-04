@@ -637,3 +637,88 @@ func TestRetireHostDeletionProofKeepsSecondLiveVolume(t *testing.T) {
 		t.Fatalf("cache bypassed reservation recheck: %v", err)
 	}
 }
+
+// A completed delete survives the loss of the disposable NoWork cache. Reload
+// reconstructs a conservative lease floor, although the delete already waited
+// out the real grant before writing its terminal HEAD.
+func TestRetireHostAfterDeletedVolumeSpecRemovalAndRestart(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Linux lifecycle/authority directory fsync restart witness")
+	}
+	var now atomic.Int64
+	now.Store(time.Now().Add(-2 * time.Minute).UnixNano())
+	first, conn, ctx := reviewBindingHostBeforeStart(t, func(context.Context, string) (authority.WorkspaceHead, error) {
+		return authority.WorkspaceHead{Gen: 2}, authority.ErrWorkspaceHeadUnclaimed
+	}, func(h *Host) {
+		authority.WithWorkspaceLeaseConfig(30*time.Second, func() time.Time { return time.Unix(0, now.Load()) })(h.Publisher())
+	})
+	reviewCreate(t, conn, ctx, "gone")
+	ws := control.NewWorkspaceServiceClient(conn)
+	if _, err := ws.RegisterWorkspaceBinding(ctx, &control.WorkspaceBinding{VolumeId: "gone", ServerId: "node-a", DataAddr: "127.0.0.1:10000", CtrlAddr: "127.0.0.1:10001"}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ws.PlaceWorkspace(ctx, &control.WorkspacePlacement{VolumeId: "gone", ServerId: "node-a", ReplicaId: "r1"}); err != nil {
+		t.Fatal(err)
+	}
+	reviewHeartbeat(t, conn, ctx, "gone", "node-a", "127.0.0.1:10000", "127.0.0.1:10001")
+	if _, err := first.RunLifecycleProductTick(); err != nil {
+		t.Fatal(err)
+	}
+	line := waitAuthorityLine(t, first.Publisher(), "gone")
+	if _, err := ws.RenewWorkspaceLease(ctx, &control.WorkspaceIdentity{VolumeId: "gone", ReplicaId: "r1", Epoch: line.Epoch, ServerId: "node-a"}); err != nil {
+		t.Fatal(err)
+	}
+	// Advance the old clock to real time: the persisted grant is genuinely
+	// expired before the reservation and terminal HEAD, not just at restart.
+	now.Store(time.Now().UnixNano())
+	if err := first.VolumeDeleteAuthority("gone", "delete-gone").Reserve(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Publisher().NoLiveWorkspaceLease(ctx, "gone"); err != nil {
+		t.Fatalf("delete did not wait out the original lease: %v", err)
+	}
+	var reads atomic.Int32
+	cfg := first.cfg
+	cfg.LayoutReadHead = func(context.Context, lifecycle.VolumeSpec) (layout.Head, error) {
+		reads.Add(1)
+		return layout.Head{State: layout.StateDeleted}, nil
+	}
+	first.cfg.LayoutReadHead = cfg.LayoutReadHead
+	first.specDesired = map[string]bool{"gone": true}
+	if err := first.ReconcileDeletedSpecVolumes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if proof, ok := first.noWork.Load("gone"); !ok || proof != layout.StateDeleted {
+		t.Fatal("completed delete never established its original NoWork proof")
+	}
+	closeTestMaster(t, first)
+	fresh, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { closeTestMaster(t, fresh) })
+	if _, ok := fresh.noWork.Load("gone"); ok {
+		t.Fatal("restart retained the disposable cache")
+	}
+	if err := fresh.Publisher().NoLiveWorkspaceLease(ctx, "gone"); err == nil {
+		t.Fatal("fixture did not reconstruct the conservative restart floor")
+	}
+	if err := fresh.PruneUnusedSpecPlacements(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := fresh.ReconcileDeletedSpecVolumes(ctx); err != nil {
+		t.Fatal(err)
+	}
+	fresh.Start()
+	c, err := grpc.NewClient(fresh.Addr(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	if _, err := control.NewLifecycleServiceClient(c).RetireHost(ctx, &control.RetireHostRequest{ServerId: "node-a", Confirm: "node-a"}); err != nil {
+		t.Fatalf("completed delete holds host after spec removal and restart (HEAD reads=%d): %v", reads.Load(), err)
+	}
+	if !fresh.Lifecycle().Deletions.CommittedSnapshot("gone") {
+		t.Fatal("retirement dropped the permanent tombstone")
+	}
+}
