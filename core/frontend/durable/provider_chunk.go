@@ -1343,6 +1343,11 @@ func (p *DurableProvider) chunkMaintenanceLoop(ctx context.Context, volumeID str
 	if p.cfg.ChunkStagger {
 		due = time.Now().Add(hostlimit.Phase(volumeID+":maintenance", interval))
 	}
+	p.mu.Lock()
+	if h := p.volumes[volumeID]; h != nil && h.chunk == layer && h.maintenance != nil {
+		h.maintenance.scheduled(due)
+	}
+	p.mu.Unlock()
 	timer := time.NewTimer(time.Until(due))
 	defer timer.Stop()
 	var probe <-chan time.Time

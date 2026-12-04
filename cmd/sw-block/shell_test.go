@@ -139,7 +139,7 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 	for _, tc := range []struct{ mode, id string }{
 		{"healthy", ""}, {"first-addr-unrelated", ""}, {"first-addr-down", ""}, {"holder-500", "volume.frontend"}, {"second-volume-elsewhere", "volume.frontend"}, {"second-volume-stopped", ""}, {"disabled", "master.lifecycle"}, {"store-missing", "master.lifecycle"}, {"lease-expired", "volume.lease"}, {"lease-revoking", "volume.lease"}, {"lease-wrong-holder", "volume.lease"},
 		{"frontend-false", "volume.frontend"}, {"cut-pending", "volume.cut"}, {"snapshot-overdue", "volume.cut"}, {"missing-cut-fields", "volume.cut"}, {"version-missing", "versions.equal"}, {"version-mismatch", "versions.equal"},
-		{"cleaning-error", "volume.cleaning"}, {"cleaning-not-run", "volume.cleaning"}, {"cleaning-running", "volume.cleaning"}, {"cleaning-missing", "volume.cleaning"},
+		{"cleaning-error", "volume.cleaning"}, {"cleaning-not-run", "volume.cleaning"}, {"cleaning-not-yet-due", "volume.cleaning"}, {"cleaning-overdue", "volume.cleaning"}, {"cleaning-running", "volume.cleaning"}, {"cleaning-missing", "volume.cleaning"},
 		{"missing-cleaning-head-gen", "volume.cleaning"}, {"null-cleaning-head-gen", "volume.cleaning"}, {"missing-cleaning-breakdown", "volume.cleaning"}, {"retention-only", "volume.cleaning"}, {"missing-cleaning-error", "volume.cleaning"}, {"null-cleaning-error", "volume.cleaning"}, {"completed-empty", ""}, {"completed-head-gen-note", ""}, {"failed-head-gen-note", "volume.cleaning"}, {"no-chunk-store", "volume.cut"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
@@ -216,9 +216,17 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 					lastPass["error"] = "filer unavailable"
 				}
 				maintenance := map[string]any{"passesOk": 1, "lastPass": lastPass, "inProgress": tc.mode == "cleaning-running", "currentStartNs": time.Now().UnixNano()}
-				if tc.mode == "cleaning-not-run" {
+				if tc.mode == "cleaning-not-run" || tc.mode == "cleaning-not-yet-due" || tc.mode == "cleaning-overdue" {
 					delete(maintenance, "lastPass")
 					maintenance["passesOk"] = 0
+				}
+				// The holder names when its first pass is due: an hour ahead
+				// (the shipped --chunk-maintenance-interval) or already past.
+				if tc.mode == "cleaning-not-yet-due" {
+					maintenance["firstDueNs"] = time.Now().Add(time.Hour).UnixNano()
+				}
+				if tc.mode == "cleaning-overdue" {
+					maintenance["firstDueNs"] = time.Now().Add(-time.Hour).UnixNano()
 				}
 				if tc.mode != "cleaning-missing" {
 					chunk["Maintenance"] = maintenance
@@ -299,13 +307,22 @@ func TestShellCheckUsesTypedLeaseReadinessCutAndVersionAnswers(t *testing.T) {
 				if tc.mode == "no-chunk-store" {
 					want = "not applicable"
 				}
+				if tc.mode == "cleaning-not-yet-due" {
+					want = "not yet due"
+				}
 				r := rows[tc.id]
 				if r.Status != want {
 					t.Fatalf("typed outcome missing %+v want %s", r, want)
 				}
 				wantCode := 1
-				if want == "not checked here" || want == "not applicable" {
-					wantCode = 3
+				if want == "not checked here" || want == "not applicable" || want == "not yet due" {
+					wantCode = 3 // this fixture's filer row is not checked here; not yet due is no FAIL
+				}
+				if tc.mode == "cleaning-not-yet-due" && !strings.Contains(r.Finding, "the first is due at") {
+					t.Fatalf("not yet due without its due time: %+v", r)
+				}
+				if tc.mode == "cleaning-overdue" && !strings.Contains(r.Finding, "the first was due at") {
+					t.Fatalf("overdue without its due time: %+v", r)
 				}
 				if code != wantCode {
 					t.Fatalf("exit=%d want%d out=%s", code, wantCode, &out)

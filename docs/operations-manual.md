@@ -698,6 +698,11 @@ or 3 (`volume.cleaning` below).
     `cluster.check` exits 3.
 
   A failed pass reads FAIL `last cleaning pass: <error>`, and that one is a fault.
+
+  From v1.1.2 the holder reports when its first pass is due (`firstDueNs` in `/status/durable`), and until that time
+  plus 5 minutes the check reads **not yet due** `no cleaning pass since start; the first is due at <time>`, which is
+  no FAIL. After it, with still no pass and none running, it reads FAIL `... the first was due at <time>`. A v1.1.1
+  holder does not report the time, and the check reads as above.
 - **No volume left:** every holder check prints `not checked here ... no selected volume evidence`, and
   `cluster.check` exits 3. Only the per-volume checks were skipped: the master and filer checks still run, and a
   real FAIL among them still makes it exit 1.
