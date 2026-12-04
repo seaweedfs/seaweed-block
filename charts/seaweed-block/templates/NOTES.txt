@@ -8,7 +8,7 @@ Next checks:
 Create volumes through Kubernetes PVCs using StorageClass {{ .Values.storageClass.name }}.
 {{- if .Values.blockmaster.stateHostPath }}
 
-Volume state is kept on each node under {{ .Values.blockmaster.stateHostPath }}.
+Volume state is kept on each node under {{ .Values.restartPersistence.stateHostPath | default .Values.blockmaster.stateHostPath }}; blockmaster's stores under {{ .Values.blockmaster.stateHostPath }}.
 {{- else }}
 
 WARNING: ephemeral restart persistence loses all data whenever a holder pod restarts (blockmaster.stateHostPath is empty).

@@ -110,7 +110,8 @@ spec:
             - "--launcher-pvc-owner-ref"
             {{- end }}
             {{- if .Values.blockmaster.stateHostPath }}
-            - "--launcher-state-hostpath={{ .Values.blockmaster.stateHostPath }}"
+            {{- /* generated blockvolume pods get their own state path, apart from blockmaster's stores; one value set to both keeps the shared layout of a v1.1.0 install */}}
+            - "--launcher-state-hostpath={{ .Values.restartPersistence.stateHostPath | default .Values.blockmaster.stateHostPath }}"
             {{- end }}
             {{- if .Values.network.externalISCSI }}
             - "--launcher-external-iscsi"

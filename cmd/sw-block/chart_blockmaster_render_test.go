@@ -163,3 +163,52 @@ func TestBlockmasterDeploymentIsRecreatedNotRolled(t *testing.T) {
 		}
 	}
 }
+
+// blockmaster's stores and the generated blockvolume pods' state are on
+// separate node paths: a holder pod mounts only its own state path, never
+// blockmaster's authority and lifecycle stores. A release that sets one path
+// for both (a v1.1.0 install) keeps that shared layout instead of moving
+// its volumes; ephemeral state passes no path.
+func TestHolderStateIsApartFromBlockmasterStores(t *testing.T) {
+	section := func(v map[string]any, k string) map[string]any { return v[k].(map[string]any) }
+	pinned := func(v map[string]any) {
+		section(v, "blockmaster")["nodeSelector"] = map[string]any{"kubernetes.io/hostname": "n1"}
+	}
+	paths := func(edit func(map[string]any)) (master, holders string) {
+		t.Helper()
+		for _, doc := range renderChartTemplate(t, "blockmaster.yaml", edit) {
+			if md, _ := doc["metadata"].(map[string]any); doc["kind"] != "Deployment" || md["name"] != "sw-blockmaster" {
+				continue
+			}
+			pod := doc["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+			for _, v := range pod["volumes"].([]any) {
+				if vol := v.(map[string]any); vol["name"] == "state" {
+					if hp, ok := vol["hostPath"].(map[string]any); ok {
+						master, _ = hp["path"].(string)
+					}
+				}
+			}
+			for _, c := range pod["containers"].([]any) {
+				for _, a := range c.(map[string]any)["args"].([]any) {
+					if s, _ := a.(string); strings.HasPrefix(s, "--launcher-state-hostpath=") {
+						holders = strings.TrimPrefix(s, "--launcher-state-hostpath=")
+					}
+				}
+			}
+		}
+		return master, holders
+	}
+	if m, h := paths(pinned); m != "/var/lib/sw-block/k8s/master" || h != "/var/lib/sw-block/k8s/volumes" {
+		t.Errorf("default paths: blockmaster %q, holders %q; want /var/lib/sw-block/k8s/master and /var/lib/sw-block/k8s/volumes", m, h)
+	}
+	if m, h := paths(func(v map[string]any) {
+		pinned(v)
+		section(v, "blockmaster")["stateHostPath"] = "/var/lib/sw-block"
+		section(v, "restartPersistence")["stateHostPath"] = ""
+	}); m != "/var/lib/sw-block" || h != "/var/lib/sw-block" {
+		t.Errorf("a v1.1.0 install's one path: blockmaster %q, holders %q; want both /var/lib/sw-block (its volumes stay where they are)", m, h)
+	}
+	if m, h := paths(func(v map[string]any) { section(v, "blockmaster")["stateHostPath"] = "" }); m != "" || h != "" {
+		t.Errorf("ephemeral: blockmaster %q, holders %q; want no host paths", m, h)
+	}
+}
