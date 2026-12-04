@@ -39,6 +39,7 @@ func TestSwBlockDemoRestoresTheCheckpointByteForByte(t *testing.T) {
 	}
 
 	out, code := runSwBlockDemo(t, filepath.Join(bins, "sw-block"), bins, weed)
+	t.Logf("sw-block demo: exit %d%s%s", code, string(rune(10)), out)
 	if code != 0 {
 		t.Fatalf("sw-block demo: exit %d\n%s", code, out)
 	}
@@ -59,6 +60,7 @@ func TestSwBlockDemoRestoresTheCheckpointByteForByte(t *testing.T) {
 	}
 
 	out, code = runSwBlockDemo(t, faulty, bins, weed)
+	t.Logf("demofault sw-block demo: exit %d%s%s", code, string(rune(10)), out)
 	if code != 1 || !strings.Contains(out, "FAIL verify: restored data differs from the snapshot: region-b differs at block 3") || strings.Contains(out, "OK verify") {
 		t.Fatalf("a restore that differs: exit %d\n%s", code, out)
 	}
