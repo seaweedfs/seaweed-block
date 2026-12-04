@@ -132,7 +132,9 @@ esac
 // its session has no device, or iSCSI cannot be read; it refuses before
 // removing state when a logout fails or a record remains after delete. On
 // success it logs out and deletes only its volumes' targets, removes only
-// their own state directories and locks, then blockmaster's stores.
+// their own state directories (in both layouts, not a name that only starts
+// with the PV's) and locks, then blockmaster's stores, and blockmaster's
+// directory only when nothing else is left in it.
 func TestNodeCleanupFailsClosedAndTouchesOnlyItsVolumes(t *testing.T) {
 	const pv, other = "pvc-own", "pvc-other"
 	type node struct{ tools, state, master, locks, bypath string }
@@ -155,10 +157,16 @@ func TestNodeCleanupFailsClosedAndTouchesOnlyItsVolumes(t *testing.T) {
 		}
 		os.WriteFile(filepath.Join(n.bypath, "ip-10.0.0.1_3260-iscsi-iqn.2026-05.io.seaweedfs_"+pv+"-lun-0"), nil, 0o644)
 		for _, v := range []string{pv, other} {
-			os.MkdirAll(filepath.Join(n.state, "r1", v+"-abc"), 0o755)
+			os.MkdirAll(filepath.Join(n.state, "r1", v+"-0123abcd"), 0o755)
 			os.WriteFile(filepath.Join(n.locks, v+".lock"), nil, 0o644)
 		}
+		// Without a layout id a volume's state is <state>/<PV>/<replica>; a
+		// static PV whose name only starts with this one's is another volume.
+		os.MkdirAll(filepath.Join(n.state, pv, "r1"), 0o755)
+		os.MkdirAll(filepath.Join(n.state, other, "r1"), 0o755)
+		os.MkdirAll(filepath.Join(n.state, "r1", pv+"-extra-0123abcd"), 0o755)
 		os.MkdirAll(filepath.Join(n.master, "authority"), 0o755)
+		os.MkdirAll(filepath.Join(n.master, "lifecycle"), 0o755)
 		return n, []string{"ISCSIADM=" + iscsi, "PGREP=" + pg, "FINDMNT=" + fm, "FLOCK=" + fl, "SW_BLOCK_BYPATH_DIR=" + n.bypath, "SW_BLOCK_LOCK_DIR=" + n.locks}
 	}
 	args := func(n node) []string {
@@ -166,7 +174,7 @@ func TestNodeCleanupFailsClosedAndTouchesOnlyItsVolumes(t *testing.T) {
 	}
 	intact := func(name string, n node) {
 		t.Helper()
-		for _, p := range []string{filepath.Join(n.state, "r1", pv+"-abc"), filepath.Join(n.locks, pv+".lock"), filepath.Join(n.master, "authority")} {
+		for _, p := range []string{filepath.Join(n.state, "r1", pv+"-0123abcd"), filepath.Join(n.state, pv, "r1"), filepath.Join(n.locks, pv+".lock"), filepath.Join(n.master, "authority")} {
 			if _, err := os.Stat(p); err != nil {
 				t.Errorf("%s: a refused run removed %s", name, p)
 			}
@@ -201,6 +209,33 @@ func TestNodeCleanupFailsClosedAndTouchesOnlyItsVolumes(t *testing.T) {
 		t.Errorf("a session without a device: exit %d\n%s", code, out)
 	}
 	intact("a session without a device", n)
+	// A <state>/<PV> that holds layout volume directories is a replica's
+	// directory (a PV named like a replica): refused.
+	n, env = setup(false, "", "", false)
+	os.MkdirAll(filepath.Join(n.state, pv, "kept-0123abcd"), 0o755)
+	if out, code := runScript(t, "k8s-node-cleanup.sh", env, args(n)...); code != 1 || !strings.Contains(out, "replica's directory") {
+		t.Errorf("a replica directory named like the PV: exit %d\n%s", code, out)
+	}
+	intact("a replica directory named like the PV", n)
+	if _, err := os.Stat(filepath.Join(n.state, pv, "kept-0123abcd")); err != nil {
+		t.Error("a refused run removed a layout volume directory")
+	}
+	// Volume state kept in blockmaster's directory (the shared layout) stays:
+	// only blockmaster's stores are removed, and the run says what is left.
+	n, env = setup(false, "", "", false)
+	kept := filepath.Join(n.master, "r1", "kept-0123abcd")
+	os.MkdirAll(kept, 0o755)
+	if out, code := runScript(t, "k8s-node-cleanup.sh", env, args(n)...); code != 1 || !strings.Contains(out, "left in place: r1") {
+		t.Errorf("blockmaster's directory with volume state: exit %d\n%s", code, out)
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Error("a kept volume's state in blockmaster's directory was removed")
+	}
+	for _, p := range []string{filepath.Join(n.master, "authority"), filepath.Join(n.master, "lifecycle")} {
+		if _, err := os.Stat(p); err == nil {
+			t.Errorf("%s was not removed", p)
+		}
+	}
 
 	n, env = setup(true, "", "", false)
 	out, code := runScript(t, "k8s-node-cleanup.sh", env, args(n)...)
@@ -217,12 +252,12 @@ func TestNodeCleanupFailsClosedAndTouchesOnlyItsVolumes(t *testing.T) {
 	if !strings.Contains(readFile(t, filepath.Join(n.tools, "records")), other) {
 		t.Fatal("another volume's record was removed")
 	}
-	for _, p := range []string{filepath.Join(n.state, "r1", pv+"-abc"), filepath.Join(n.locks, pv+".lock"), n.master} {
+	for _, p := range []string{filepath.Join(n.state, "r1", pv+"-0123abcd"), filepath.Join(n.state, pv), filepath.Join(n.locks, pv+".lock"), n.master} {
 		if _, err := os.Stat(p); err == nil {
 			t.Errorf("%s was not removed", p)
 		}
 	}
-	for _, p := range []string{filepath.Join(n.state, "r1", other+"-abc"), filepath.Join(n.locks, other+".lock")} {
+	for _, p := range []string{filepath.Join(n.state, "r1", other+"-0123abcd"), filepath.Join(n.state, other, "r1"), filepath.Join(n.state, "r1", pv+"-extra-0123abcd"), filepath.Join(n.locks, other+".lock")} {
 		if _, err := os.Stat(p); err != nil {
 			t.Errorf("another volume's %s was removed", p)
 		}

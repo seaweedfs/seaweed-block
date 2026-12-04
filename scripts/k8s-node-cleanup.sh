@@ -11,15 +11,18 @@
 #   --volume PV          one removed PV of this install (repeat for each)
 #   --volume-state PATH  the state path the volume's generated Deployment
 #                        mounted (k8s-remove-released-volume.sh prints it)
-#   --master-state PATH  blockmaster's stores (blockmaster.stateHostPath),
-#                        only on blockmaster's node, after every volume
+#   --master-state PATH  blockmaster's directory (blockmaster.stateHostPath),
+#                        only on blockmaster's node: its stores (authority/,
+#                        lifecycle/, audit.log) are removed, and the directory
+#                        only when nothing else is left in it
 #
 # It refuses before removing anything if a blockvolume or blockmaster process
 # runs on this node, a volume's lock is held, a volume's device is still
 # mounted or has a session without a device, or the iSCSI state cannot be
 # read; and it refuses before removing state if a session or record of these
 # volumes remains after logout and delete. Only these volumes' targets
-# (iqn ...:<PV>) and their own directories are touched.
+# (iqn ...:<PV>) and their own directories (<state>/<replica>/<PV>-<8 hex>,
+# or <state>/<PV>/<replica> without a layout id) are touched.
 set -euo pipefail
 
 ISCSIADM="${ISCSIADM:-iscsiadm}"
@@ -47,8 +50,10 @@ done
 [[ ${#volumes[@]} -gt 0 || -n "$mstate" ]] || usage
 [[ -z "$vstate" || ${#volumes[@]} -gt 0 ]] || usage
 
+# changed names what was already done when a check refuses.
+changed="nothing was removed"
 refuse() {
-  echo "[node-cleanup] refused: $*; nothing was removed" >&2
+  echo "[node-cleanup] refused: $*; $changed" >&2
   exit 1
 }
 
@@ -117,8 +122,29 @@ for v in "${volumes[@]}"; do
   fi
 done
 
+# 2b. Find each volume's state directories, in both layouts the launcher
+# renders: <state>/<replica>/<PV>-<8 hex of its layout id>, or, without a
+# layout id, <state>/<PV>/<replica>. A <state>/<PV> that holds layout volume
+# directories is a replica's directory, not this volume's: refuse.
+h='[0-9a-f]'
+statedirs=()
+for v in "${volumes[@]}"; do
+  [[ -n "$vstate" ]] || break
+  for d in "${vstate%/}"/*/"$v"-$h$h$h$h$h$h$h$h; do
+    if [[ -d "$d" ]]; then statedirs+=("$d"); fi
+  done
+  d="${vstate%/}/$v"
+  if [[ -d "$d" ]]; then
+    for c in "$d"/*-$h$h$h$h$h$h$h$h; do
+      [[ -e "$c" ]] && refuse "$d holds layout volume directories ($c): it is a replica's directory, not $v's"
+    done
+    statedirs+=("$d")
+  fi
+done
+
 # 3. Log out and delete these volumes' targets only, then re-read.
 if [[ ${#volumes[@]} -gt 0 ]]; then
+  changed="iSCSI sessions or records of these volumes may already be logged out or deleted; no file was removed"
   records=$(iscsi_read node)
   while read -r portal target; do
     [[ -n "$target" ]] || continue
@@ -131,17 +157,26 @@ if [[ ${#volumes[@]} -gt 0 ]]; then
   [[ -z "$left" ]] || refuse "iSCSI sessions or records of these volumes remain: $left"
 fi
 
-# 4. Remove the volumes' own state and locks, then blockmaster's stores.
-for v in "${volumes[@]}"; do
-  rm -f -- "$LOCKS/$v.lock"
-  if [[ -n "$vstate" ]]; then
-    for d in "${vstate%/}"/*/"$v"-*; do
-      if [[ -d "$d" ]]; then rm -rf -- "$d"; fi
-    done
-  fi
-done
+# 4. Remove the volumes' own state and locks, then blockmaster's stores:
+# only the stores blockmaster writes there, and the directory itself only
+# when nothing else is left in it (volume state can share that path).
 if [[ -n "$mstate" && -d "$mstate" ]]; then
   [[ -d "$mstate/authority" || -d "$mstate/lifecycle" ]] || refuse "$mstate holds no blockmaster stores (authority/, lifecycle/)"
-  rm -rf -- "$mstate"
+fi
+for v in "${volumes[@]}"; do
+  rm -f -- "$LOCKS/$v.lock"
+done
+for d in "${statedirs[@]}"; do
+  rm -rf -- "$d"
+  echo "[node-cleanup] removed $d"
+done
+if [[ -n "$vstate" && ${#statedirs[@]} -eq 0 ]]; then
+  echo "[node-cleanup] no state of ${volumes[*]} under $vstate on this node"
+fi
+if [[ -n "$mstate" && -d "$mstate" ]]; then
+  changed="these volumes' state and locks and blockmaster's stores were removed"
+  rm -rf -- "$mstate/authority" "$mstate/lifecycle"
+  rm -f -- "$mstate/audit.log"
+  rmdir -- "$mstate" 2>/dev/null || refuse "$mstate still holds other files, left in place: $(ls -A -- "$mstate" | tr '\n' ' ')"
 fi
 echo "[node-cleanup] done: volumes=${volumes[*]:-none} volume_state=${vstate:-none} master_state=${mstate:-none}"
