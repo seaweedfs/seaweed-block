@@ -257,7 +257,7 @@ pvc=sw-block-example-pvc
 pvc_phase=Bound
 writer_verified=true
 reader_verified=true
-inventory_status=unhealthy
+inventory_status=ok
 status_evidence=status/cluster-evidence.json,status/inventory
 cluster_evidence=status/cluster-evidence.json
 inventory_bundle=status/inventory
@@ -269,18 +269,16 @@ cleanup_status=ok
 `cleanup_status=ok` means the helper deleted the example pods, PVC and
 StorageClass. The volume itself may stay: in v1.1.x, deleting a provisioned
 volume's PVC can answer `delete pending`, and the PV then stays `Released` (a
-known limitation; see [Cleanup](#cleanup)).
+known limitation; see [Cleanup](#cleanup)). A second run then reports
+`inventory_status=unhealthy` with `orphan-blockvolume-deploy` for the first run's
+volume, whose generated pod still runs without its PVC.
 
-`inventory_status=unhealthy` is expected in Helm mode, also on the first run:
-the helper runs `sw-block ops inventory --namespace default` (the app's
-namespace), while a Helm install runs the generated blockvolume Deployments in
-the release namespace (`kube-system`). The inventory then lists, for a volume
-that is serving, `generated_deployment_missing` and `observed_replicas=0` in
-`$APP_DIR/status/inventory/volume-inventory-summary.txt`. The inventory takes
-one namespace, so no flag shows both today. The proof of this step is
-`writer_verified=true` and `reader_verified=true`, and
-`kubectl -n kube-system get pods -o wide | grep sw-blockvolume`
-shows the volume's generated pod `Running`.
+In Helm mode the generated blockvolume Deployments run in the release namespace
+(`kube-system`), not in the app's namespace: the helper reads them there
+(`sw-block ops inventory --namespace default --workload-namespace kube-system`).
+With an older `sw-block`, which reads only the app's namespace, the inventory
+reports `inventory_status=unhealthy` with `generated_deployment_missing` for a
+volume that is serving.
 
 The writer and reader are ordinary app pods. The reader is a replacement pod,
 so this proves the data is on the PVC-backed volume, not only in the writer

@@ -17,7 +17,11 @@ import (
 const seaweedBlockCSIDriver = "block.csi.seaweedfs.com"
 
 type KubernetesInventoryConfig struct {
-	Namespace         string
+	Namespace string
+	// WorkloadNamespace is where the generated blockvolume Deployments run
+	// (the Helm release namespace); empty means Namespace. Only Deployments
+	// generated for a PVC of Namespace are read from it.
+	WorkloadNamespace string
 	MasterAddr        string
 	StatusBundleRoot  string
 	ProductRevision   string
@@ -30,6 +34,9 @@ type KubernetesInventoryConfig struct {
 func NewKubernetesVolumeInventoryCollector(cfg KubernetesInventoryConfig) VolumeInventoryCollector {
 	if cfg.Namespace == "" {
 		cfg.Namespace = "default"
+	}
+	if cfg.WorkloadNamespace == "" {
+		cfg.WorkloadNamespace = cfg.Namespace
 	}
 	if cfg.RunCommand == nil {
 		cfg.RunCommand = DefaultRunCommand
@@ -48,9 +55,13 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 	if err != nil {
 		return emptyKubernetesInventory(cfg), fmt.Errorf("kubernetes_unreachable: list pv: %w", err)
 	}
-	deployRaw, err := cfg.RunCommand(ctx, "kubectl", "-n", cfg.Namespace, "get", "deploy", "-l", "app=sw-blockvolume", "-o", "json")
+	workloads := cfg.WorkloadNamespace
+	if workloads == "" {
+		workloads = cfg.Namespace
+	}
+	deployRaw, err := cfg.RunCommand(ctx, "kubectl", "-n", workloads, "get", "deploy", "-l", "app=sw-blockvolume", "-o", "json")
 	if err != nil {
-		return emptyKubernetesInventory(cfg), fmt.Errorf("kubernetes_unreachable: list blockvolume deployments namespace=%s: %w", cfg.Namespace, err)
+		return emptyKubernetesInventory(cfg), fmt.Errorf("kubernetes_unreachable: list blockvolume deployments namespace=%s: %w", workloads, err)
 	}
 
 	pvcs, err := decodeK8sList[k8sPVC](pvcRaw)
@@ -75,6 +86,11 @@ func collectKubernetesVolumeInventory(ctx context.Context, cfg KubernetesInvento
 	}
 	replicasByVolume := map[string][]VolumeInventoryReplicaInput{}
 	for _, deploy := range deploys {
+		// In the release namespace, a Deployment generated for another
+		// namespace's PVC belongs to that namespace's inventory.
+		if pvcNS := deploy.Metadata.Annotations["sw-block.seaweedfs.com/pvc-namespace"]; workloads != cfg.Namespace && pvcNS != "" && pvcNS != cfg.Namespace {
+			continue
+		}
 		replica := replicaFromDeployment(deploy)
 		volumeID := deploy.Metadata.Labels["sw-block.seaweedfs.com/volume"]
 		if volumeID == "" {
@@ -567,6 +583,11 @@ func deploymentLifecycleOwnership(deploy k8sDeployment) (string, string) {
 			return "pvc-owner-ref", "PersistentVolumeClaim/" + firstNonEmpty(deploy.Metadata.Namespace, "default") + "/" + owner.Name
 		}
 	}
+	// A Deployment generated in the release namespace names its PVC with
+	// annotations instead of an owner reference.
+	if ns, name := deploy.Metadata.Annotations["sw-block.seaweedfs.com/pvc-namespace"], deploy.Metadata.Annotations["sw-block.seaweedfs.com/pvc-name"]; ns != "" && name != "" {
+		return "pvc-annotation", "PersistentVolumeClaim/" + ns + "/" + name
+	}
 	if deploy.Metadata.Labels["app"] == "sw-blockvolume" && deploy.Metadata.Labels["sw-block.seaweedfs.com/volume"] != "" {
 		return "launcher-managed", Unavailable
 	}
@@ -658,6 +679,7 @@ type k8sObjectMeta struct {
 	Namespace       string            `json:"namespace"`
 	UID             string            `json:"uid"`
 	Labels          map[string]string `json:"labels"`
+	Annotations     map[string]string `json:"annotations"`
 	OwnerReferences []struct {
 		Kind string `json:"kind"`
 		Name string `json:"name"`

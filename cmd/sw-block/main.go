@@ -928,6 +928,7 @@ func runOpsInventory(args []string, stdout, stderr io.Writer) int {
 	fs.SetOutput(stderr)
 	var (
 		namespace         string
+		workloadNamespace string
 		masterAddr        string
 		outDir            string
 		productRevision   string
@@ -937,6 +938,7 @@ func runOpsInventory(args []string, stdout, stderr io.Writer) int {
 		timeout           time.Duration
 	)
 	fs.StringVar(&namespace, "namespace", "default", "Kubernetes namespace to inspect once live discovery is enabled")
+	fs.StringVar(&workloadNamespace, "workload-namespace", "", "namespace of the generated blockvolume Deployments (a Helm install's release namespace, for example kube-system); empty: --namespace")
 	fs.StringVar(&masterAddr, "master", "", "optional blockmaster gRPC address; when set, collect per-replica ops status bundles for replicas with --status-addr")
 	fs.StringVar(&outDir, "out", "", "directory for volume-inventory.json, volume-inventory-summary.txt, and ops-inventory-bundle.json")
 	fs.StringVar(&productRevision, "product-revision", "", "product revision label to include in the inventory")
@@ -963,6 +965,7 @@ func runOpsInventory(args []string, stdout, stderr io.Writer) int {
 	defer cancel()
 	collector := ops.NewKubernetesVolumeInventoryCollector(ops.KubernetesInventoryConfig{
 		Namespace:         namespace,
+		WorkloadNamespace: workloadNamespace,
 		MasterAddr:        masterAddr,
 		StatusBundleRoot:  outDir,
 		ProductRevision:   productRevision,

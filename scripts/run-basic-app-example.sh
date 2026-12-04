@@ -25,6 +25,14 @@ TLS_DIR="${SW_BLOCK_TLS_DIR:-$HOME/.sw-block-alpha-tls}"
 # blockmaster's control API accepts mutual TLS only. Unless SW_BLOCK_TLS_CERT,
 # SW_BLOCK_TLS_KEY or SW_BLOCK_TLS_CA is set, the read-only status calls use the
 # viewer certificate Step 2 of the quick start issued for operator-status.
+# A Helm install runs the generated blockvolume Deployments in its release
+# namespace; the inventory reads them there (the app's PVCs stay in NAMESPACE).
+basic_app_inventory_workload_args() {
+  if [[ "$INSTALL_MODE" == "helm" && -n "$HELM_NAMESPACE" ]]; then
+    printf '%s\n' --workload-namespace "$HELM_NAMESPACE"
+  fi
+}
+
 basic_app_tls_defaults() {
   if [[ -n "${SW_BLOCK_TLS_CERT:-}${SW_BLOCK_TLS_KEY:-}${SW_BLOCK_TLS_CA:-}" ]]; then
     return 0
@@ -223,7 +231,9 @@ collect_status_evidence() {
   if [[ "$rc" -eq 0 ]] && ! sw_block_cmd ops cluster --master-api "127.0.0.1:${MASTER_PORT}" --timeout 30s -o json >"$out/cluster-evidence.json" 2>"$out/cluster-evidence.stderr.txt"; then
     rc=1
   fi
-  if [[ "$rc" -eq 0 ]] && ! sw_block_cmd ops inventory --namespace "$NAMESPACE" --master "127.0.0.1:${MASTER_PORT}" --out "$out/inventory" --timeout 30s >"$out/inventory.stdout.txt" 2>"$out/inventory.stderr.txt"; then
+  local workload_args=()
+  mapfile -t workload_args < <(basic_app_inventory_workload_args)
+  if [[ "$rc" -eq 0 ]] && ! sw_block_cmd ops inventory --namespace "$NAMESPACE" "${workload_args[@]}" --master "127.0.0.1:${MASTER_PORT}" --out "$out/inventory" --timeout 30s >"$out/inventory.stdout.txt" 2>"$out/inventory.stderr.txt"; then
     rc=1
   fi
   if [[ "$rc" -eq 0 ]] && ! sw_block_cmd ops report --from-bundle "$ARTIFACT_DIR" --out "$out/report" >"$out/report.stdout.txt" 2>"$out/report.stderr.txt"; then
