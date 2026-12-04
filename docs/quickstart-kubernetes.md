@@ -267,9 +267,9 @@ cleanup_status=ok
 ```
 
 `cleanup_status=ok` means the helper deleted the example pods, PVC and
-StorageClass. The volume itself stays: once a pod has used a volume, deleting
-its PVC answers `delete pending` and the PV stays `Released` (a v1.1.x known
-limitation; [Cleanup](#cleanup) removes such volumes). So a second run reports
+StorageClass. The volume itself may stay: in v1.1.x, deleting a provisioned
+volume's PVC can answer `delete pending`, and the PV then stays `Released` (a
+known limitation; see [Cleanup](#cleanup)). A second run then reports
 `inventory_status=unhealthy` for the first run's volume.
 
 The writer and reader are ordinary app pods. The reader is a replacement pod,
@@ -460,10 +460,10 @@ kubectl delete -f examples/kubernetes/basic-app/storageclass-pvc.yaml --ignore-n
 kubectl get pv,deploy -A | grep sw-block-example || echo "example resources gone"
 ```
 
-The PV and the generated Deployment go within seconds only if no pod ever
-mounted the volume. Once a pod has used it, the PVC delete answers
-`delete pending` and the PV stays `Released` (a v1.1.x known limitation): see
-[Cleanup](#cleanup).
+The PV and the generated Deployment may stay: in v1.1.x a provisioned volume's
+PVC delete can answer `delete pending` (its generated blockvolume pod has
+claimed the volume, which can happen before any app pod mounts it), and the PV
+then stays `Released`. See [Cleanup](#cleanup).
 
 ## Cleanup
 
@@ -480,34 +480,50 @@ kubectl -n kube-system get secret -o name | grep '^secret/sw-block-node-tls-' | 
 bash scripts/verify-helm-cleanup.sh
 ```
 
-**Volumes a pod has used** stay in v1.1.x: their PVs stay `Released`, and their
-generated blockvolume Deployments keep running after `helm uninstall`, with no
-blockmaster left. The verifier then reports `k8s_residue_count` and
-`process_residue_count` above 0. To remove them, which discards their data:
+**Volumes that stay (v1.1.x).** A provisioned volume may outlive its PVC: the
+PVC delete answers `delete pending` and the PV stays `Released`. After
+`helm uninstall` its generated blockvolume Deployment keeps running with no
+blockmaster left, and the verifier reports `k8s_residue_count` and
+`process_residue_count` above 0. v1.1.x has no command that removes such a
+volume. Removing one by hand discards its data: do it one volume at a time,
+and only after each check below passes.
 
-```bash
-# their generated blockvolume workloads (the uninstall above keeps them unless asked)
-SW_BLOCK_UNINSTALL_DELETE_ALL_BLOCKVOLUMES=1 bash scripts/uninstall-k8s-alpha.sh "$PWD"
-# their PVs: no driver is left to finish the delete, so drop its finalizers
-for pv in $(kubectl get pv -o jsonpath='{range .items[?(@.spec.csi.driver=="block.csi.seaweedfs.com")]}{.metadata.name}{" "}{end}'); do
-  kubectl delete pv "$pv" --wait=false
-  kubectl patch pv "$pv" --type merge -p '{"metadata":{"finalizers":null}}'
-done
-bash scripts/verify-helm-cleanup.sh
-```
+1. The release is uninstalled: `kubectl -n kube-system get deploy sw-blockmaster`
+   answers `NotFound`.
+2. The PV is this install's and `Released`:
+   `kubectl get pv <pv> -o jsonpath='{.spec.csi.driver} {.status.phase} {.spec.claimRef.namespace}/{.spec.claimRef.name} {.spec.claimRef.uid}'`
+   shows `block.csi.seaweedfs.com Released`, a PVC you deleted, and that PVC's UID.
+3. Its generated Deployment was made for that PVC:
+   `kubectl -n kube-system get deploy -l sw-block.seaweedfs.com/volume=<pv> -o yaml`
+   shows the annotation `sw-block.seaweedfs.com/pvc-uid` with the same UID.
+   Delete that Deployment, and wait until
+   `kubectl -n kube-system get pods -l sw-block.seaweedfs.com/volume=<pv>` lists nothing.
+4. Only then delete the PV. No driver is left to finish the delete, so remove its
+   finalizers: `kubectl delete pv <pv> --wait=false`, then
+   `kubectl patch pv <pv> --type merge -p '{"metadata":{"finalizers":null}}'`.
+   Never remove the finalizers of a PV that fails a check above.
 
-**On every node.** The uninstall script and the verifier act only on the host
-they run on. On every node that ran a generated blockvolume pod or mounted a
-volume, remove the Seaweed Block iSCSI node records, then the state and lock
-directories. Removing the directories discards every volume's data and
-blockmaster's stores, so do it only when you remove the install for good. The
-state paths are your values' `blockmaster.stateHostPath` and
-`restartPersistence.stateHostPath`, by default under `/var/lib/sw-block/k8s`:
+**On each node** that ran the volume's generated blockvolume pod or mounted the
+volume, and on blockmaster's node (its `blockmaster.nodeSelector`), as root:
 
-```bash
-sudo iscsiadm -m node | awk '/io.seaweedfs/ {print $2}' | sort -u | xargs -r -n1 sudo iscsiadm -m node -o delete -T
-sudo rm -rf /var/lib/sw-block/k8s /run/sw-block
-```
+1. No `blockvolume` or `blockmaster` process runs (`pgrep -x blockvolume` and
+   `pgrep -x blockmaster` print nothing), nothing of the volume is mounted
+   (`grep <pv> /proc/mounts` prints nothing), and the volume's lock is not held
+   (`flock -n /run/sw-block/locks/<pv>.lock true` succeeds, or the file does not
+   exist).
+2. For each record of the volume's target (`iscsiadm -m node | grep ':<pv>$'`
+   prints `<portal>,<tpgt> <target>`): if `iscsiadm -m session` lists the target,
+   log it out first (`iscsiadm -m node -T <target> -p <portal> --logout`), then
+   delete the record (`iscsiadm -m node -T <target> -p <portal> -o delete`). Both
+   must succeed, and the target must no longer appear in `iscsiadm -m session`
+   or `iscsiadm -m node`. The uninstall script does this only on the host it
+   runs on.
+3. Then remove the volume's own state and lock:
+   `<restartPersistence.stateHostPath>/<replica>/<pv>-<id>/` and
+   `/run/sw-block/locks/<pv>.lock`. On blockmaster's node, once every volume is
+   removed, remove blockmaster's stores: the `blockmaster.stateHostPath` directory
+   (it holds `authority/` and `lifecycle/`). Use the paths from your values, and
+   never remove a directory another install uses.
 
 Two things stay on purpose:
 
@@ -551,7 +567,7 @@ iscsiadm: No active sessions.
 no Seaweed Block iSCSI node records
 ```
 
-and on every node, `ls /var/lib/sw-block/k8s /run/sw-block` finds nothing.
+and on every node, the removed volumes' state directories and lock files are gone.
 
 Do not run broad cluster cleanup commands in a shared cluster unless you know no
 other run owns the resources.
