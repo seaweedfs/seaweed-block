@@ -2,8 +2,14 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/authority"
+	"github.com/seaweedfs/seaweed-block/core/host/master"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"google.golang.org/grpc/codes"
@@ -33,5 +39,51 @@ func TestVolumeDeleteAdmissionRetryAnswer(t *testing.T) {
 				t.Fatalf("exit=%d answer=%+v; want exit=%d code=%s retry=%v", exit, answer, tc.exit, tc.code, tc.retry)
 			}
 		})
+	}
+}
+
+// Exercise the actual reservation RPC and final CLI answer, including a clean
+// move to a new epoch followed by a clean stop of that target.
+func TestVolumeDeleteCleanMoveLeaseBarrierAnswer(t *testing.T) {
+	var now atomic.Int64
+	now.Store(time.Now().UnixNano())
+	cfg := master.Config{Listen: "127.0.0.1:0", AuthorityStoreDir: t.TempDir(), LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true,
+		WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) { return authority.WorkspaceHead{}, nil }}
+	h, stop := startDeleteMaster(t, cfg)
+	defer stop()
+	p := h.Publisher()
+	authority.WithWorkspaceLeaseConfig(30*time.Second, func() time.Time { return time.Unix(0, now.Load()) })(p)
+	seedForcedVolumeLease(t, h, true)
+	ctx := context.Background()
+	ack := func(epoch uint64, holder string) authority.WorkspaceHead {
+		t.Helper()
+		head := authority.WorkspaceHead{Gen: epoch + 8, Epoch: epoch, Holder: holder, Detached: true}
+		if err := p.BeginWorkspaceRevocation(ctx, "vol-f", "r1", epoch); err != nil {
+			t.Fatal(err)
+		}
+		if err := p.AckWorkspaceRevocation(ctx, "vol-f", authority.WorkspaceRevokeAck{ReplicaID: "r1", Epoch: epoch, HeadGen: head.Gen, Holder: holder}, head); err != nil {
+			t.Fatal(err)
+		}
+		return head
+	}
+	head := ack(1, "node-a/r1")
+	moved, err := p.MoveWorkspace(ctx, authority.WorkspaceMoveRequest{RequestID: "clean", VolumeID: "vol-f", ExpectedReplicaID: "r1", ExpectedHost: "node-a", ExpectedEpoch: 1, TargetReplicaID: "r1", TargetHost: "node-b", TargetDataAddr: "127.0.0.1:29200", TargetCtrlAddr: "127.0.0.1:29100", Kind: "clean"}, head)
+	if err != nil || !moved.Issued {
+		t.Fatalf("clean move: %+v %v", moved, err)
+	}
+	ack(moved.NewEpoch, "node-b/r1")
+	store := newMemChunkStore()
+	useMemChunkStore(t, store)
+	v := cliVolume(t, store, "vol-f", "daily")
+	args := cliArgs("volume-delete", volArgs("volume", v), []string{"--master", h.Addr(), "--request-id", "delete-after-clean"})
+	code, out, diag := runChunk(args...)
+	answer := chunkErrorOut(t, out)
+	if code != 75 || answer.Code != "not_admitted" || !answer.Retryable || !strings.Contains(answer.Message, "retry the same --request-id after ") || strings.Contains(answer.Message, "forced move") || strings.Contains(answer.Message, "stop the volume first") {
+		t.Fatalf("exit=%d answer=%+v stderr=%s", code, answer, diag)
+	}
+	// Waiting never bypasses the barrier; the same request succeeds afterwards.
+	now.Add(int64(2 * time.Minute))
+	if code, out, diag := runChunk(args...); code != 0 {
+		t.Fatalf("after horizon: exit=%d out=%s stderr=%s", code, out, diag)
 	}
 }
