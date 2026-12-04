@@ -81,13 +81,13 @@ completes (`sync-quorum`, `sync-all`).
 |---|---|---|
 | Built for | Agent workspaces: many independent, portable disks | Workloads that need online copies on other hosts |
 | When `fsync` completes | Once the data is on the host's local disk | With `sync-quorum` or `sync-all`, once a quorum or every replica has it (the default `best-effort` waits for none) |
-| After a host is lost | An operator's forced move continues from the last checkpoint in SeaweedFS | Under `--cluster-spec`, blockmaster fails a `sync-quorum` or `sync-all` volume over to a replica when its fencing round decides, and the guest is started again on the new primary's host. `best-effort` is not failed over automatically; the operator's forced failover may lose the last acknowledged writes |
+| After a host is lost | An operator's forced move continues from the last checkpoint in SeaweedFS | With `--cluster-spec` and the lifecycle loop enabled (`--lifecycle-product-loop-interval`, off by default), blockmaster fails a `sync-quorum` or `sync-all` volume over to a replica when its fencing round decides, and the guest is started again on the new primary's host. `best-effort` is not failed over automatically; the operator's forced failover may lose the last acknowledged writes |
 | Snapshots, restore, moves | Yes | Not yet: the two profiles cannot be combined in v1.1.x |
 | Status in v1.1.x | Supported | Preview, with [known limits](docs/releases/replicated-volumes-preview.md) |
 
-The two biggest limits of the preview: a replica that falls behind needs a manual re-add, and a primary cut off from
-blockmaster is not stopped by a lease, so it may serve stale reads and, under `best-effort`, accept writes that are
-later lost. Do not use replicated volumes for data you cannot lose.
+The two biggest limits of the preview: a replica that falls behind the retained log needs a manual re-add, and a
+primary cut off from blockmaster is not stopped by a lease, so it may serve stale reads and, under `best-effort`,
+accept writes that are later lost. Do not use replicated volumes for data you cannot lose.
 
 A workload chooses the durability it needs: a checkpointed workspace does not pay for synchronous replicas, and a
 replicated volume does not wait for checkpoints.
@@ -152,7 +152,8 @@ A failed start leaves `--dir` behind: start again with a new `--dir`, or on the 
   A snapshot names a root and shares chunks with the others, with no backing chain.
 - **Recovery and mobility.**
   - A restore makes a new volume that serves at once and fetches each chunk from the snapshot on first read.
-  - One `blockmaster` issues epochs and leases, and a holder serves only under its current lease.
+  - One `blockmaster` issues epochs and leases, and the holder of a checkpointed (single-replica) volume serves only
+    under its current lease.
   - A planned move first seals the volume with a final checkpoint, then revokes the old holder, waits for its recorded
     release, and grants the next epoch on the new host, which loads chunks on first read.
   - The store refuses a HEAD update from a stale holder, even before that holder notices it was replaced.
@@ -190,7 +191,7 @@ and the [TLA+ specifications](docs/spec/README.md) of the protocols where a bug 
 | Named snapshots and lazy restore into a new volume | Supported |
 | Planned moves between hosts (operator-run, fenced) | Supported |
 | Volumes up to 1 TiB | Supported; above 256 GiB only at format level 1 (new clusters start at it; upgraded clusters run `sw-block cluster finalize-format`) and only after every host runs v1.1 |
-| Replicated volumes (`replication_factor` above 1) | Preview: no snapshots, restore or moves; a replica that falls behind needs a manual re-add ([limits](docs/releases/replicated-volumes-preview.md)) |
+| Replicated volumes (`replication_factor` above 1) | Preview: no snapshots, restore or moves; a replica that falls behind the retained log needs a manual re-add ([limits](docs/releases/replicated-volumes-preview.md)) |
 | Kubernetes CSI | Alpha; in v1.1.x deleting a PVC may leave its volume behind, and that volume cannot be removed until v1.2 |
 | Remote guests in a standalone setup, authenticated remote NVMe/TCP | Not in v1.1.x |
 | Templates, instant fork | Not in v1.1.x |
