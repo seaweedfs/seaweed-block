@@ -135,7 +135,9 @@ func TestLinkKeepsCertificateFailureInsteadOfOpaqueUnavailable(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer badConn.Close()
-	_, err = grpc_health_v1.NewHealthClient(badConn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+	badCtx, badCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer badCancel()
+	_, err = grpc_health_v1.NewHealthClient(badConn).Check(badCtx, &grpc_health_v1.HealthCheckRequest{})
 	if err == nil {
 		t.Fatal("server accepted untrusted client certificate")
 	}

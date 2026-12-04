@@ -182,9 +182,12 @@ func TestTLS13CertificateRejectionAfterWriteIsTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { listener.Close() })
 	done := make(chan error, 1)
+	release := make(chan struct{})
+	stopped := make(chan struct{})
+	t.Cleanup(func() { close(release); listener.Close(); <-stopped })
 	go func() {
+		defer close(stopped)
 		conn, err := listener.Accept()
 		if err != nil {
 			done <- err
@@ -193,6 +196,9 @@ func TestTLS13CertificateRejectionAfterWriteIsTerminal(t *testing.T) {
 		defer conn.Close()
 		conn.SetDeadline(time.Now().Add(5 * time.Second))
 		done <- conn.(*tls.Conn).Handshake()
+		// Keep TCP open until the client consumes the TLS alert. Closing
+		// immediately can replace the alert with an unrelated TCP reset.
+		<-release
 	}()
 	pool := x509.NewCertPool()
 	pool.AddCert(cert.Leaf)
