@@ -10,6 +10,8 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/types/known/timestamppb"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -107,9 +109,52 @@ func TestVolumeDeleteCleanMoveLeaseBarrierAnswer(t *testing.T) {
 	if h.Lifecycle().Deletions.Reserved("vol-f") {
 		t.Fatal("barrier answer changed the reservation guard")
 	}
+	// An early retry still gets the master's barrier, never admission on time alone.
+	if earlyCode, earlyOut, earlyDiag := runChunk(args...); earlyCode != 75 || !chunkErrorOut(t, earlyOut).Retryable {
+		t.Fatalf("early retry: exit=%d out=%s stderr=%s", earlyCode, earlyOut, earlyDiag)
+	}
+	// A new clean move clears the stopped fact. The old retry advice cannot
+	// make the newly serving epoch retryable or reserve it.
+	movedAgain, err := p.MoveWorkspace(ctx, authority.WorkspaceMoveRequest{RequestID: "clean-again", VolumeID: "vol-f", ExpectedReplicaID: "r1", ExpectedHost: "node-b", ExpectedEpoch: moved.NewEpoch, TargetReplicaID: "r1", TargetHost: "node-a", TargetDataAddr: "127.0.0.1:19200", TargetCtrlAddr: "127.0.0.1:19100", Kind: "clean"}, authority.WorkspaceHead{Gen: moved.NewEpoch + 8, Epoch: moved.NewEpoch, Holder: "node-b/r1", Detached: true})
+	if err != nil || !movedAgain.Issued {
+		t.Fatalf("second clean move: %+v %v", movedAgain, err)
+	}
+	movedCode, movedOut, movedDiag := runChunk(args...)
+	movedAnswer := chunkErrorOut(t, movedOut)
+	if movedCode != 1 || movedAnswer.Retryable || !strings.Contains(movedAnswer.Message, "stop the volume first") {
+		t.Fatalf("retry after a move: exit=%d answer=%+v stderr=%s", movedCode, movedAnswer, movedDiag)
+	}
+	if h.Lifecycle().Deletions.Reserved("vol-f") {
+		t.Fatal("retry reserved a newly serving epoch")
+	}
+	ack(movedAgain.NewEpoch, "node-a/r1")
 	// Waiting never bypasses the barrier; the same request succeeds afterwards.
 	now.Add(int64(2 * time.Minute))
 	if code, out, diag := runChunk(args...); code != 0 {
 		t.Fatalf("after horizon: exit=%d out=%s stderr=%s", code, out, diag)
+	}
+}
+
+func TestVolumeDeletePartialAuthorityLoadStaysNonRetryable(t *testing.T) {
+	authDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(authDir, "broken.v3auth.json"), []byte("not JSON"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	h, stop := startDeleteMaster(t, master.Config{Listen: "127.0.0.1:0", AuthorityStoreDir: authDir, LifecycleStoreDir: t.TempDir(), WorkspaceRPC: true,
+		WorkspaceHeadReader: func(context.Context, string) (authority.WorkspaceHead, error) { return authority.WorkspaceHead{}, nil }})
+	defer stop()
+	if len(h.Publisher().LoadErrors()) == 0 {
+		t.Fatal("fixture did not skip the corrupt authority record")
+	}
+	store := newMemChunkStore()
+	useMemChunkStore(t, store)
+	v := cliVolume(t, store, "vol-f", "daily")
+	code, out, diag := runChunk(cliArgs("volume-delete", volArgs("volume", v), []string{"--master", h.Addr(), "--request-id", "partial-load"})...)
+	answer := chunkErrorOut(t, out)
+	if code != 1 || answer.Code != "not_admitted" || answer.Retryable || !strings.Contains(answer.Message, "skipped") {
+		t.Fatalf("partial load: exit=%d answer=%+v stderr=%s", code, answer, diag)
+	}
+	if h.Lifecycle().Deletions.Reserved("vol-f") {
+		t.Fatal("partial load committed a reservation")
 	}
 }

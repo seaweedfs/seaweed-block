@@ -29,6 +29,13 @@ func (a *volumeDeleteAuthority) Reserve(ctx context.Context) error {
 	h := a.host
 	h.workspaceMu.Lock()
 	defer h.workspaceMu.Unlock()
+	return a.reserveLocked(ctx)
+}
+
+// reserveLocked keeps reservation and its answer classification in the same
+// workspace critical section. Callers must hold host.workspaceMu.
+func (a *volumeDeleteAuthority) reserveLocked(ctx context.Context) error {
+	h := a.host
 	if h.lifecycle == nil {
 		return errors.New("workspace delete: lifecycle store unavailable")
 	}
@@ -73,7 +80,9 @@ func (s *services) ReserveVolumeDeletion(ctx context.Context, req *control.MarkV
 	if req.GetVolumeId() == "" || req.GetToken() == "" {
 		return nil, status.Error(codes.InvalidArgument, "volume_id and token are required")
 	}
-	if err := s.host.VolumeDeleteAuthority(req.GetVolumeId(), req.GetToken()).Reserve(ctx); err != nil {
+	s.host.workspaceMu.Lock()
+	defer s.host.workspaceMu.Unlock()
+	if err := s.host.VolumeDeleteAuthority(req.GetVolumeId(), req.GetToken()).reserveLocked(ctx); err != nil {
 		if errors.Is(err, authority.ErrWorkspaceDeleteRefused) {
 			line, ok := s.host.Publisher().VolumeAuthorityLine(req.GetVolumeId())
 			if ok && line.Assigned && s.host.stoppedCleanly(req.GetVolumeId(), line) {
