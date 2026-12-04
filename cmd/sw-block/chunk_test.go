@@ -137,10 +137,10 @@ func TestOpsChunk_ErrorsAreJSONOnStdout(t *testing.T) {
 	dead := httptest.NewServer(http.NotFoundHandler())
 	addr := dead.URL
 	dead.Close()
-	if code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", addr); code != chunkExitUnknown {
+	if code, out, _ := runChunk("cut", "--volume", "v1", "--status-addr", addr); code != 75 {
 		t.Fatalf("unreachable blockvolume: exit %d %q", code, out)
-	} else if e := chunkErrorOut(t, out); e.Code != "outcome_unknown" || !e.Retryable {
-		t.Fatalf("unreachable blockvolume: %+v, want outcome_unknown and retryable", e)
+	} else if e := chunkErrorOut(t, out); e.Code != codeUnavailableCLI || !e.Retryable {
+		t.Fatalf("unreachable blockvolume: %+v, want remote_unavailable and retryable", e)
 	}
 
 	store := newMemChunkStore()
