@@ -496,6 +496,10 @@ and only after each check below passes.
 3. Its generated Deployment was made for that PVC:
    `kubectl -n kube-system get deploy -l sw-block.seaweedfs.com/volume=<pv> -o yaml`
    shows the annotation `sw-block.seaweedfs.com/pvc-uid` with the same UID.
+   Before deleting it, note its node and its state path, which the node steps
+   below need:
+   `kubectl -n kube-system get deploy -l sw-block.seaweedfs.com/volume=<pv> -o jsonpath='{.items[0].spec.template.spec.nodeSelector.kubernetes\.io/hostname} {.items[0].spec.template.spec.volumes[?(@.name=="state")].hostPath.path}'`
+   (the path is `/var/lib/sw-block/k8s/volumes` with the default values).
    Delete that Deployment, and wait until
    `kubectl -n kube-system get pods -l sw-block.seaweedfs.com/volume=<pv>` lists nothing.
 4. Only then delete the PV. No driver is left to finish the delete, so remove its
@@ -507,20 +511,27 @@ and only after each check below passes.
 volume, and on blockmaster's node (its `blockmaster.nodeSelector`), as root:
 
 1. No `blockvolume` or `blockmaster` process runs (`pgrep -x blockvolume` and
-   `pgrep -x blockmaster` print nothing), nothing of the volume is mounted
-   (`grep <pv> /proc/mounts` prints nothing), and the volume's lock is not held
+   `pgrep -x blockmaster` print nothing), and the volume's lock is not held
    (`flock -n /run/sw-block/locks/<pv>.lock true` succeeds, or the file does not
    exist).
-2. For each record of the volume's target (`iscsiadm -m node | grep ':<pv>$'`
+2. Nothing mounts the volume's device. While `iscsiadm -m session` lists the
+   volume's target, find the device: `readlink -f /dev/disk/by-path/*<pv>-lun-*`
+   (for example `/dev/sdc`). `findmnt -S <device>` must print nothing: it lists
+   the staging mount and every published or bind mount of that device. If it
+   lists any, unmount each listed target (`umount <target>`) and check again. If
+   a session exists but its device cannot be found, stop. The mount paths do not
+   contain the PV name, so a name search is no proof.
+3. For each record of the volume's target (`iscsiadm -m node | grep ':<pv>$'`
    prints `<portal>,<tpgt> <target>`): if `iscsiadm -m session` lists the target,
    log it out first (`iscsiadm -m node -T <target> -p <portal> --logout`), then
    delete the record (`iscsiadm -m node -T <target> -p <portal> -o delete`). Both
    must succeed, and the target must no longer appear in `iscsiadm -m session`
    or `iscsiadm -m node`. The uninstall script does this only on the host it
    runs on.
-3. Then remove the volume's own state and lock:
-   `<restartPersistence.stateHostPath>/<replica>/<pv>-<id>/` and
-   `/run/sw-block/locks/<pv>.lock`. On blockmaster's node, once every volume is
+4. Then remove the volume's own state and lock, on the node you noted:
+   `<state path>/<replica>/<pv>-<id>/`, with the state path read from the
+   Deployment above (not `restartPersistence.stateHostPath`, which is empty by
+   default), and `/run/sw-block/locks/<pv>.lock`. On blockmaster's node, once every volume is
    removed, remove blockmaster's stores: the `blockmaster.stateHostPath` directory
    (it holds `authority/` and `lifecycle/`). Use the paths from your values, and
    never remove a directory another install uses.
