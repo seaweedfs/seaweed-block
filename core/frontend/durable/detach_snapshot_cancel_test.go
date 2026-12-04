@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -28,6 +30,10 @@ type holdSnapshotHeadFiler struct {
 func (f *holdSnapshotHeadFiler) UpdateEntry(ctx context.Context, dir string, e *filerpb.Entry, expected map[string][]byte) error {
 	if f.armed.Load() && e.Name == layout.HeadName && bytes.Contains(e.Content, []byte(`"interrupted"`)) && f.once.CompareAndSwap(false, true) {
 		close(f.entered)
+		if os.Getenv("SNAPSHOT_HANDOFF_INJECT") == "stuck" {
+			fmt.Println("injected stuck snapshot HEAD")
+			select {} // Deliberately ignore both cancellation and cleanup release.
+		}
 		select {
 		case <-ctx.Done():
 			if f.landOnCancel {
@@ -43,6 +49,9 @@ func (f *holdSnapshotHeadFiler) UpdateEntry(ctx context.Context, dir string, e *
 }
 
 func TestDetachCancelsScheduledSnapshotHeadAndStillSeals(t *testing.T) {
+	if !durable.InBoundedChildForTest(t) {
+		return
+	}
 	for _, plain := range []bool{false, true} {
 		for _, landed := range []bool{false, true} {
 			t.Run(fmt.Sprintf("plain=%t/landed=%t", plain, landed), func(t *testing.T) { testDetachCanceledSnapshot(t, plain, landed) })
@@ -71,7 +80,11 @@ func testDetachCanceledSnapshot(t *testing.T, plain, landed bool) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { close(f.release); _ = p.Close() })
+	t.Cleanup(func() {
+		close(f.release)
+		_ = p.Close()
+		fmt.Println("snapshot handoff cleanup joined")
+	})
 	openRecovered(t, p)
 	b, err := p.Open(context.Background(), "v1")
 	if err != nil {
@@ -92,6 +105,9 @@ func testDetachCanceledSnapshot(t *testing.T, plain, landed bool) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("snapshot never reached its HEAD update")
 	}
+	if os.Getenv("SNAPSHOT_HANDOFF_INJECT") == "early" {
+		t.Fatal("injected early handoff failure")
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	var r storage.ChunkCutResult
@@ -109,5 +125,25 @@ func testDetachCanceledSnapshot(t *testing.T, plain, landed bool) {
 	}
 	if _, named := h.Snapshots["interrupted"]; named != landed {
 		t.Fatalf("snapshot presence=%v, actual applied write=%v", named, landed)
+	}
+}
+
+// The child owns the real fixture, so even a context-ignoring stop/Close
+// cannot survive into the next case or keep the package process alive.
+func TestSnapshotHandoffLifetimeChild(t *testing.T) {
+	if os.Getenv("SNAPSHOT_HANDOFF_INJECT") == "" {
+		t.Skip("failure control only")
+	}
+	testDetachCanceledSnapshot(t, true, true)
+}
+
+func TestSnapshotHandoffLifetimeIsBounded(t *testing.T) {
+	out, err := durable.RunBoundedChildForTest("TestSnapshotHandoffLifetimeChild", 20*time.Second, "SNAPSHOT_HANDOFF_INJECT=early")
+	if err == nil || !strings.Contains(out, "injected early handoff failure") || !strings.Contains(out, "snapshot handoff cleanup joined") {
+		t.Fatalf("early failure did not join cleanup: %v\n%s", err, out)
+	}
+	out, err = durable.RunBoundedChildForTest("TestSnapshotHandoffLifetimeChild", 8*time.Second, "SNAPSHOT_HANDOFF_INJECT=stuck")
+	if err == nil || !strings.Contains(err.Error(), "did not finish within") || !strings.Contains(out, "injected stuck snapshot HEAD") || strings.Contains(out, "snapshot handoff cleanup joined") {
+		t.Fatalf("stuck worker escaped its child bound: %v\n%s", err, out)
 	}
 }
