@@ -478,8 +478,12 @@ A deleted name is never created again. To delete the restored volume `v2`:
    ```
 
    - It answers `{"volume":"v2-<id8>","state":"deleted"}`.
-   - Before the horizon it answers `not_admitted ... live until <time>` and deletes nothing (from v1.1.1:
-     retryable, exit 75). Run the same command, with the same request id, after that time.
+   - Before the horizon it answers `not_admitted ... live until <time>` and deletes nothing. Read the answer's
+     `retryable` field. In v1.1.1:
+     - **`retryable: true`, exit 75:** the delete is admitted, and its final lease barrier has not passed yet.
+       Run the same command, with the same request id, after that time.
+     - **`retryable: false`, exit 1, "stop the volume first":** blockmaster refused to admit the delete because a
+       serving holder still holds the lease. Do steps 1 and 2 first, then run the same command again.
    - The delete removes the volume's data and snapshots. A small tombstone stays (`HEAD`, `VOLUME` and empty
      directories under `/swblock/chunks/v2-<id8>/`): it keeps the name from being created again. Do not remove it.
    - In v1.1.0, blockmaster keeps the deleted volume's authority record. After step 4, cluster status stays
@@ -597,7 +601,11 @@ writing the v1.0 format until you finalize. Until then you can go back.
    sw-block cluster retire-host --server <id> --confirm <id> --master 127.0.0.1:9180 --json
    ```
 
-   It is refused while the host holds a volume (`HOST_HOLDS_WORK`, each volume named).
+   It is refused while the host holds a volume (`HOST_HOLDS_WORK`, each volume named). Right after a blockmaster
+   restart, it can also name a volume on that host that is already deleted. blockmaster cannot yet prove the volume's
+   last lease has ended, so it waits for its restart floor: the lease's 30 s grant plus the configured clock skew
+   (`--workspace-max-clock-skew`, 20 s by default), so about 50 s with defaults. Run the same command again after
+   that.
 
 The finalize is **one-way**. Afterwards, old binaries refuse the new format:
 
@@ -735,7 +743,7 @@ says otherwise.
 | `remote_unavailable` (retryable) | holder calls; from v1.1.1 every `ops chunk` command that contacts a filer or master | The filer or master could not be reached. From v1.1.1 the CLI exits 75. | Retry once it is reachable, with the same request id. |
 | `internal` | `ops chunk` commands with `--chunk-filer` | v1.1.0 only: also what an unreachable filer gives, and `ops chunk verify` and `ops chunk snapshot-delete` instead answer `bad_request: ... needs exactly one filer ... connection refused` (exit 2) after 30-60 s. From v1.1.1 these are `remote_unavailable`. | Check the filer address and that the filer runs, then retry. |
 | `not_admitted` | restore | The target is not in the cluster spec. The printed cure (`--lifecycle-product-loop-interval`) does not apply to this setup. | Add the target without `size_bytes` and restart blockmaster (section 5). |
-| `not_admitted ... live until <time>` (from v1.1.1: retryable, exit 75) | volume-delete | The volume's lease horizon has not passed. | Repeat with the same request id after that time (section 6). |
+| `not_admitted ... live until <time>` | volume-delete | The volume's lease horizon has not passed. In v1.1.1 the answer's `retryable` field says which case applies: `true` (exit 75) means the delete is admitted and waits for its final lease barrier; `false` (exit 1, "stop the volume first") means a serving holder still holds the lease, so the delete was not admitted. | `true`: repeat with the same request id after that time. `false`: stop the holder (section 6, steps 1 and 2), then repeat (section 6). |
 | `remote_full` | cuts, snapshots | The chunk store has no space. | Add capacity, then retry. |
 | `queue_full` | cuts, snapshots | Reclamation work must drain before another producer publishes. | Retry later. |
 | `format_level_below_head_version` | cuts, in the holder log | The holder still runs at the format level it attached at, from before the finalize. | A v1.1.1 holder adopts the finalized level at its next lease renewal; restart a v1.1.0 holder (section 7). |
@@ -811,8 +819,9 @@ In every v1.1.x:
 
 **Only for the dedicated single-host installation this manual built**: its own `seaweedfs` unit with data in
 `/data/weed`, and blockmaster and every volume on this one host. It deletes every volume's data, blockmaster's state
-and that SeaweedFS data, and nothing can be recovered. Do not use it on several hosts, or where SeaweedFS was
-already running before this manual (skip step 3's SeaweedFS lines then; that SeaweedFS and its data stay).
+and that SeaweedFS data, and nothing can be recovered. Do not use it as written on several hosts: for appendix B's
+two hosts, follow the host-by-host order there. Where SeaweedFS was already running before this manual, skip step
+3's SeaweedFS lines; that SeaweedFS and its data stay.
 
 1. **Stop every volume** (each guest unmounted and disconnected first, section 4). Each stop must end with
    `recovery point in the object store: ...` or `nothing to cut or stop` (exit 0). If a stop refuses, fix the cause it
@@ -1059,8 +1068,15 @@ For iSCSI, use section 4's logout on A and section 3's loopback discovery/login 
 and connect. The same seal, ACK and move sequence applies. Stop, snapshots and holder-status commands now run on B;
 the master and filer remain on A. Keep the same volume size, replica id and chunk path throughout.
 
-For teardown, first stop and disconnect the guest on B, then stop its holder. Then run section 12 in the root
-shell (its `sw-block` commands without `sudo`, as above): on **B** first, without the SeaweedFS block, then on
-**A**, with it. Section 12's removal also removes the per-instance TLS override
-(`/etc/systemd/system/sw-blockvolume@*.service.d`). Remove `/etc/sw-block/tls` with `/etc/sw-block`; keep the CA
-key where it is.
+**Teardown on two hosts**, in the root shell, with its `sw-block` commands run without `sudo` (as above):
+
+1. **On B, while blockmaster on A still runs:** unmount and disconnect the guest. Then run section 12 step 1
+   (`sw-block volume stop v1`), which releases the lease through blockmaster on A, and steps 2 and 3, without the
+   SeaweedFS block.
+2. **On A:** skip section 12 step 1 for `v1`. The move made it B's: A's instance was revoked, its unit is inactive
+   and disabled, and its settings file is gone, so `volume stop v1` would answer `settings: ... no such file or
+   directory` (exit 2). Check that no holder runs on A (section 12 step 2's check must print `nothing runs`). Then run
+   section 12 step 2, and step 3 with the SeaweedFS block.
+
+Section 12's removal also removes the per-instance TLS override (`/etc/systemd/system/sw-blockvolume@*.service.d`).
+Remove `/etc/sw-block/tls` with `/etc/sw-block`, and keep the CA key where it is.
