@@ -93,6 +93,7 @@ func renderChartTemplate(t *testing.T, name string, edit func(values map[string]
 		},
 		"lookup":     func(string, string, string, string) map[string]any { return map[string]any{} },
 		"replace":    func(old, new, s string) string { return strings.ReplaceAll(s, old, new) },
+		"hasPrefix":  func(prefix, s string) bool { return strings.HasPrefix(s, prefix) },
 		"trimSuffix": func(suffix, s string) string { return strings.TrimSuffix(s, suffix) },
 		"trunc": func(n int, s string) string {
 			if len(s) > n {

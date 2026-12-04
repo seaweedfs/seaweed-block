@@ -39,8 +39,10 @@ func renderBlockmasterGuards(t *testing.T, edit func(values map[string]any), run
 		t.Fatal("the blockmaster template's guard block was not found before its Deployment")
 	}
 	funcs := template.FuncMap{
-		"fail": func(msg string) (string, error) { return "", &templateFail{msg} },
-		"dict": func() map[string]any { return map[string]any{} },
+		"fail":       func(msg string) (string, error) { return "", &templateFail{msg} },
+		"dict":       func() map[string]any { return map[string]any{} },
+		"hasPrefix":  func(prefix, s string) bool { return strings.HasPrefix(s, prefix) },
+		"trimSuffix": func(suffix, s string) string { return strings.TrimSuffix(s, suffix) },
 		"default": func(d any, given ...any) any {
 			if len(given) == 0 || given[0] == nil {
 				return d
@@ -95,6 +97,10 @@ func TestChartStatePathGuardsRender(t *testing.T) {
 	ephemeralRun := blockmasterDeploymentWith(map[string]any{"name": "state", "emptyDir": map[string]any{}})
 	hostPathRun := blockmasterDeploymentWith(map[string]any{"name": "state", "hostPath": map[string]any{"path": "/var/lib/sw-block/k8s"}})
 	const hostnameRefusal, ackRefusal = "set blockmaster.nodeSelector.kubernetes.io/hostname", "set restartPersistence.acknowledgeEphemeralDataLoss=true"
+	const aboveRefusal = "restartPersistence.stateHostPath is above blockmaster.stateHostPath"
+	volumes := func(p string) func(map[string]any) {
+		return func(v map[string]any) { pinned(v); section(v, "restartPersistence")["stateHostPath"] = p }
+	}
 	for _, c := range []struct {
 		name    string
 		edit    func(map[string]any)
@@ -112,6 +118,13 @@ func TestChartStatePathGuardsRender(t *testing.T) {
 			section(v, "restartPersistence")["acknowledgeEphemeralDataLoss"] = true
 		}, ephemeralRun, ""},
 		{"pinned, over a release already on a state path", pinned, hostPathRun, ""},
+		{"volumes path above the master's (v1.1.0's default base)", volumes("/var/lib/sw-block/k8s"), nil, aboveRefusal},
+		{"volumes path above the master's, trailing slash", volumes("/var/lib/sw-block/k8s/"), nil, aboveRefusal},
+		{"volumes path is the root", volumes("/"), nil, aboveRefusal},
+		{"volumes path equal to the master's (kept v1.1.0 layout)", volumes("/var/lib/sw-block/k8s/master"), nil, ""},
+		{"volumes path empty (falls back to the master's)", volumes(""), nil, ""},
+		{"volumes path beside the master's, a common name prefix", volumes("/var/lib/sw-block/k8s/mast"), nil, ""},
+		{"volumes path below the master's", volumes("/var/lib/sw-block/k8s/master/volumes"), nil, ""},
 		{"ephemeral stays ephemeral", func(v map[string]any) {
 			section(v, "blockmaster")["stateHostPath"] = ""
 			section(v, "blockmaster")["nodeSelector"] = map[string]any{"kubernetes.io/os": "linux"}

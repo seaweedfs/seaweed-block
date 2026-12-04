@@ -13,6 +13,9 @@
 {{- if and .Values.blockmaster.stateHostPath (not (index (.Values.blockmaster.nodeSelector | default dict) "kubernetes.io/hostname")) -}}
 {{- fail "blockmaster.stateHostPath keeps blockmaster's stores on one node: set blockmaster.nodeSelector.kubernetes.io/hostname to that node (a broader selector can start it on another node, on an empty state path)" -}}
 {{- end -}}
+{{- if and .Values.blockmaster.stateHostPath .Values.restartPersistence.stateHostPath (hasPrefix (printf "%s/" (trimSuffix "/" .Values.restartPersistence.stateHostPath)) .Values.blockmaster.stateHostPath) -}}
+{{- fail "restartPersistence.stateHostPath is above blockmaster.stateHostPath: every generated blockvolume pod mounts its state path, so it would mount blockmaster's stores: put the two side by side (for example <base>/volumes and <base>/master)" -}}
+{{- end -}}
 {{- if and .Values.blockmaster.stateHostPath (not .Values.restartPersistence.acknowledgeEphemeralDataLoss) -}}
 {{- $running := lookup "apps/v1" "Deployment" .Release.Namespace "sw-blockmaster" -}}
 {{- if $running -}}
