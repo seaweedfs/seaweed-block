@@ -17,6 +17,9 @@
 {{- if and $volumeState (ne $volumeState (clean .Values.blockmaster.stateHostPath)) (hasPrefix (printf "%s/" (trimSuffix "/" $volumeState)) (clean .Values.blockmaster.stateHostPath)) -}}
 {{- fail "restartPersistence.stateHostPath is above blockmaster.stateHostPath: every generated blockvolume pod mounts its state path, so it would mount blockmaster's stores: put the two side by side (for example <base>/volumes and <base>/master)" -}}
 {{- end -}}
+{{- if and .Release.IsInstall .Values.blockmaster.stateHostPath (not .Values.restartPersistence.stateHostPath) (ne (base (clean .Values.blockmaster.stateHostPath)) "master") -}}
+{{- fail "blockmaster.stateHostPath is outside the default layout and restartPersistence.stateHostPath is unset: a new install would put the generated blockvolume pods' state in blockmaster's directory, so they would mount its stores: set restartPersistence.stateHostPath beside blockmaster.stateHostPath (not above it)" -}}
+{{- end -}}
 {{- if and .Values.blockmaster.stateHostPath (not .Values.restartPersistence.acknowledgeEphemeralDataLoss) -}}
 {{- $running := lookup "apps/v1" "Deployment" .Release.Namespace "sw-blockmaster" -}}
 {{- if $running -}}
