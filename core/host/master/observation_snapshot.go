@@ -26,8 +26,8 @@ func (h *Host) ObservationSnapshot(now time.Time) ops.ClusterEvidence {
 		return cluster
 	}
 
-	cluster.Nodes = observationNodes(snapshot.Nodes, snapshot.Placements, h.lastHeartbeat)
 	cluster.Volumes = h.observationVolumes(snapshot)
+	cluster.Nodes = observationNodes(snapshot.Nodes, cluster.Volumes, h.lastHeartbeat)
 	waits := h.grantWaits(now)
 	for i := range cluster.Nodes {
 		node := cluster.Nodes[i].NodeName
@@ -83,13 +83,15 @@ func (h *Host) lastHeartbeat(serverID string) (time.Time, bool) {
 
 // observationNodes reports each registered node with its newest heartbeat;
 // a node registration's SeenAt (set when it registered, so frozen across a
-// master restart) is the fallback only when no heartbeat is held.
-func observationNodes(nodes []lifecycle.NodeRegistration, placements []lifecycle.PlacementIntent, lastHeartbeat func(string) (time.Time, bool)) []ops.NodeEvidence {
+// master restart) is the fallback only when no heartbeat is held. A node's
+// replica count is the replica rows of volumes that name it: after a moved
+// primary, the row names the issued holder, not the placement slot.
+func observationNodes(nodes []lifecycle.NodeRegistration, volumes []ops.VolumeEvidence, lastHeartbeat func(string) (time.Time, bool)) []ops.NodeEvidence {
 	replicaCounts := map[string]int{}
-	for _, placement := range placements {
-		for _, slot := range placement.Slots {
-			if slot.ServerID != "" {
-				replicaCounts[slot.ServerID]++
+	for _, volume := range volumes {
+		for _, replica := range volume.Replicas {
+			if replica.ServerID != "" {
+				replicaCounts[replica.ServerID]++
 			}
 		}
 	}
