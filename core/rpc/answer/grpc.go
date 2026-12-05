@@ -30,17 +30,20 @@ func recordStream(ctx context.Context, desc *grpc.StreamDesc, conn *grpc.ClientC
 	ctx = context.WithValue(ctx, rpcEvidenceKey{}, evidence)
 	stream, err := streamer(ctx, desc, conn, method, opts...)
 	if err != nil {
-		return nil, evidence.record(err)
+		return nil, evidence.record(ctx, err)
 	}
-	return &observedStream{ClientStream: stream, record: evidence.record}, nil
+	return &observedStream{ClientStream: stream, record: func(err error) error { return evidence.record(ctx, err) }}, nil
 }
 
-func (e *rpcEvidence) record(err error) error {
+func (e *rpcEvidence) record(ctx context.Context, err error) error {
+	if err == nil {
+		return nil
+	}
 	phase := Unsent
 	if e.writeStarted.Load() {
 		phase = PossiblyAdmitted
 	}
-	return Record(phase, err)
+	return recordContext(ctx, phase, err)
 }
 
 type observedStream struct {
@@ -72,11 +75,7 @@ func recordUnary(ctx context.Context, method string, req, reply any, conn *grpc.
 	evidence := &rpcEvidence{}
 	ctx = context.WithValue(ctx, rpcEvidenceKey{}, evidence)
 	err := invoke(ctx, method, req, reply, conn, opts...)
-	phase := Unsent
-	if evidence.writeStarted.Load() {
-		phase = PossiblyAdmitted
-	}
-	return Record(phase, err)
+	return evidence.record(ctx, err)
 }
 
 type rpcStats struct{}

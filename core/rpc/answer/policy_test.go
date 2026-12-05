@@ -165,7 +165,7 @@ func TestUnlistedFailureFailsTheTableCheck(t *testing.T) {
 	if kind, listed := answer.ErrorKind(errors.New("new failure without a policy")); listed {
 		t.Fatalf("unknown error silently became %q", kind)
 	}
-	if _, err := answer.Lookup(answer.Unsent, answer.Kind("future-kind")); err == nil {
+	if _, err := answer.Lookup(answer.Unsent, answer.Kind{Name: "future-kind"}); err == nil {
 		t.Fatal("unlisted kind accepted")
 	}
 	if _, err := answer.Lookup(answer.Phase("unknown-phase"), answer.Connection); err == nil {
@@ -342,5 +342,19 @@ func TestRefusedConnectionHasOneUnsentPolicy(t *testing.T) {
 	}
 	if got.Code != "remote_unavailable" || !got.Retryable || got.Exit != 75 || got.Retry != answer.Resend {
 		t.Fatalf("refused dial: %+v", got)
+	}
+}
+
+func TestMalformedAddressIsConfigurationBeforeDial(t *testing.T) {
+	conn, err := net.DialTimeout("tcp", "127.0.0.1", 5*time.Second)
+	if conn != nil {
+		conn.Close()
+	}
+	if err == nil {
+		t.Fatal("malformed address was accepted")
+	}
+	got, check := answer.PolicyOf(answer.Record(answer.Unsent, err), answer.Chunk)
+	if check != nil || got.Code != "bad_request" || got.Retryable || got.Exit != 2 {
+		t.Fatalf("policy=%+v check=%v error=%T: %v", got, check, err, err)
 	}
 }

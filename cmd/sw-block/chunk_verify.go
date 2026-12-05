@@ -114,7 +114,7 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	}
 	f, closeFn, err := dialChunkFiler(filer)
 	if err != nil {
-		if chunkCanceled(err) || chunkTransportFailure(err) {
+		if knownChunkFailure(err) {
 			return verifyIncomplete(layout.VerifyResult{}, err, stdout, stderr)
 		}
 		return usage(err.Error())
@@ -290,17 +290,9 @@ func verifyIncomplete(res layout.VerifyResult, err error, stdout, stderr io.Writ
 		chunkErrBody
 		Verify layout.VerifyResult `json:"verify"`
 	}{Verify: res}
-	body.Code, body.Message = codeInternalCLI, err.Error()
-	if chunkCanceled(err) {
-		body.Code, body.Message = codeCanceledCLI, "operation interrupted by its caller"
-	} else if chunkTransportFailure(err) {
-		body.Code, body.Retryable = codeUnavailableCLI, true
-	}
-	if errors.Is(err, context.DeadlineExceeded) || (errors.Is(err, errVerifyStalled) && !chunkTransportFailure(err)) {
-		body.Code, body.Retryable = chunkstore.CodeDeadlineExceeded, true
-	}
-	body.Message = chunkErrorAdvice(body.Code, body.Retryable, body.Message)
+	policy, detail := chunkAnswer(err)
+	body.Code, body.Message, body.Retryable = policy.Code, detail, policy.Retryable
 	fmt.Fprintf(stderr, "sw-block ops chunk verify: %s: %s (incomplete)\n", body.Code, body.Message)
 	chunkResult("verify", body, nil, stdout, stderr)
-	return chunkErrorExit(chunkExitFailed, body.Code, body.Retryable)
+	return policy.Exit
 }

@@ -21,6 +21,7 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 // The whole-job volume commands: each runs on the volume's host, prints
@@ -386,7 +387,7 @@ func getJSON(ctx context.Context, env verbEnv, url string, into any) error {
 	if err != nil {
 		return err
 	}
-	resp, err := env.HTTP.Do(req)
+	resp, err := answer.DoHTTP(env.HTTP, req, answer.Unsent)
 	if err != nil {
 		return err
 	}
@@ -662,7 +663,11 @@ func volumeCut(ctx context.Context, env verbEnv, status, volume string, timeout 
 		if method == http.MethodPost {
 			req.Header.Set("Content-Type", "application/json")
 		}
-		resp, err := client.Do(req)
+		phase := answer.Unsent
+		if id != "" {
+			phase = answer.PossiblyAdmitted
+		}
+		resp, err := answer.DoHTTP(&client, req, phase)
 		if err != nil {
 			cancel()
 			if id == "" {

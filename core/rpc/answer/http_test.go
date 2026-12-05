@@ -1,6 +1,8 @@
 package answer_test
 
 import (
+	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -12,6 +14,44 @@ import (
 
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
+
+type countedTransport struct{ calls atomic.Int64 }
+
+func (tr *countedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	tr.calls.Add(1)
+	return nil, req.Context().Err()
+}
+
+func TestHTTPCancellationBeforeDispatchKeepsOperationPhase(t *testing.T) {
+	for _, phase := range []answer.Phase{answer.Unsent, answer.PossiblyAdmitted} {
+		for _, deadline := range []bool{false, true} {
+			ctx, cancel := context.WithCancel(context.Background())
+			cause := error(context.Canceled)
+			if deadline {
+				cancel()
+				cause = errors.New("custom caller deadline")
+				ctx, cancel = context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), cause)
+			} else {
+				cancel()
+			}
+			tr := &countedTransport{}
+			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, "http://unused.invalid", nil)
+			_, err := answer.DoHTTP(&http.Client{Transport: tr}, req, phase)
+			cancel()
+			got, check := answer.PolicyOf(err, answer.Chunk)
+			code, exit := "canceled", 1
+			if deadline {
+				code = "deadline_exceeded"
+			}
+			if phase == answer.PossiblyAdmitted {
+				code, exit = "outcome_unknown", 3
+			}
+			if tr.calls.Load() != 0 || check != nil || got.Code != code || got.Exit != exit || !errors.Is(err, cause) {
+				t.Fatalf("phase=%s deadline=%t dispatched=%d policy=%+v check=%v error=%v", phase, deadline, tr.calls.Load(), got, check, err)
+			}
+		}
+	}
+}
 
 func TestHTTPAdapterKeepsAdmissionEvidence(t *testing.T) {
 	t.Run("nothing sent", func(t *testing.T) {

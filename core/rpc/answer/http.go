@@ -1,6 +1,7 @@
 package answer
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptrace"
@@ -10,6 +11,11 @@ import (
 // DoHTTP records transport evidence for one HTTP call. An already admitted
 // operation must pass PossiblyAdmitted even when this call only polls it.
 func DoHTTP(client *http.Client, req *http.Request, phase Phase) (*http.Response, error) {
+	if err := req.Context().Err(); err != nil {
+		// Do not invoke even a custom transport after a preflight cancellation.
+		// An earlier admission still belongs to the operation, including polls.
+		return nil, recordContext(req.Context(), phase, err)
+	}
 	// Lack of trace support is not proof of an unsent request. GotConn is
 	// conservative: from that point a request write may have started, even
 	// if a WroteHeaders callback never arrives after a partial write.
@@ -25,20 +31,23 @@ func DoHTTP(client *http.Client, req *http.Request, phase Phase) (*http.Response
 		observed = Unsent
 	}
 	if err != nil {
-		return resp, Record(observed, err)
+		return resp, recordContext(req.Context(), observed, err)
 	}
 	if resp.Body != nil {
-		resp.Body = &responseBody{ReadCloser: resp.Body}
+		resp.Body = &responseBody{ReadCloser: resp.Body, ctx: req.Context()}
 	}
 	return resp, nil
 }
 
-type responseBody struct{ io.ReadCloser }
+type responseBody struct {
+	io.ReadCloser
+	ctx context.Context
+}
 
 func (body *responseBody) Read(p []byte) (int, error) {
 	n, err := body.ReadCloser.Read(p)
 	if err != nil && err != io.EOF {
-		err = Record(PossiblyAdmitted, err)
+		err = recordContext(body.ctx, PossiblyAdmitted, err)
 	}
 	return n, err
 }

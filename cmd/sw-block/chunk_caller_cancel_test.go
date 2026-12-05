@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
+	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"net"
@@ -12,13 +13,12 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/health/grpc_health_v1"
 )
 
 // A real gRPC call canceled by its caller keeps a cancellation answer.
 func TestChunkCallerCancelIsNotTransport(t *testing.T) {
-	conn, err := grpc.NewClient("127.0.0.1:1", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	conn, err := link.Dial("127.0.0.1:1")
 	if err != nil {
 		t.Fatal(err)
 	}

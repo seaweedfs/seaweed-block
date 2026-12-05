@@ -12,8 +12,9 @@ import (
 type observedTLSFailure struct{ kind Kind }
 
 // HandshakeEvidence belongs to one credentials option, not a global cache.
-// It retains one current connection-attempt result; successful handshakes
-// clear it. Each established connection also owns its own late-alert fact.
+// Only a fresh attempt during an unsent call may supply certificate evidence;
+// a channel's cached diagnostic is not a new peer rejection. Each established
+// connection owns its own late-alert fact.
 type HandshakeEvidence struct {
 	latest atomic.Pointer[observedTLSFailure]
 }
@@ -79,19 +80,21 @@ func (conn *observedTLSConn) Read(p []byte) (int, error) {
 // UnaryInterceptor only attaches a typed TLS fact. Classification still
 // happens solely in Lookup; established calls use their own connection.
 func (e *HandshakeEvidence) UnaryInterceptor(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
+	before := e.latest.Load()
 	err := invoke(ctx, method, req, reply, conn, opts...)
-	return e.record(ctx, err)
+	return e.record(ctx, err, before)
 }
 
 func (e *HandshakeEvidence) StreamInterceptor(ctx context.Context, desc *grpc.StreamDesc, conn *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+	before := e.latest.Load()
 	stream, err := streamer(ctx, desc, conn, method, opts...)
 	if err != nil {
-		return nil, e.record(ctx, err)
+		return nil, e.record(ctx, err, before)
 	}
-	return &observedStream{ClientStream: stream, record: func(err error) error { return e.record(ctx, err) }}, nil
+	return &observedStream{ClientStream: stream, record: func(err error) error { return e.record(ctx, err, before) }}, nil
 }
 
-func (e *HandshakeEvidence) record(ctx context.Context, err error) error {
+func (e *HandshakeEvidence) record(ctx context.Context, err error, before *observedTLSFailure) error {
 	if err == nil {
 		return nil
 	}
@@ -101,6 +104,9 @@ func (e *HandshakeEvidence) record(ctx context.Context, err error) error {
 	}
 	phase := Unsent
 	fact := e.latest.Load()
+	if fact == before {
+		fact = nil
+	}
 	if rpc.writeStarted.Load() {
 		phase = PossiblyAdmitted
 		fact = nil
@@ -108,7 +114,7 @@ func (e *HandshakeEvidence) record(ctx context.Context, err error) error {
 			fact = info.late.Load()
 		}
 	}
-	if fact != nil && (fact.kind == Certificate || fact.kind == Trust || fact.kind == Name) {
+	if fact != nil && (fact.kind == Certificate || fact.kind == Trust || fact.kind == Name || fact.kind == Credential) {
 		return &failure{phase: phase, kind: fact.kind, cause: err}
 	}
 	return err

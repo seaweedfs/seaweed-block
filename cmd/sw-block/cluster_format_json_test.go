@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"reflect"
 	"sort"
 	"testing"
@@ -55,7 +56,7 @@ func TestClusterFinalizeFormatTypedAnswer(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := &fakeClusterMaster{finalize: func(*control.FinalizeFormatRequest) (*control.FinalizeFormatResponse, error) {
-				return tc.resp, tc.err
+				return tc.resp, answer.Record(answer.Unsent, tc.err)
 			}}
 			withClusterMaster(t, f)
 			if tc.dialErr != nil {
@@ -188,7 +189,7 @@ func TestClusterRetireHostTypedAnswer(t *testing.T) {
 			f := &fakeClusterMaster{retire: func(r *control.RetireHostRequest) (*control.RetireHostResponse, error) {
 				calls++
 				if tc.err != nil {
-					return nil, tc.err
+					return nil, answer.Record(answer.Unsent, tc.err)
 				}
 				return &control.RetireHostResponse{ServerId: r.GetServerId()}, nil
 			}}

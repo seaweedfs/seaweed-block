@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -11,9 +10,8 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
-	"google.golang.org/grpc/codes"
-	"google.golang.org/grpc/status"
 )
 
 const opsFailoverName = "sw-block ops failover"
@@ -155,16 +153,6 @@ func parseReplicaAtEpoch(s string) (string, uint64, bool) {
 // (connection, deadline, cancellation or an internal failure), so the line
 // may or may not have moved. A decided refusal is any other status.
 func failoverOutcomeUnknown(err error) bool {
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return true
-	}
-	s, ok := status.FromError(err)
-	if !ok {
-		return true
-	}
-	switch s.Code() {
-	case codes.Unavailable, codes.DeadlineExceeded, codes.Canceled, codes.Unknown, codes.Internal, codes.DataLoss, codes.ResourceExhausted:
-		return true
-	}
-	return false
+	p, check := answer.PolicyOf(answer.EnsureEvidence(answer.PossiblyAdmitted, err), answer.Failover)
+	return check != nil || p.Retry == answer.Recover
 }

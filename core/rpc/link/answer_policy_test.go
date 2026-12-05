@@ -2,7 +2,10 @@ package link_test
 
 import (
 	"context"
+	"errors"
 	"net"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -15,6 +18,64 @@ import (
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 )
+
+func TestCallerDeadlineBeforeSendKeepsItsCause(t *testing.T) {
+	conn, err := link.Dial("127.0.0.1:1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	for _, custom := range []bool{false, true} {
+		cause := error(context.DeadlineExceeded)
+		if custom {
+			cause = errors.New("caller-owned deadline")
+		}
+		ctx, cancel := context.WithDeadlineCause(context.Background(), time.Now().Add(-time.Second), cause)
+		_, err := grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+		cancel()
+		got, check := answer.PolicyOf(err, answer.Chunk)
+		if check != nil || got.Code != "deadline_exceeded" || got.Exit != 1 || !errors.Is(err, cause) {
+			t.Fatalf("custom=%t policy=%+v check=%v error=%v", custom, got, check, err)
+		}
+	}
+}
+
+func TestLocalCredentialsFailBeforeDialWithTypedPolicy(t *testing.T) {
+	ca := authtest.NewCA(t, "local")
+	dir := t.TempDir()
+	cert, key := ca.Issue(t, "operator", time.Now().Add(time.Hour)).WriteFiles(t, dir, "valid")
+	expired := ca.Issue(t, "expired", time.Now().Add(-time.Minute))
+	expiredCert, expiredKey := expired.WriteFiles(t, dir, "expired")
+	caPath := ca.WriteCA(t, dir)
+	badCA := filepath.Join(dir, "bad-ca.pem")
+	if err := os.WriteFile(badCA, []byte("not PEM"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	expiredCA := filepath.Join(dir, "expired-ca.pem")
+	if err := os.WriteFile(expiredCA, expired.CertPEM, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		name  string
+		files link.TLSFiles
+	}{
+		{"missing", link.TLSFiles{Cert: filepath.Join(dir, "missing"), Key: key, CA: caPath}},
+		{"parse", link.TLSFiles{Cert: cert, Key: key, CA: badCA}},
+		{"own-expiry", link.TLSFiles{Cert: expiredCert, Key: expiredKey, CA: caPath}},
+		{"ca-expiry", link.TLSFiles{Cert: cert, Key: key, CA: expiredCA}},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			option, err := link.ClientCredentials(row.files, "localhost")
+			if err == nil || option != nil {
+				t.Fatalf("invalid local credentials accepted: %v", err)
+			}
+			got, check := answer.PolicyOf(err)
+			if check != nil || got.Code != "bad_request" || got.Retryable || got.Retry != answer.Never || got.Exit != 2 {
+				t.Fatalf("policy=%+v check=%v error=%v", got, check, err)
+			}
+		})
+	}
+}
 
 func TestLinkPreservesUnsentFailureEvidence(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -54,6 +115,65 @@ func TestLinkPreservesUnsentFailureEvidence(t *testing.T) {
 type lostHealthAnswer struct {
 	grpc_health_v1.UnimplementedHealthServer
 	calls atomic.Int64
+}
+
+type typedHealthAnswer struct {
+	grpc_health_v1.UnimplementedHealthServer
+	code codes.Code
+}
+
+func (server *typedHealthAnswer) Check(context.Context, *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
+	return nil, status.Error(server.code, "typed server answer")
+}
+
+func TestGRPCServerAnswerPolicyRows(t *testing.T) {
+	for _, row := range []struct {
+		status codes.Code
+		code   string
+		retry  bool
+		rule   answer.RetryRule
+		exit   int
+	}{
+		{codes.InvalidArgument, "bad_request", false, answer.Never, 2},
+		{codes.FailedPrecondition, "not_admitted", false, answer.Never, 1},
+		{codes.NotFound, "not_found", false, answer.Never, 1},
+		{codes.AlreadyExists, "target_exists", false, answer.Never, 1},
+		{codes.PermissionDenied, "not_authorized", false, answer.Never, 5},
+		{codes.Unauthenticated, "not_authorized", false, answer.Never, 5},
+		{codes.Unimplemented, "unsupported", false, answer.Never, 1},
+		{codes.DataLoss, "readout_unproven", false, answer.Never, 4},
+		{codes.Internal, "outcome_unknown", true, answer.Recover, 3},
+		{codes.Unknown, "outcome_unknown", true, answer.Recover, 3},
+		{codes.Aborted, "outcome_unknown", true, answer.Recover, 3},
+		{codes.OutOfRange, "outcome_unknown", true, answer.Recover, 3},
+		{codes.ResourceExhausted, "outcome_unknown", true, answer.Recover, 3},
+		{codes.Unavailable, "outcome_unknown", true, answer.Recover, 3},
+		{codes.DeadlineExceeded, "outcome_unknown", true, answer.Recover, 3},
+		{codes.Canceled, "outcome_unknown", true, answer.Recover, 3},
+	} {
+		t.Run(row.status.String(), func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			server := link.NewServer(link.ServerConfig{})
+			grpc_health_v1.RegisterHealthServer(server, &typedHealthAnswer{code: row.status})
+			go func() { _ = server.Serve(listener) }()
+			t.Cleanup(server.Stop)
+			conn, err := link.Dial(listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err = grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+			got, check := answer.PolicyOf(err)
+			if check != nil || got.Code != row.code || got.Retryable != row.retry || got.Retry != row.rule || got.Exit != row.exit {
+				t.Fatalf("policy=%+v check=%v error=%v", got, check, err)
+			}
+		})
+	}
 }
 
 func (server *lostHealthAnswer) Check(context.Context, *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
@@ -125,6 +245,26 @@ func TestLinkKeepsCertificateFailureInsteadOfOpaqueUnavailable(t *testing.T) {
 	if check != nil || got.Code != "not_authorized" || got.Retryable || got.Retry != answer.Never || got.Cure != "fix the trusted CA before retrying" {
 		t.Fatalf("policy=%+v check=%v error=%v", got, check, err)
 	}
+	closed, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	closedAddr := closed.Addr().String()
+	closed.Close()
+	// Dial options are reusable. A certificate failure on the first channel
+	// is not evidence of a certificate failure on this refused TCP dial.
+	refused, err := link.DialMaster(closedAddr, option)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer refused.Close()
+	refusedCtx, refusedCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer refusedCancel()
+	_, err = grpc_health_v1.NewHealthClient(refused).Check(refusedCtx, &grpc_health_v1.HealthCheckRequest{})
+	got, check = answer.PolicyOf(err)
+	if check != nil || got.Code != "remote_unavailable" || !got.Retryable || got.Exit != 75 {
+		t.Fatalf("stale credential evidence crossed channels: policy=%+v check=%v error=%v", got, check, err)
+	}
 	badCert, badKey := wrong.Issue(t, "untrusted-client", time.Now().Add(time.Hour)).WriteFiles(t, dir, "bad-client")
 	option, err = link.ClientCredentials(link.TLSFiles{Cert: badCert, Key: badKey, CA: ca.WriteCA(t, t.TempDir())}, "localhost")
 	if err != nil {
@@ -144,5 +284,16 @@ func TestLinkKeepsCertificateFailureInsteadOfOpaqueUnavailable(t *testing.T) {
 	got, check = answer.PolicyOf(err)
 	if check != nil || got.Code != "not_authorized" || got.Retryable || got.Retry != answer.Never || got.Cure != "fix the client certificate, its key and the peer's certificate policy before retrying" {
 		t.Fatalf("untrusted client policy=%+v check=%v error=%v", got, check, err)
+	}
+	server.Stop()
+	// The channel still remembers its earlier TLS error, but this call
+	// encounters a stopped TCP listener. No fresh certificate rejection
+	// belongs to this call; a cached peer diagnostic cannot supply one.
+	stoppedCtx, stoppedCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer stoppedCancel()
+	_, err = grpc_health_v1.NewHealthClient(conn).Check(stoppedCtx, &grpc_health_v1.HealthCheckRequest{})
+	got, check = answer.PolicyOf(err)
+	if check != nil || got.Code != "remote_unavailable" || !got.Retryable {
+		t.Fatalf("stale TLS evidence crossed attempts: policy=%+v check=%v error=%v", got, check, err)
 	}
 }

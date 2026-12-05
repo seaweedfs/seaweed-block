@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	policy "github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	control "github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
@@ -164,15 +165,15 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 		if reason == "" {
 			reason = status.Code(err).String()
 		}
-		switch status.Code(err) {
-		case codes.FailedPrecondition:
+		p, check := policy.PolicyOf(policy.EnsureEvidence(policy.PossiblyAdmitted, err), policy.Cluster)
+		if check != nil {
+			return fail("failed", reason, check.Error(), finalizeExitFailed)
+		}
+		if p.Code == "not_admitted" {
 			answer.Hosts = metadataHosts(md, lifecycleclient.HostMetadataPrefix)
 			answer.Listed = metadataHosts(md, lifecycleclient.UnconfirmedMetadataPrefix)
-			return fail("refused", reason, msg, finalizeExitRefused)
-		case codes.Unavailable, codes.DeadlineExceeded:
-			return fail("unavailable", reason, msg, finalizeExitTempFail)
 		}
-		return fail("failed", reason, msg, finalizeExitFailed)
+		return fail(clusterPolicyResult(p), reason, msg+"; "+p.Cure, p.Exit)
 	}
 	answer.FormatLevel = resp.GetFormatLevel()
 	for _, u := range resp.GetUnconfirmed() {
@@ -300,20 +301,37 @@ func runClusterRetireHost(args []string, stdout, stderr io.Writer) (code int) {
 		if reason == "" {
 			reason = status.Code(err).String()
 		}
-		switch status.Code(err) {
-		case codes.FailedPrecondition:
-			answer.Volumes = retireVolumes(md)
-			return fail("refused", reason, msg, finalizeExitRefused)
-		case codes.Unavailable, codes.DeadlineExceeded:
-			return fail("unavailable", reason, msg, finalizeExitTempFail)
+		p, check := policy.PolicyOf(policy.EnsureEvidence(policy.PossiblyAdmitted, err), policy.Cluster)
+		if check != nil {
+			return fail("failed", reason, check.Error(), finalizeExitFailed)
 		}
-		return fail("failed", reason, msg, finalizeExitFailed)
+		if p.Code == "not_admitted" {
+			answer.Volumes = retireVolumes(md)
+		}
+		return fail(clusterPolicyResult(p), reason, msg+"; "+p.Cure, p.Exit)
 	}
 	answer.Result, answer.Message = "retired", "host retired from the node inventory"
 	if !jsonMode {
 		fmt.Fprintf(stdout, "host %s retired\n", *server)
 	}
 	return finalizeExitOK
+}
+
+// Serialize the shared class in the cluster command's existing result field.
+func clusterPolicyResult(p policy.Policy) string {
+	switch p.Code {
+	case "not_admitted":
+		return "refused"
+	case "remote_unavailable":
+		return "unavailable"
+	case "outcome_unknown":
+		if p.Exit == finalizeExitFailed {
+			return "failed"
+		}
+		return "unknown"
+	default:
+		return "failed"
+	}
 }
 
 // retireVolumes reads the held volumes from the refusal's typed metadata,

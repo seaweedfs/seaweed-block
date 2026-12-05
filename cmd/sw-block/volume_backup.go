@@ -19,6 +19,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"github.com/seaweedfs/seaweed-block/core/rpc/control"
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
@@ -174,7 +175,7 @@ func volumeSnapshot(ctx context.Context, env verbEnv, status, volume, name, requ
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Prefer", "respond-async")
-	resp, err := client.Do(req)
+	resp, err := answer.DoHTTP(&client, req, answer.Unsent)
 	if err != nil {
 		cancel()
 		return unknown(err.Error())
@@ -272,7 +273,7 @@ func observeSnapshotOperation(ctx context.Context, env verbEnv, client http.Clie
 			cancel()
 			return nil, err
 		}
-		resp, err := client.Do(req)
+		resp, err := answer.DoHTTP(&client, req, answer.PossiblyAdmitted)
 		var b []byte
 		if err == nil {
 			b, err = io.ReadAll(io.LimitReader(resp.Body, 64<<10))

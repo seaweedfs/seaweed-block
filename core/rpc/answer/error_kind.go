@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/x509"
 	"errors"
+	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"io"
 	"net"
 
@@ -16,7 +17,19 @@ import (
 func ErrorKind(err error) (Kind, bool) {
 	var recorded *failure
 	if errors.As(err, &recorded) {
-		return recorded.kind, recorded.kind != ""
+		return recorded.kind, recorded.kind.Name != ""
+	}
+	if errors.Is(err, ErrLocalCredential) {
+		return Credential, true
+	}
+	if remote, ok := status.FromError(err); ok {
+		if remote.Code() == codes.FailedPrecondition && lifecycleclient.Reason(err) == lifecycleclient.ReasonRestoreSourceNotOwn {
+			return Guard("restore_source_not_own"), true
+		}
+		switch remote.Code() {
+		case codes.InvalidArgument, codes.FailedPrecondition, codes.NotFound, codes.AlreadyExists, codes.PermissionDenied, codes.Unauthenticated, codes.Unimplemented, codes.DataLoss:
+			return rpcKindKey(remote.Code()), true
+		}
 	}
 	var authority x509.UnknownAuthorityError
 	if errors.As(err, &authority) {
@@ -35,6 +48,11 @@ func ErrorKind(err error) (Kind, bool) {
 	}
 	if errors.Is(err, context.DeadlineExceeded) {
 		return Timeout, true
+	}
+	var address *net.AddrError
+	var syntax *net.ParseError
+	if errors.As(err, &address) || errors.As(err, &syntax) {
+		return Configuration, true
 	}
 	var dns *net.DNSError
 	if errors.As(err, &dns) {
@@ -65,13 +83,20 @@ func ErrorKind(err error) (Kind, bool) {
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return Connection, true
 	}
-	switch status.Code(err) {
-	case codes.Unavailable:
-		return Connection, true
-	case codes.DeadlineExceeded:
-		return Timeout, true
-	case codes.Canceled:
-		return Canceled, true
+	if remote, ok := status.FromError(err); ok && remote.Code() > codes.OK && remote.Code() <= codes.Unauthenticated {
+		return rpcKindKey(remote.Code()), true
 	}
-	return "", false
+	return Kind{}, false
+}
+
+func rpcKindKey(code codes.Code) Kind {
+	switch code {
+	case codes.Unavailable:
+		return Connection
+	case codes.DeadlineExceeded:
+		return Timeout
+	case codes.Canceled:
+		return Canceled
+	}
+	return Kind{Name: "rpc/" + code.String()}
 }
