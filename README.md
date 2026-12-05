@@ -1,5 +1,9 @@
 # Seaweed Block
 
+> **Development has moved to [`seaweedfs/seaweedfs`](https://github.com/seaweedfs/seaweedfs/tree/master/seaweed-block)**, under
+> `seaweed-block/`. Please open issues and pull requests there. This repository stays the home of the v1.1.x releases
+> and their downloads ([releases](https://github.com/seaweedfs/seaweed-block/releases)).
+
 [![tag](https://img.shields.io/github/v/tag/seaweedfs/seaweed-block?sort=semver&label=release)](docs/releases/README.md)
 [![CI](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml/badge.svg)](https://github.com/seaweedfs/seaweed-block/actions/workflows/test.yml)
 [![Go](https://img.shields.io/github/go-mod/go-version/seaweedfs/seaweed-block)](go.mod)
