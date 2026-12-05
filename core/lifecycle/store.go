@@ -67,10 +67,11 @@ type VolumeRecord struct {
 
 // FileStore persists one JSON record per volume ID.
 type FileStore struct {
-	mu       sync.Mutex
-	dir      string
-	writeErr error // a failed put requires reopen before another mutation
-	records  map[string]VolumeRecord
+	mu                   sync.Mutex
+	dir                  string
+	writeErr             error // a failed put requires reopen before another mutation
+	onPersistenceFailure PersistenceFailureHandler
+	records              map[string]VolumeRecord
 	// snap mirrors records as an immutable copy, republished at every change
 	// of records, for lock-free renewal-path reads.
 	snap atomic.Pointer[map[string]VolumeRecord]
@@ -96,6 +97,14 @@ func (s *FileStore) GetVolumeSnapshot(volumeID string) (VolumeRecord, bool) {
 	}
 	rec, ok := (*m)[volumeID]
 	return rec, ok
+}
+
+// SetPersistenceFailureHandler installs the process host policy before serving.
+// The callback runs under the writer mutex and must not reenter the store.
+func (s *FileStore) SetPersistenceFailureHandler(handler PersistenceFailureHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onPersistenceFailure = handler
 }
 
 // OpenFileStore opens or creates a lifecycle intent store.
@@ -131,7 +140,7 @@ func OpenFileStore(dir string) (*FileStore, error) {
 	// Visible names can come from a failed directory barrier. Recover their
 	// durability before publication or an equal create can acknowledge them.
 	if err := syncRecordDirectory(dir); err != nil {
-		return nil, fmt.Errorf("lifecycle: recover volume directory: %w", err)
+		return nil, &RecordPersistenceError{Store: dir, Record: "<recovery>", Err: err}
 	}
 	s.publishLocked()
 	return s, nil
@@ -380,11 +389,11 @@ func (s *FileStore) DeleteVolume(volumeID string) error {
 	if err := recoveryRequired(s.writeErr); err != nil {
 		return err
 	}
-	delete(s.records, volumeID)
-	s.publishLocked()
 	if err := os.Remove(s.path(volumeID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lifecycle: remove %s: %w", volumeID, err)
 	}
+	delete(s.records, volumeID)
+	s.publishLocked()
 	return nil
 }
 
@@ -506,7 +515,7 @@ func (s *FileStore) putLocked(rec VolumeRecord) error {
 	}
 	err = writeRecordDurably(s.dir, rec.Spec.VolumeID+".json", raw)
 	if err != nil {
-		s.writeErr = err
+		latchPersistenceFailure(err, &s.writeErr, s.onPersistenceFailure)
 	}
 	return err
 }

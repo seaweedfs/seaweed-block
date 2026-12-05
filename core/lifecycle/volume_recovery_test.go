@@ -46,6 +46,13 @@ func TestVolumeRecoveryChild(t *testing.T) {
 	}
 	old, _ := s.GetVolumeSnapshot("v")
 	fault := errors.New("injected volume directory barrier failure")
+	callbacks := 0
+	s.SetPersistenceFailureHandler(func(failure *RecordPersistenceError) {
+		callbacks++
+		if s.writeErr == nil || failure.Store != dir || failure.Record != "v.json" || !errors.Is(failure, fault) {
+			t.Fatalf("incorrect volume policy context: %+v", failure)
+		}
+	})
 	durableRecordHooksForTest.Store(&durableRecordHooks{dirSync: func(string) error { return fault }})
 	defer durableRecordHooksForTest.Store(nil)
 	if mode == "reopen" {
@@ -64,6 +71,9 @@ func TestVolumeRecoveryChild(t *testing.T) {
 	}
 	if _, err := s.AttachVolume("v", "node"); !errors.Is(err, fault) {
 		t.Fatalf("attachment did not fail at barrier: %v", err)
+	}
+	if callbacks != 1 {
+		t.Fatalf("volume failure callbacks=%d want1", callbacks)
 	}
 	if got, _ := s.GetVolumeSnapshot("v"); got != old {
 		t.Fatal("failed attach published")

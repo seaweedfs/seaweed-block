@@ -66,12 +66,13 @@ type NodeRegistration struct {
 
 // NodeInventoryStore persists one JSON registration record per server.
 type NodeInventoryStore struct {
-	mu        sync.Mutex
-	dir       string
-	writeErr  error // failed persistence requires reopen before another mutation
-	records   map[string]NodeRegistration
-	published sync.Map     // committed NodeRegistration values; holder host checks never take mu (INV-WS-RENEW-NONBLOCKING-001)
-	failWrite func() error // tests: a non-nil error fails the next record write or removal
+	mu                   sync.Mutex
+	dir                  string
+	writeErr             error // failed persistence requires reopen before another mutation
+	onPersistenceFailure PersistenceFailureHandler
+	records              map[string]NodeRegistration
+	published            sync.Map     // committed NodeRegistration values; holder host checks never take mu (INV-WS-RENEW-NONBLOCKING-001)
+	failWrite            func() error // tests: a non-nil error fails the next record write or removal
 }
 
 // SetPersistHookForTest installs (nil clears) a callback that each later
@@ -81,6 +82,14 @@ func (s *NodeInventoryStore) SetPersistHookForTest(hook func() error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.failWrite = hook
+}
+
+// SetPersistenceFailureHandler installs the process host policy before serving.
+// The callback runs under the writer mutex and must not reenter the store.
+func (s *NodeInventoryStore) SetPersistenceFailureHandler(handler PersistenceFailureHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onPersistenceFailure = handler
 }
 
 // OpenNodeInventoryStore opens or creates a node inventory store.
@@ -116,7 +125,7 @@ func OpenNodeInventoryStore(dir string) (*NodeInventoryStore, error) {
 	// Loaded names may come from a failed rename/barrier attempt. Establish
 	// their durability before exposing them or taking an equality shortcut.
 	if err := syncRecordDirectory(dir); err != nil {
-		return nil, fmt.Errorf("lifecycle: recover record directory: %w", err)
+		return nil, &RecordPersistenceError{Store: dir, Record: "<recovery>", Err: err}
 	}
 	for id, rec := range s.records {
 		s.published.Store(id, copyNodeRegistration(rec))
@@ -161,7 +170,7 @@ func (s *NodeInventoryStore) RegisterNode(reg NodeRegistration) (NodeRegistratio
 		return copyNodeRegistration(reg), nil
 	}
 	if err := s.putLocked(reg); err != nil {
-		s.writeErr = err
+		latchPersistenceFailure(err, &s.writeErr, s.onPersistenceFailure)
 		return NodeRegistration{}, err
 	}
 	s.records[reg.ServerID] = reg
@@ -185,10 +194,10 @@ func (s *NodeInventoryStore) RemoveNode(serverID string) error {
 			return fmt.Errorf("lifecycle: remove node %s: %w", serverID, err)
 		}
 	}
-	delete(s.records, serverID)
 	if err := os.Remove(s.path(serverID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lifecycle: remove node %s: %w", serverID, err)
 	}
+	delete(s.records, serverID)
 	s.published.Delete(serverID) // committed: the file is gone
 	return nil
 }
@@ -386,7 +395,7 @@ func (s *NodeInventoryStore) ImportNodes(nodes []NodeRegistration) error {
 		writes = append(writes, recordWrite{name: id + ".json", raw: raw})
 	}
 	if err := writeRecordBatchDurably(s.dir, writes); err != nil {
-		s.writeErr = err
+		latchPersistenceFailure(err, &s.writeErr, s.onPersistenceFailure)
 		return err
 	}
 	for _, id := range order {

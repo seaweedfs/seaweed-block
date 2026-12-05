@@ -40,6 +40,8 @@ func TestRecordEqualityRecoveryChild(t *testing.T) {
 	var view func() any
 	var reopen func() error
 	var otherMutations func() []error
+	var setPolicy func(PersistenceFailureHandler)
+	var latched func() bool
 	if kind == "nodes" {
 		var store *NodeInventoryStore
 		reopen = func() error { var err error; store, err = OpenNodeInventoryStore(dir); return err }
@@ -57,6 +59,8 @@ func TestRecordEqualityRecoveryChild(t *testing.T) {
 			return store.ImportNodes(nodes)
 		}
 		view = func() any { return store.ListNodes() }
+		setPolicy = func(handler PersistenceFailureHandler) { store.SetPersistenceFailureHandler(handler) }
+		latched = func() bool { return store.writeErr != nil }
 		otherMutations = func() []error {
 			_, e := store.RegisterNode(NodeRegistration{ServerID: "c", Addr: "127.0.0.1:19001"})
 			return []error{e, store.ImportNodes(nil), store.RemoveNode("a")}
@@ -79,6 +83,8 @@ func TestRecordEqualityRecoveryChild(t *testing.T) {
 			return store.ImportPlans(plans)
 		}
 		view = func() any { return store.ListPlacements() }
+		setPolicy = func(handler PersistenceFailureHandler) { store.SetPersistenceFailureHandler(handler) }
+		latched = func() bool { return store.writeErr != nil }
 		otherMutations = func() []error {
 			_, e := store.ApplyPlan(PlacementPlan{VolumeID: "c", DesiredRF: 1, Candidates: []PlacementCandidate{{ServerID: "node", ReplicaID: "r1", Source: PlacementSourceExistingReplica}}})
 			return []error{e, store.ImportPlans(nil), store.DeletePlacement("a")}
@@ -91,6 +97,20 @@ func TestRecordEqualityRecoveryChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := view()
+	callbacks := 0
+	setPolicy(func(failure *RecordPersistenceError) {
+		callbacks++
+		record := "<import-step>"
+		if mode == "single-directory" {
+			record = "a.json"
+		}
+		if mode == "batch-second-file" {
+			record = "b.json"
+		}
+		if !latched() || failure.Store != dir || failure.Record != record || !errors.Is(failure, fault) {
+			t.Fatalf("incorrect failure-policy context: %+v", failure)
+		}
+	})
 	if mode == "reopen-barrier" {
 		called := 0
 		durableRecordHooksForTest.Store(&durableRecordHooks{dirSync: func(path string) error {
@@ -128,6 +148,9 @@ func TestRecordEqualityRecoveryChild(t *testing.T) {
 	if err := apply(true); !errors.Is(err, fault) {
 		t.Fatalf("fixture did not expose the failed persistence: %v", err)
 	}
+	if callbacks != 1 {
+		t.Fatalf("failure callbacks=%d want1", callbacks)
+	}
 	if !reflect.DeepEqual(view(), old) {
 		t.Fatal("failed write published its records")
 	}
@@ -136,6 +159,9 @@ func TestRecordEqualityRecoveryChild(t *testing.T) {
 		if !errors.Is(err, ErrLifecycleRecoveryRequired) {
 			t.Fatalf("mutation after uncertainty: %v", err)
 		}
+	}
+	if callbacks != 1 {
+		t.Fatalf("refused mutation called policy again: %d", callbacks)
 	}
 	retryErr := apply(false)
 	if !errors.Is(retryErr, ErrLifecycleRecoveryRequired) {

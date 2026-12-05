@@ -37,11 +37,20 @@ type PlacementIntent struct {
 
 // PlacementIntentStore persists one placement intent per volume.
 type PlacementIntentStore struct {
-	mu        sync.Mutex
-	dir       string
-	writeErr  error // failed persistence requires reopen before another mutation
-	records   map[string]PlacementIntent
-	published sync.Map // committed immutable PlacementIntent values; renewal never takes mu
+	mu                   sync.Mutex
+	dir                  string
+	writeErr             error // failed persistence requires reopen before another mutation
+	onPersistenceFailure PersistenceFailureHandler
+	records              map[string]PlacementIntent
+	published            sync.Map // committed immutable PlacementIntent values; renewal never takes mu
+}
+
+// SetPersistenceFailureHandler installs the process host policy before serving.
+// The callback runs under the writer mutex and must not reenter the store.
+func (s *PlacementIntentStore) SetPersistenceFailureHandler(handler PersistenceFailureHandler) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.onPersistenceFailure = handler
 }
 
 // OpenPlacementIntentStore opens or creates a placement intent store.
@@ -77,7 +86,7 @@ func OpenPlacementIntentStore(dir string) (*PlacementIntentStore, error) {
 	// Loaded names may come from a failed rename/barrier attempt. Establish
 	// their durability before exposing them or taking an equality shortcut.
 	if err := syncRecordDirectory(dir); err != nil {
-		return nil, fmt.Errorf("lifecycle: recover record directory: %w", err)
+		return nil, &RecordPersistenceError{Store: dir, Record: "<recovery>", Err: err}
 	}
 	for volume, rec := range s.records {
 		s.published.Store(volume, copyPlacementIntent(rec))
@@ -102,7 +111,7 @@ func (s *PlacementIntentStore) ApplyPlan(plan PlacementPlan) (PlacementIntent, e
 		return copyPlacementIntent(old), nil
 	}
 	if err := s.putLocked(intent); err != nil {
-		s.writeErr = err
+		latchPersistenceFailure(err, &s.writeErr, s.onPersistenceFailure)
 		return PlacementIntent{}, err
 	}
 	s.records[intent.VolumeID] = intent
@@ -301,7 +310,7 @@ func (s *PlacementIntentStore) ImportPlans(plans []PlacementPlan) error {
 		writes = append(writes, recordWrite{name: id + ".json", raw: raw})
 	}
 	if err := writeRecordBatchDurably(s.dir, writes); err != nil {
-		s.writeErr = err
+		latchPersistenceFailure(err, &s.writeErr, s.onPersistenceFailure)
 		return err
 	}
 	for _, id := range order {

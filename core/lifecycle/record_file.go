@@ -12,6 +12,32 @@ import (
 // changed disk. Reopen the store before making further mutations.
 var ErrLifecycleRecoveryRequired = errors.New("lifecycle: store recovery required")
 
+// RecordPersistenceError identifies the operation whose durable outcome is
+// uncertain. A process host can fail-stop rather than remain alive and poisoned.
+type RecordPersistenceError struct {
+	Store  string
+	Record string
+	Err    error
+}
+
+func (e *RecordPersistenceError) Error() string {
+	return fmt.Sprintf("lifecycle: persist store %q record %q: %v", e.Store, e.Record, e.Err)
+}
+
+func (e *RecordPersistenceError) Unwrap() error { return e.Err }
+
+// PersistenceFailureHandler is called synchronously after a failed I/O has
+// poisoned a store. It must not reenter a store; production exits the process.
+type PersistenceFailureHandler func(*RecordPersistenceError)
+
+func latchPersistenceFailure(err error, prior *error, handler PersistenceFailureHandler) {
+	*prior = err
+	var failure *RecordPersistenceError
+	if handler != nil && errors.As(err, &failure) {
+		handler(failure)
+	}
+}
+
 func recoveryRequired(writeErr error) error {
 	if writeErr == nil {
 		return nil
@@ -33,9 +59,12 @@ var durableRecordHooksForTest atomic.Pointer[durableRecordHooks]
 // replacements. A post-rename error may leave the new record on disk.
 func writeRecordDurably(dir, name string, raw []byte) error {
 	if err := writeRecordBeforeDirectorySync(dir, name, raw); err != nil {
-		return err
+		return &RecordPersistenceError{Store: dir, Record: name, Err: err}
 	}
-	return syncRecordDirectory(dir)
+	if err := syncRecordDirectory(dir); err != nil {
+		return &RecordPersistenceError{Store: dir, Record: name, Err: err}
+	}
+	return nil
 }
 
 type recordWrite struct {
@@ -51,10 +80,13 @@ func writeRecordBatchDurably(dir string, records []recordWrite) error {
 	}
 	for _, record := range records {
 		if err := writeRecordBeforeDirectorySync(dir, record.name, record.raw); err != nil {
-			return err
+			return &RecordPersistenceError{Store: dir, Record: record.name, Err: err}
 		}
 	}
-	return syncRecordDirectory(dir)
+	if err := syncRecordDirectory(dir); err != nil {
+		return &RecordPersistenceError{Store: dir, Record: "<import-step>", Err: err}
+	}
+	return nil
 }
 
 func writeRecordBeforeDirectorySync(dir, name string, raw []byte) error {
