@@ -53,12 +53,12 @@ Run from a Linux host with access to your Kubernetes cluster:
 
 **kubectl access.** On k3s, `/etc/rancher/k3s/k3s.yaml` is readable only by root
 unless k3s was installed with `--write-kubeconfig-mode 0644`. Give your user its
-own copy:
+own copy, in a file of its own so an existing `~/.kube/config` is kept:
 
 ```bash
-mkdir -p ~/.kube && sudo cp /etc/rancher/k3s/k3s.yaml ~/.kube/config
-sudo chown "$(id -u):$(id -g)" ~/.kube/config && chmod 600 ~/.kube/config
-export KUBECONFIG=$HOME/.kube/config
+mkdir -p ~/.kube && sudo cp /etc/rancher/k3s/k3s.yaml ~/.kube/k3s.yaml
+sudo chown "$(id -u):$(id -g)" ~/.kube/k3s.yaml && chmod 600 ~/.kube/k3s.yaml
+export KUBECONFIG=$HOME/.kube/k3s.yaml
 kubectl get nodes
 ```
 
