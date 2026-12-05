@@ -68,7 +68,7 @@ func TestOwnedClientTransportsKeepAdmissionEvidence(t *testing.T) {
 		"core/lifecycle/node_inventory.go|once.Do|s.mu.Unlock":       1,
 		"core/storage/chunk_layer.go|l.touchedSeed.Do|l.seedTouched": 2,
 	}
-	grpcConstructors, httpDo, statsHandlers := 0, 0, 0
+	grpcConstructors, httpDo, statsHandlers, nativeRoundTrips := 0, 0, 0, 0
 	for _, s := range sources {
 		for _, decl := range s.file.Decls {
 			function, ok := decl.(*ast.FuncDecl)
@@ -133,7 +133,13 @@ func TestOwnedClientTransportsKeepAdmissionEvidence(t *testing.T) {
 				}
 				if httpOwners[filepath.Dir(s.path)] {
 					switch selector.Sel.Name {
-					case "RoundTrip", "Post", "PostForm":
+					case "RoundTrip":
+						if s.path == "core/rpc/answer/http_transport.go" && function.Name.Name == "RoundTrip" && text(selector.X) == "tr.transport" {
+							nativeRoundTrips++
+						} else {
+							fail("client shortcut bypasses evidence")
+						}
+					case "Post", "PostForm":
 						fail("client shortcut bypasses evidence")
 					case "Get", "Head":
 						if pkg == "google.golang.org/grpc/balancer" && s.path == "core/rpc/answer/peers.go" {
@@ -156,7 +162,7 @@ func TestOwnedClientTransportsKeepAdmissionEvidence(t *testing.T) {
 			t.Errorf("stale non-network inventory: %s (%d)", site, left)
 		}
 	}
-	if grpcConstructors != 2 || httpDo != 1 || statsHandlers != 1 {
-		t.Fatalf("boundary inventory: RPC=%d HTTP=%d stats=%d", grpcConstructors, httpDo, statsHandlers)
+	if grpcConstructors != 2 || httpDo != 1 || statsHandlers != 1 || nativeRoundTrips != 1 {
+		t.Fatalf("boundary inventory: RPC=%d HTTP=%d stats=%d native=%d", grpcConstructors, httpDo, statsHandlers, nativeRoundTrips)
 	}
 }

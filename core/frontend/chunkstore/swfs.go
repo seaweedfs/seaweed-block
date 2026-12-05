@@ -88,9 +88,7 @@ const blobIdleConnsPerHost = 64
 // in flight to one volume server opened a new TCP connection and left a
 // TIME_WAIT behind, enough to exhaust ephemeral ports at a high rate.
 func newBlobHTTPClient(timeout time.Duration) *http.Client {
-	tr := http.DefaultTransport.(*http.Transport).Clone()
-	tr.MaxIdleConnsPerHost = blobIdleConnsPerHost
-	tr.MaxIdleConns = 4 * blobIdleConnsPerHost
+	tr := answer.NewHTTPTransport(answer.HTTPPool{MaxIdleConnsPerHost: blobIdleConnsPerHost, MaxIdleConns: 4 * blobIdleConnsPerHost})
 	return &http.Client{Timeout: timeout, Transport: tr}
 }
 

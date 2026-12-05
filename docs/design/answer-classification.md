@@ -183,14 +183,27 @@ immutable transport-mode boolean; no per-attempt history or new cost bound.
 
 ## Trusting HTTP trace evidence
 
-Only the concrete standard `*http.Transport` supplies the GetConn/GotConn
-ordering used as positive no-send evidence. A custom RoundTripper can emit
-GetConn alone after sending or receiving an answer. Its incomplete trace
-never proves UNSENT; errors stay possibly admitted, even if its underlying
-connection looked healthy. Pre-dispatch caller cancellation still avoids
-any dispatch. The native refused-dial and received-POST/lost-answer controls
-run alongside a real received POST through a GetConn-only custom transport.
-Redirect connection evidence stays monotone.
+Only `NewHTTPTransport`'s privately owned native path supplies positive
+GetConn/GotConn no-send evidence. A concrete `*http.Transport` can delegate
+through `RegisterProtocol` before native tracing; its type alone proves nothing.
+All caller-supplied transports, including unmodified standard transports, stay
+possibly admitted on transport errors unless cancellation prevented dispatch.
+A client with nil Transport uses the adapter's owned standard-default transport,
+not the mutable global `http.DefaultTransport`. Caller client options (timeout,
+redirect policy, jar) are retained. Redirect connection evidence stays monotone.
+
+The owned transport exposes only RoundTrip and CloseIdleConnections, with no
+protocol registration, custom dial callback, or inner transport access. It is
+constructed from standard default settings, never from a caller's transport.
+HTTPPool exposes idle retention limits only; the blob client retains its current
+256 total / 64 per-host idle limits. Defaults remain 100 total / 2 per-host;
+request concurrency and per-call bounds are unchanged. No new RPC or retry.
+
+The real received-POST/lost-answer controls cover both a GetConn-only custom
+transport and that same custom transport registered on a concrete Transport.
+Both remain UNKNOWN. The native refused-dial positive still yields UNSENT75.
+A separate control poisons the mutable global's protocol registration and proves
+a newly owned transport receives the original server answer instead.
 
 `TestDelayedPeerNotificationCannotRefreshAnOldTLSFailure` queues the
 SubConn notifications of a failed TLS attempt until after a new RPC starts;

@@ -16,14 +16,14 @@ func DoHTTP(client *http.Client, req *http.Request, phase Phase) (*http.Response
 		// An earlier admission still belongs to the operation, including polls.
 		return nil, RecordContext(req.Context(), phase, err)
 	}
-	// Only the standard transport guarantees that GetConn/GotConn bracket
-	// its request writes. A custom RoundTripper may emit only part of that
-	// trace after sending; missing callbacks cannot prove no send.
-	transport := client.Transport
-	if transport == nil {
-		transport = http.DefaultTransport
+	// A concrete http.Transport may delegate through RegisterProtocol. Only
+	// our privately owned native path can supply positive trace provenance.
+	if client.Transport == nil {
+		copy := *client
+		copy.Transport = defaultHTTPTransport
+		client = &copy
 	}
-	_, trustedTrace := transport.(*http.Transport)
+	_, trustedTrace := client.Transport.(*nativeHTTPTransport)
 	// Lack of trace support is not proof of an unsent request. GotConn is
 	// conservative: from that point a request write may have started, even
 	// if a WroteHeaders callback never arrives after a partial write.

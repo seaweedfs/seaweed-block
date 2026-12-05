@@ -133,6 +133,44 @@ func (tr getConnOnlyLostAnswerTransport) RoundTrip(req *http.Request) (*http.Res
 }
 
 func TestHTTPPartialCustomTraceCannotProveUnsentAfterReceivedPOST(t *testing.T) {
+	assertPartialHTTPTraceIsUnknown(t, false)
+}
+
+func TestHTTPRegisteredProtocolCannotProveUnsentAfterReceivedPOST(t *testing.T) {
+	assertPartialHTTPTraceIsUnknown(t, true)
+}
+
+func TestHTTPOwnedTransportDoesNotInheritRegisteredDefault(t *testing.T) {
+	var received atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		_, _ = io.WriteString(w, "received")
+	}))
+	defer server.Close()
+	native := http.DefaultTransport.(*http.Transport).Clone()
+	defer native.CloseIdleConnections()
+	poisoned := &http.Transport{}
+	poisoned.RegisterProtocol("http", getConnOnlyLostAnswerTransport{inner: native})
+	previous := http.DefaultTransport
+	http.DefaultTransport = poisoned
+	t.Cleanup(func() { http.DefaultTransport = previous; poisoned.CloseIdleConnections() })
+	client := &http.Client{Transport: answer.NewHTTPTransport(answer.HTTPPool{}), Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+	req, _ := http.NewRequest(http.MethodPost, server.URL, strings.NewReader("one operation"))
+	resp, err := answer.DoHTTP(client, req, answer.Unsent)
+	if err != nil {
+		t.Fatal("owned transport inherited the registered protocol:", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil || string(body) != "received" || received.Load() != 1 {
+		t.Fatalf("body=%q received=%d err=%v", body, received.Load(), err)
+	}
+}
+
+func assertPartialHTTPTraceIsUnknown(t *testing.T, registered bool) {
+	t.Helper()
 	var received atomic.Int64
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw, err := io.ReadAll(r.Body)
@@ -145,8 +183,15 @@ func TestHTTPPartialCustomTraceCannotProveUnsentAfterReceivedPOST(t *testing.T) 
 	defer server.Close()
 	native := http.DefaultTransport.(*http.Transport).Clone()
 	defer native.CloseIdleConnections()
+	var transport http.RoundTripper = getConnOnlyLostAnswerTransport{inner: native}
+	if registered {
+		outer := &http.Transport{}
+		outer.RegisterProtocol("http", transport)
+		defer outer.CloseIdleConnections()
+		transport = outer
+	}
 	req, _ := http.NewRequest(http.MethodPost, server.URL, strings.NewReader("admit-once"))
-	_, err := answer.DoHTTP(&http.Client{Transport: getConnOnlyLostAnswerTransport{inner: native}, Timeout: 5 * time.Second}, req, answer.Unsent)
+	_, err := answer.DoHTTP(&http.Client{Transport: transport, Timeout: 5 * time.Second}, req, answer.Unsent)
 	policy, check := answer.PolicyOf(err, answer.Chunk)
 	if received.Load() != 1 || check != nil || policy.Code != "outcome_unknown" || policy.Exit != 3 || policy.Retry != answer.Recover {
 		t.Fatalf("received=%d policy=%+v check=%v error=%v", received.Load(), policy, check, err)
