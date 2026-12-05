@@ -4,7 +4,6 @@ package main_test
 
 import (
 	"context"
-	"fmt"
 	"testing"
 	"time"
 
@@ -105,7 +104,7 @@ func TestMasterImportRestartKeepsLiveHoldersAcrossFreshnessWindow(t *testing.T) 
 		}
 	}
 	for _, id := range []string{"s1", "n-v2"} {
-		block := pattern(fmt.Sprintf("restart-%s", id))
+		block := pattern("restart-live-io!")
 		env.writeBlock(t, id, 0, block)
 	}
 	t.Logf("master restart: %d status samples, both nodes fresh, both placements verified, no loss/replacement or holder exit within %s", samples, window)
