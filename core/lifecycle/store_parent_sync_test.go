@@ -61,9 +61,7 @@ func TestLifecycleStoreParentSyncChild(t *testing.T) {
 	}
 	want = append(want, "/")
 	ancestor := want[len(want)-2]
-	if os.Getenv("LIFECYCLE_PARENT_KIND") != "volume" {
-		want = append(want, abs)
-	}
+	want = append(want, abs)
 	var calls []string
 	var warnings bytes.Buffer
 	log.SetOutput(&warnings)
