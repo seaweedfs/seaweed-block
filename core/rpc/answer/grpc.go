@@ -2,6 +2,7 @@ package answer
 
 import (
 	"context"
+	"errors"
 	"io"
 	"sync/atomic"
 
@@ -13,8 +14,12 @@ import (
 
 type rpcEvidenceKey struct{}
 type rpcEvidence struct {
-	writeStarted atomic.Bool
-	tls          atomic.Pointer[connectionTLSInfo]
+	started        uint64
+	peerGeneration atomic.Uint64
+	peerPool       atomic.Pointer[peerPool]
+	dial           atomic.Pointer[dialObservation]
+	writeStarted   atomic.Bool
+	tls            atomic.Pointer[connectionTLSInfo]
 }
 
 // ClientOptions preserve per-call admission facts on every link. OutHeader
@@ -22,11 +27,11 @@ type rpcEvidence struct {
 // Its absence when Invoke returns proves that no request stream was sent;
 // its presence is deliberately conservative across transparent retries.
 func ClientOptions() []grpc.DialOption {
-	return []grpc.DialOption{grpc.WithStatsHandler(rpcStats{}), grpc.WithChainUnaryInterceptor(recordUnary), grpc.WithChainStreamInterceptor(recordStream)}
+	return []grpc.DialOption{grpc.WithDefaultServiceConfig(`{"loadBalancingConfig":[{"answer_pick_first":{}}]}`), grpc.WithStatsHandler(rpcStats{}), grpc.WithChainUnaryInterceptor(recordUnary), grpc.WithChainStreamInterceptor(recordStream)}
 }
 
 func recordStream(ctx context.Context, desc *grpc.StreamDesc, conn *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	evidence := &rpcEvidence{}
+	evidence := &rpcEvidence{started: attemptSequence.Load()}
 	ctx = context.WithValue(ctx, rpcEvidenceKey{}, evidence)
 	stream, err := streamer(ctx, desc, conn, method, opts...)
 	if err != nil {
@@ -42,6 +47,11 @@ func (e *rpcEvidence) record(ctx context.Context, err error) error {
 	phase := Unsent
 	if e.writeStarted.Load() {
 		phase = PossiblyAdmitted
+	}
+	if phase == Unsent {
+		if observation := e.dial.Load(); observation != nil {
+			err = &failure{phase: Unsent, kind: observation.kind, cause: errors.Join(err, observation.cause)}
+		}
 	}
 	return RecordContext(ctx, phase, err)
 }
@@ -72,7 +82,7 @@ func (s *observedStream) RecvMsg(msg any) error {
 func (s *observedStream) CloseSend() error { return s.record(s.ClientStream.CloseSend()) }
 
 func recordUnary(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-	evidence := &rpcEvidence{}
+	evidence := &rpcEvidence{started: attemptSequence.Load()}
 	ctx = context.WithValue(ctx, rpcEvidenceKey{}, evidence)
 	err := invoke(ctx, method, req, reply, conn, opts...)
 	return evidence.record(ctx, err)

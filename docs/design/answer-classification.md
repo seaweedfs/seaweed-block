@@ -53,12 +53,10 @@ poll's own dial fails. Response-body read failures retain post-send evidence.
 
 gRPC records `OutHeader` per RPC, monotonically across transparent retry
 attempts. Unary and streaming failures preserve the original gRPC status
-and details. TLS credentials preserve concrete certificate errors before
-gRPC flattens them into `Unavailable`. Each dial gets its own evidence even
-when its credentials option is reused. Established RPCs use their own
-connection's late-alert evidence. An unsent call uses only a fresh attempt
-observed during that call, never a cached certificate diagnostic from an old
-attempt. A two-peer control holds a trusted RPC open while another peer fails TLS
+and details. Typed connection-attempt causes are captured before gRPC
+flattens the final failure into `Unavailable`. Credentials options retain no
+channel-wide last cause. Established RPCs use their own connection's
+late-alert evidence; unsent calls require the fresh peer-set proof below. A two-peer control holds a trusted RPC open while another peer fails TLS
 verification, then loses the trusted RPC answer. The trusted call remains
 UNKNOWN; substituting the channel-wide last TLS error makes the control fail.
 
@@ -112,7 +110,7 @@ and presentation do not change server admission, cleanup or authority guards.
 | --- | --- | --- | --- |
 | Policy lookup | O(1) lookup and fixed registry space, independent of S/C/N/V/H/T | Unlisted key is an explicit check error; never a safe-resend default | Shared registry |
 | HTTP evidence | O(1) state per in-flight request, independent of S/C/N/V/H/T | Unsupported trace evidence remains possibly admitted | Calling command |
-| RPC evidence | O(1) state per in-flight RPC and per TLS connection; one fresh attempt fact per channel | Missing provenance cannot prove unsent or certificate rejection | Calling RPC client |
+| RPC evidence | O(1) state per in-flight RPC and per TLS connection, plus O(P) peer-attempt state per channel | Missing provenance cannot prove unsent or certificate rejection | Calling RPC client |
 | Local credential validation | O(config bytes) parsing; runs before dialing, independent of stored S/C/N/V/H/T | Invalid or expired material is terminal with local provenance | Client constructor |
 | Error presentation | O(diagnostic bytes), with existing caller response limits | Unlisted code fails closed; diagnostic text never authorizes retry | Calling command |
 | Command-family policy grid | Twelve compatibility projections, two admission phases, produced failure controls | Linux/race qualification pending; source census does not prove alias/reflection coverage | CLI adapters |
@@ -141,3 +139,24 @@ the command contracts; `TestEveryLegacyExitHasADocumentedGridRow` covers each
 legacy row and its source/removal metadata. Actual credential-file failures
 also traverse command entry points, including workspace, create/resolve,
 cluster and failover. See the [v1.1.2 corrections](../releases/v1.1.2.md).
+
+## Multi-peer attempt evidence
+
+Connection-attempt facts come from the public gRPC SubConn state listener,
+including the typed Origin of TCP/TLS failures before a stream exists. A
+Picker associates that peer set with the RPC that is waiting for it. The
+observer delegates the existing pick-first algorithm; it does not replace
+the dialer, proxy handling, backoff or admission. Established RPCs continue
+to use only their own connection's late TLS fact.
+
+Terminal certificate rejection requires fresh certificate-family failures
+for every peer attempted for the call, with no pending, unknown or network
+failure. Resolver changes during the call invalidate that proof. A mixed
+certificate/network failure remains unsent/retryable and reports both peer
+causes. Unsupported custom policies lack this proof and remain conservative.
+
+| Evidence operation | Formula / bound | Exhaustion or uncertainty | Attribution |
+| --- | --- | --- | --- |
+| Peer attempt tracking | O(P) state per channel, P = resolved peers; fixed counters and last typed causes per peer, no history growing with retries | Resolver change, duplicate peer identity, multi-address SubConn or missing cause cannot prove every attempt was certificate-rejected | Resolver-owned peer set |
+| Picker observation | O(P) scan on a failed pick; O(1) retained evidence per RPC | No fresh complete set means retryable unsent failure | Waiting RPC |
+| Peer diagnostic | At most 8 peer causes plus omitted count; existing individual diagnostics retained | Truncation never authorizes terminal classification | Failing call |

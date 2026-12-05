@@ -11,39 +11,31 @@ import (
 
 type observedTLSFailure struct{ kind Kind }
 
-// HandshakeEvidence belongs to one credentials option, not a global cache.
-// Only a fresh attempt during an unsent call may supply certificate evidence;
-// a channel's cached diagnostic is not a new peer rejection. Each established
-// connection owns its own late-alert fact.
-type HandshakeEvidence struct {
-	latest atomic.Pointer[observedTLSFailure]
-}
+// HandshakeEvidence reads the established connection's TLS cause. Initial
+// attempts are observed at the SubConn/Picker boundary, including TCP failures
+// which never enter a TLS callback. No channel-wide last TLS cause is used.
+type HandshakeEvidence struct{}
 
 // ObserveCredentials preserves typed TLS failures before gRPC converts a
 // handshake/preface error into an opaque Unavailable status message.
 func ObserveCredentials(inner credentials.TransportCredentials) (credentials.TransportCredentials, *HandshakeEvidence) {
-	evidence := &HandshakeEvidence{}
-	return &observedCredentials{TransportCredentials: inner, evidence: evidence}, evidence
+	return &observedCredentials{TransportCredentials: inner}, &HandshakeEvidence{}
 }
 
 type observedCredentials struct {
 	credentials.TransportCredentials
-	evidence *HandshakeEvidence
 }
 
 func (c *observedCredentials) Clone() credentials.TransportCredentials {
-	return &observedCredentials{TransportCredentials: c.TransportCredentials.Clone(), evidence: c.evidence}
+	return &observedCredentials{TransportCredentials: c.TransportCredentials.Clone()}
 }
 func (c *observedCredentials) ClientHandshake(ctx context.Context, authority string, raw net.Conn) (net.Conn, credentials.AuthInfo, error) {
 	conn, info, err := c.TransportCredentials.ClientHandshake(ctx, authority, raw)
 	if err != nil {
-		kind, _ := ErrorKind(err)
-		c.evidence.latest.Store(&observedTLSFailure{kind: kind})
 		return conn, info, err
 	}
-	c.evidence.latest.Store(nil)
 	local := &connectionTLSInfo{AuthInfo: info}
-	return &observedTLSConn{Conn: conn, info: local, handshake: c.evidence}, local, nil
+	return &observedTLSConn{Conn: conn, info: local}, local, nil
 }
 
 type connectionTLSInfo struct {
@@ -62,8 +54,7 @@ func (info *connectionTLSInfo) GetCommonAuthInfo() credentials.CommonAuthInfo {
 
 type observedTLSConn struct {
 	net.Conn
-	info      *connectionTLSInfo
-	handshake *HandshakeEvidence
+	info *connectionTLSInfo
 }
 
 func (conn *observedTLSConn) Read(p []byte) (int, error) {
@@ -72,7 +63,6 @@ func (conn *observedTLSConn) Read(p []byte) (int, error) {
 		kind, _ := ErrorKind(err)
 		fact := &observedTLSFailure{kind: kind}
 		conn.info.late.Store(fact)
-		conn.handshake.latest.Store(fact)
 	}
 	return n, err
 }
@@ -80,21 +70,19 @@ func (conn *observedTLSConn) Read(p []byte) (int, error) {
 // UnaryInterceptor only attaches a typed TLS fact. Classification still
 // happens solely in Lookup; established calls use their own connection.
 func (e *HandshakeEvidence) UnaryInterceptor(ctx context.Context, method string, req, reply any, conn *grpc.ClientConn, invoke grpc.UnaryInvoker, opts ...grpc.CallOption) error {
-	before := e.latest.Load()
 	err := invoke(ctx, method, req, reply, conn, opts...)
-	return e.record(ctx, err, before)
+	return e.record(ctx, err)
 }
 
 func (e *HandshakeEvidence) StreamInterceptor(ctx context.Context, desc *grpc.StreamDesc, conn *grpc.ClientConn, method string, streamer grpc.Streamer, opts ...grpc.CallOption) (grpc.ClientStream, error) {
-	before := e.latest.Load()
 	stream, err := streamer(ctx, desc, conn, method, opts...)
 	if err != nil {
-		return nil, e.record(ctx, err, before)
+		return nil, e.record(ctx, err)
 	}
-	return &observedStream{ClientStream: stream, record: func(err error) error { return e.record(ctx, err, before) }}, nil
+	return &observedStream{ClientStream: stream, record: func(err error) error { return e.record(ctx, err) }}, nil
 }
 
-func (e *HandshakeEvidence) record(ctx context.Context, err error, before *observedTLSFailure) error {
+func (e *HandshakeEvidence) record(ctx context.Context, err error) error {
 	if err == nil {
 		return nil
 	}
@@ -103,10 +91,7 @@ func (e *HandshakeEvidence) record(ctx context.Context, err error, before *obser
 		return err
 	}
 	phase := Unsent
-	fact := e.latest.Load()
-	if fact == before {
-		fact = nil
-	}
+	var fact *observedTLSFailure
 	if rpc.writeStarted.Load() {
 		phase = PossiblyAdmitted
 		fact = nil

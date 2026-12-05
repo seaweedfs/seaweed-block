@@ -136,6 +136,9 @@ func TestOwnedClientTransportsKeepAdmissionEvidence(t *testing.T) {
 					case "RoundTrip", "Post", "PostForm":
 						fail("client shortcut bypasses evidence")
 					case "Get", "Head":
+						if pkg == "google.golang.org/grpc/balancer" && s.path == "core/rpc/answer/peers.go" {
+							return true
+						} // registry lookup, not HTTP
 						if len(call.Args) == 1 {
 							header, ok := selector.X.(*ast.SelectorExpr)
 							if !ok || header.Sel.Name != "Header" {
