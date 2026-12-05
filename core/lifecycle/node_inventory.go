@@ -352,8 +352,8 @@ func copyStringMap(in map[string]string) map[string]string {
 	return out
 }
 
-// ImportNodes replays one startup node step. All changed files are synced
-// separately; their directory is synced once before any snapshot is published.
+// ImportNodes replays one startup node step. All changed data is durable before
+// rename; one directory barrier precedes publication of the changed snapshots.
 func (s *NodeInventoryStore) ImportNodes(nodes []NodeRegistration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

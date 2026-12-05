@@ -137,7 +137,8 @@ func TestRecordEqualityRecoveryChild(t *testing.T) {
 		return
 	}
 	files := 0
-	durableRecordHooksForTest.Store(&durableRecordHooks{fileSync: func(f *os.File) error {
+	useSyncfs := false // exercise the per-file fallback's partial-rename failures
+	durableRecordHooksForTest.Store(&durableRecordHooks{batchSyncfs: &useSyncfs, fileSync: func(f *os.File) error {
 		files++
 		if mode == "batch-second-file" && files == 2 {
 			return fault

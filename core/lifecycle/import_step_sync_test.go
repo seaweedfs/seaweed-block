@@ -113,7 +113,10 @@ func TestImportStepSyncChild(t *testing.T) {
 	old := snapshot()
 	var events []string
 	fault := errors.New("injected import sync failure")
+	// Qualify the portable per-file fallback independently of the syncfs path.
+	useSyncfs := false
 	durableRecordHooksForTest.Store(&durableRecordHooks{
+		batchSyncfs: &useSyncfs,
 		fileSync: func(file *os.File) error {
 			events = append(events, "file")
 			if failure == "file" || failure == "second-file" && len(events) == 2 {

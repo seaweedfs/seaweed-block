@@ -48,9 +48,11 @@ func recoveryRequired(writeErr error) error {
 // Hooks are installed only in isolated subprocess tests. Production uses
 // the real filesystem operations; one helper owns all publication seams.
 type durableRecordHooks struct {
-	crash    func(string)
-	fileSync func(*os.File) error
-	dirSync  func(string) error
+	crash       func(string)
+	fileSync    func(*os.File) error
+	dirSync     func(string) error
+	batchSyncfs *bool
+	fsSync      func(*os.File) error
 }
 
 var durableRecordHooksForTest atomic.Pointer[durableRecordHooks]
@@ -72,11 +74,20 @@ type recordWrite struct {
 	raw  []byte
 }
 
-// A startup import publishes only after every changed file and the shared
-// directory barrier complete. A failed step can leave complete old/new names.
+// A startup import makes all changed data durable before rename, then shares
+// a directory barrier before publication. A failed step leaves complete old/new
+// names. Linux >= 5.8 uses one syncfs for staged temps; other systems sync each.
 func writeRecordBatchDurably(dir string, records []recordWrite) error {
 	if len(records) == 0 {
 		return nil
+	}
+	useSyncfs := recordBatchSyncfsSupported
+	hooks := durableRecordHooksForTest.Load()
+	if hooks != nil && hooks.batchSyncfs != nil {
+		useSyncfs = *hooks.batchSyncfs
+	}
+	if useSyncfs {
+		return writeRecordBatchWithSyncfs(dir, records)
 	}
 	for _, record := range records {
 		if err := writeRecordBeforeDirectorySync(dir, record.name, record.raw); err != nil {
@@ -89,38 +100,119 @@ func writeRecordBatchDurably(dir string, records []recordWrite) error {
 	return nil
 }
 
-func writeRecordBeforeDirectorySync(dir, name string, raw []byte) error {
-	f, err := os.CreateTemp(dir, name+".*.tmp")
+// ImportDurabilityMode reports the startup-selected batch persistence path.
+// Single-record mutations always retain their file and directory fsyncs.
+func ImportDurabilityMode() string {
+	if recordBatchSyncfsSupported {
+		return "syncfs (Linux >= 5.8)"
+	}
+	return "per-file fsync (syncfs writeback error reporting unavailable)"
+}
+
+func writeRecordBatchWithSyncfs(dir string, records []recordWrite) error {
+	// Opening before any write samples the filesystem's writeback errseq.
+	fd, err := os.Open(dir)
 	if err != nil {
-		return fmt.Errorf("lifecycle: temp record %s: %w", name, err)
+		return &RecordPersistenceError{Store: dir, Record: "<import-step>", Err: err}
 	}
-	defer os.Remove(f.Name())
-	if _, err := f.Write(raw); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("lifecycle: write record %s: %w", name, err)
-	}
+	defer fd.Close()
 	hooks := durableRecordHooksForTest.Load()
-	fileSync := f.Sync
-	if hooks != nil && hooks.fileSync != nil {
-		fileSync = func() error { return hooks.fileSync(f) }
+	if hooks != nil && hooks.crash != nil {
+		hooks.crash("batch-open")
 	}
-	if err := fileSync(); err != nil {
-		_ = f.Close()
-		return fmt.Errorf("lifecycle: sync record %s: %w", name, err)
+	temps := make([]string, 0, len(records))
+	defer func() {
+		for _, temp := range temps {
+			_ = os.Remove(temp)
+		}
+	}()
+	for _, record := range records {
+		temp, err := writeRecordTemp(dir, record.name, record.raw, false)
+		if err != nil {
+			return &RecordPersistenceError{Store: dir, Record: record.name, Err: err}
+		}
+		temps = append(temps, temp)
 	}
-	if err := f.Close(); err != nil {
-		return fmt.Errorf("lifecycle: close record %s: %w", name, err)
+	fsSync := syncRecordFilesystem
+	if hooks != nil && hooks.fsSync != nil {
+		fsSync = hooks.fsSync
 	}
+	// Never retry a failed syncfs: it consumes the writeback error. The caller
+	// poisons the store; recovery creates fresh temps for any subsequent import.
+	if hooks != nil && hooks.crash != nil {
+		hooks.crash("before-syncfs")
+	}
+	if err := fsSync(fd); err != nil {
+		return &RecordPersistenceError{Store: dir, Record: "<import-step>", Err: fmt.Errorf("lifecycle: sync record filesystem: %w", err)}
+	}
+	if hooks != nil && hooks.crash != nil {
+		hooks.crash("after-syncfs")
+	}
+	for i, record := range records {
+		if hooks != nil && hooks.crash != nil {
+			hooks.crash("before-rename")
+		}
+		if err := os.Rename(temps[i], filepath.Join(dir, record.name)); err != nil {
+			return &RecordPersistenceError{Store: dir, Record: record.name, Err: err}
+		}
+		if hooks != nil && hooks.crash != nil {
+			hooks.crash("after-rename")
+		}
+	}
+	if err := syncRecordDirectory(dir); err != nil {
+		return &RecordPersistenceError{Store: dir, Record: "<import-step>", Err: err}
+	}
+	return nil
+}
+
+func writeRecordBeforeDirectorySync(dir, name string, raw []byte) error {
+	temp, err := writeRecordTemp(dir, name, raw, true)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(temp)
+	hooks := durableRecordHooksForTest.Load()
 	if hooks != nil && hooks.crash != nil {
 		hooks.crash("before-rename")
 	}
-	if err := os.Rename(f.Name(), filepath.Join(dir, name)); err != nil {
+	if err := os.Rename(temp, filepath.Join(dir, name)); err != nil {
 		return fmt.Errorf("lifecycle: rename record %s: %w", name, err)
 	}
 	if hooks != nil && hooks.crash != nil {
 		hooks.crash("after-rename")
 	}
 	return nil
+}
+
+func writeRecordTemp(dir, name string, raw []byte, syncFile bool) (temp string, resultErr error) {
+	f, err := os.CreateTemp(dir, name+".*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("lifecycle: temp record %s: %w", name, err)
+	}
+	defer func() {
+		if resultErr != nil {
+			_ = os.Remove(f.Name())
+		}
+	}()
+	if _, err := f.Write(raw); err != nil {
+		_ = f.Close()
+		return "", fmt.Errorf("lifecycle: write record %s: %w", name, err)
+	}
+	hooks := durableRecordHooksForTest.Load()
+	fileSync := f.Sync
+	if hooks != nil && hooks.fileSync != nil {
+		fileSync = func() error { return hooks.fileSync(f) }
+	}
+	if syncFile {
+		if err := fileSync(); err != nil {
+			_ = f.Close()
+			return "", fmt.Errorf("lifecycle: sync record %s: %w", name, err)
+		}
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("lifecycle: close record %s: %w", name, err)
+	}
+	return f.Name(), nil
 }
 
 func syncRecordDirectory(dir string) error {
