@@ -68,6 +68,7 @@ type NodeRegistration struct {
 type NodeInventoryStore struct {
 	mu        sync.Mutex
 	dir       string
+	writeErr  error // failed persistence requires reopen before another mutation
 	records   map[string]NodeRegistration
 	published sync.Map     // committed NodeRegistration values; holder host checks never take mu (INV-WS-RENEW-NONBLOCKING-001)
 	failWrite func() error // tests: a non-nil error fails the next record write or removal
@@ -112,6 +113,11 @@ func OpenNodeInventoryStore(dir string) (*NodeInventoryStore, error) {
 	if err := s.load(); err != nil {
 		return nil, err
 	}
+	// Loaded names may come from a failed rename/barrier attempt. Establish
+	// their durability before exposing them or taking an equality shortcut.
+	if err := syncRecordDirectory(dir); err != nil {
+		return nil, fmt.Errorf("lifecycle: recover record directory: %w", err)
+	}
 	for id, rec := range s.records {
 		s.published.Store(id, copyNodeRegistration(rec))
 	}
@@ -147,11 +153,15 @@ func (s *NodeInventoryStore) RegisterNode(reg NodeRegistration) (NodeRegistratio
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return NodeRegistration{}, err
+	}
 	reg, changed := s.registrationLocked(reg)
 	if !changed {
 		return copyNodeRegistration(reg), nil
 	}
 	if err := s.putLocked(reg); err != nil {
+		s.writeErr = err
 		return NodeRegistration{}, err
 	}
 	s.records[reg.ServerID] = reg
@@ -167,6 +177,9 @@ func (s *NodeInventoryStore) RemoveNode(serverID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return err
+	}
 	if s.failWrite != nil {
 		if err := s.failWrite(); err != nil {
 			return fmt.Errorf("lifecycle: remove node %s: %w", serverID, err)
@@ -335,6 +348,9 @@ func copyStringMap(in map[string]string) map[string]string {
 func (s *NodeInventoryStore) ImportNodes(nodes []NodeRegistration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return err
+	}
 	changed := make(map[string]NodeRegistration)
 	seen := make(map[string]bool)
 	order := make([]string, 0, len(nodes))
@@ -370,6 +386,7 @@ func (s *NodeInventoryStore) ImportNodes(nodes []NodeRegistration) error {
 		writes = append(writes, recordWrite{name: id + ".json", raw: raw})
 	}
 	if err := writeRecordBatchDurably(s.dir, writes); err != nil {
+		s.writeErr = err
 		return err
 	}
 	for _, id := range order {

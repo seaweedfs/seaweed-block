@@ -66,6 +66,7 @@ func TestImportStepSyncChild(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			store = s
 			return s.ListNodes()
 		}
 	} else {
@@ -102,6 +103,7 @@ func TestImportStepSyncChild(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			store = s
 			return s.ListPlacements()
 		}
 	}
@@ -151,8 +153,12 @@ func TestImportStepSyncChild(t *testing.T) {
 		if !reflect.DeepEqual(snapshot(), old) {
 			t.Fatal("failed step changed the published snapshot")
 		}
-		// Retry must reconcile any complete names left by the failed step.
+		// A failed step requires recovery before any further mutations.
 		durableRecordHooksForTest.Store(nil)
+		if err := apply(true); !errors.Is(err, ErrLifecycleRecoveryRequired) {
+			t.Fatalf("mutation after failed persistence: %v", err)
+		}
+		reopen()
 		if err := apply(true); err != nil {
 			t.Fatal(err)
 		}

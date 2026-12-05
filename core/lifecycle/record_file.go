@@ -1,11 +1,23 @@
 package lifecycle
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sync/atomic"
 )
+
+// ErrLifecycleRecoveryRequired means a failed persistence operation may have
+// changed disk. Reopen the store before making further mutations.
+var ErrLifecycleRecoveryRequired = errors.New("lifecycle: store recovery required")
+
+func recoveryRequired(writeErr error) error {
+	if writeErr == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %v", ErrLifecycleRecoveryRequired, writeErr)
+}
 
 // Hooks are installed only in isolated subprocess tests. Production uses
 // the real filesystem operations; one helper owns all publication seams.

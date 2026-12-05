@@ -39,6 +39,7 @@ type PlacementIntent struct {
 type PlacementIntentStore struct {
 	mu        sync.Mutex
 	dir       string
+	writeErr  error // failed persistence requires reopen before another mutation
 	records   map[string]PlacementIntent
 	published sync.Map // committed immutable PlacementIntent values; renewal never takes mu
 }
@@ -73,6 +74,11 @@ func OpenPlacementIntentStore(dir string) (*PlacementIntentStore, error) {
 	if err := s.load(); err != nil {
 		return nil, err
 	}
+	// Loaded names may come from a failed rename/barrier attempt. Establish
+	// their durability before exposing them or taking an equality shortcut.
+	if err := syncRecordDirectory(dir); err != nil {
+		return nil, fmt.Errorf("lifecycle: recover record directory: %w", err)
+	}
 	for volume, rec := range s.records {
 		s.published.Store(volume, copyPlacementIntent(rec))
 	}
@@ -88,11 +94,15 @@ func (s *PlacementIntentStore) ApplyPlan(plan PlacementPlan) (PlacementIntent, e
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return PlacementIntent{}, err
+	}
 	// Equal input already has a durable record; preserve it on restart.
 	if old, ok := s.records[intent.VolumeID]; ok && old.DesiredRF == intent.DesiredRF && slices.Equal(old.Slots, intent.Slots) {
 		return copyPlacementIntent(old), nil
 	}
 	if err := s.putLocked(intent); err != nil {
+		s.writeErr = err
 		return PlacementIntent{}, err
 	}
 	s.records[intent.VolumeID] = intent
@@ -108,6 +118,9 @@ func (s *PlacementIntentStore) DeletePlacement(volumeID string) error {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return err
+	}
 	if err := os.Remove(s.path(volumeID)); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("lifecycle: remove placement intent %s: %w", volumeID, err)
 	}
@@ -254,6 +267,9 @@ func copyPlacementIntent(in PlacementIntent) PlacementIntent {
 func (s *PlacementIntentStore) ImportPlans(plans []PlacementPlan) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := recoveryRequired(s.writeErr); err != nil {
+		return err
+	}
 	changed := make(map[string]PlacementIntent)
 	seen := make(map[string]bool)
 	order := make([]string, 0, len(plans))
@@ -285,6 +301,7 @@ func (s *PlacementIntentStore) ImportPlans(plans []PlacementPlan) error {
 		writes = append(writes, recordWrite{name: id + ".json", raw: raw})
 	}
 	if err := writeRecordBatchDurably(s.dir, writes); err != nil {
+		s.writeErr = err
 		return err
 	}
 	for _, id := range order {
