@@ -68,12 +68,12 @@ lost-range prints the stored lost ranges of the volume's issued forced moves, in
 issue order (all of them, or the one of --request-id). It never prints "no loss"
 for a forced move whose record is missing or fails its checks.
 
-exit: 0 done; 1 refused by the master (nothing moved); 2 refused locally (usage
-or confirmation; nothing sent); 3 outcome unknown: rerun with the SAME
---request-id; 4 the move is issued but its lost range is not proven (or a
-stored range is unreadable); 5 not authorized by blockmaster (no client
-certificate where it requires mutual TLS, or a certificate or role its role
-file does not admit; set SW_BLOCK_TLS_CERT, SW_BLOCK_TLS_KEY, SW_BLOCK_TLS_CA).
+exit: 0 done; 1 definite refusal or caller cancellation/deadline before send;
+2 local usage/confirmation or server argument refusal; 3 outcome unknown:
+rerun with the SAME --request-id; 4 unproven lost-range readout; 5 certificate
+or role rejection; 75 proven unsent remote failure; 78 local credential or
+configuration error. Set SW_BLOCK_TLS_CERT, SW_BLOCK_TLS_KEY and SW_BLOCK_TLS_CA
+for a master that requires mutual TLS.
 `
 
 // workspaceDial is swapped by tests.

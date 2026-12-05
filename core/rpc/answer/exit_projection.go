@@ -22,6 +22,8 @@ type LegacyExit struct {
 }
 
 var legacyExits = []LegacyExit{
+	{Failover, "remote_unavailable", 3, "docs/standalone-deployment.md", "Failover requires reading the current authority line before another move even when its RPC was unsent.", "v1.2"},
+	{ChunkVerify, "outcome_unknown", 1, "docs/standalone-deployment.md", "Incomplete verification must not share exit 3 with a completed scan containing findings; JSON retains the failure class.", "v1.2"},
 	{VolumeCreate, "bad_request", 78, "docs/standalone-deployment.md", "Create documents server refusal as 78; local argument parsing remains 2.", "v1.2"},
 	{VolumeResolve, "bad_request", 78, "docs/standalone-deployment.md", "Resolve documents definite server refusal as 78; local argument parsing remains 2.", "v1.2"},
 	{VolumeCreate, "outcome_unknown", 75, "docs/standalone-deployment.md", "Identical create reuses the recorded layout identity and compatible spec; binding/placement do not overwrite another assignment. Preserve all original settings.", "v1.2"},
@@ -39,6 +41,9 @@ var legacyExits = []LegacyExit{
 func LegacyExits() []LegacyExit { return append([]LegacyExit(nil), legacyExits...) }
 
 func exitClass(kind Kind, policy Policy) string {
+	if kind.Name == "server_domain" && policy.Code == "remote_unavailable" && !policy.Retryable {
+		return "domain_refusal"
+	}
 	if kind.Name == "delete_lease_barrier" || kind.Name == "server_domain" && kind.ServerCode == "not_admitted" && kind.ServerRetryable && kind.Contract == Chunk {
 		return "lease_barrier"
 	}
@@ -62,6 +67,9 @@ func projectExit(kind Kind, policy Policy) int {
 	exit := canonicalExits[class]
 	for _, legacy := range legacyExits {
 		if legacy.Command == kind.Contract && legacy.Class == class {
+			if legacy.Exit == 75 && kind.Name == "server_domain" && !policy.Retryable {
+				continue
+			}
 			return legacy.Exit
 		}
 	}

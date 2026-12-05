@@ -178,7 +178,19 @@ func TestVerifyIncompleteTransportPreservesPartialProgress(t *testing.T) {
 		t.Fatal(err)
 	}
 	const message = "rpc error: code = Unavailable desc = filer stopped; recover the same operation by its replay key or poll its existing handle; do not start another operation"
-	if exit != 3 || answer.Code != "outcome_unknown" || !answer.Retryable || answer.Message != message || !reflect.DeepEqual(answer.Verify, partial) || diag.String() != "sw-block ops chunk verify: outcome_unknown: "+message+" (incomplete)\n" {
+	if exit != 1 || answer.Code != "outcome_unknown" || !answer.Retryable || answer.Message != message || !reflect.DeepEqual(answer.Verify, partial) || diag.String() != "sw-block ops chunk verify: outcome_unknown: "+message+" (incomplete)\n" {
 		t.Fatalf("exit=%d answer=%+v stderr=%q", exit, answer, diag.String())
+	}
+}
+
+func TestVerifyStartCheckLostAnswerNeverLooksLikeFindings(t *testing.T) {
+	useMemChunkStore(t, newMemChunkStore())
+	checkSingleFiler = func(context.Context, chunkstore.Filer) error {
+		return answer.Record(answer.PossiblyAdmitted, status.Error(codes.Unavailable, "census answer lost"))
+	}
+	exit, out, diag := runChunk("verify", "--volume", "verify-00112233", "--chunk-filer", "fake:18888")
+	body := chunkErrorOut(t, out)
+	if exit != 1 || body.Code != "outcome_unknown" {
+		t.Fatalf("exit=%d body=%+v diag=%s", exit, body, diag)
 	}
 }

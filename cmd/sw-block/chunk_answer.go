@@ -14,12 +14,16 @@ import (
 // Translate domain facts and transport evidence; the registry owns the
 // output code, retry decision and exit. Partial verify uses the same path.
 func chunkAnswer(err error) (answer.Policy, string) {
+	return chunkAnswerFor(err, answer.Chunk)
+}
+
+func chunkAnswerFor(err error, contract answer.Contract) (answer.Policy, string) {
 	var domain *chunkstore.CatalogError
 	hasDomain := errors.As(err, &domain)
 	guard := layoutCode(err)
-	_, recordedPolicy := answer.PolicyOf(err, answer.Chunk)
+	_, recordedPolicy := answer.PolicyOf(err, contract)
 	if !hasDomain && guard == "" && recordedPolicy != nil && errors.Is(err, errVerifyStalled) {
-		policy, _ := answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, answer.Guard("deadline_exceeded")))
+		policy, _ := answer.Lookup(answer.Unsent, answer.ForContract(contract, answer.Guard("deadline_exceeded")))
 		return policy, err.Error() + "; " + policy.Cure
 	}
 	if (!hasDomain || domain.Code == chunkstore.CodeRemoteUnavailable) && (guard == "" || errors.Is(err, layout.ErrHolderActive)) {
@@ -34,7 +38,7 @@ func chunkAnswer(err error) (answer.Policy, string) {
 		if errors.As(err, &network) {
 			observed = answer.EnsureEvidence(answer.PossiblyAdmitted, observed)
 		}
-		if policy, check := answer.PolicyOf(observed, answer.Chunk); check == nil {
+		if policy, check := answer.PolicyOf(observed, contract); check == nil {
 			if policy.Code == codeCanceledCLI {
 				return policy, policy.Cure
 			}
@@ -58,9 +62,9 @@ func chunkAnswer(err error) (answer.Policy, string) {
 	case errors.Is(err, errVerifyStalled):
 		kind = answer.Guard("deadline_exceeded")
 	}
-	policy, check := answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, kind))
+	policy, check := answer.Lookup(answer.Unsent, answer.ForContract(contract, kind))
 	if check != nil {
-		policy, _ = answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, answer.Guard("unsupported_error_code")))
+		policy, _ = answer.Lookup(answer.Unsent, answer.ForContract(contract, answer.Guard("unsupported_error_code")))
 		return policy, detail + "; " + check.Error()
 	}
 	if hasDomain || policy.Code == codeCanceledCLI {

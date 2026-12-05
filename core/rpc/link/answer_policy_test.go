@@ -5,9 +5,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -307,5 +310,58 @@ func TestLinkKeepsCertificateFailureInsteadOfOpaqueUnavailable(t *testing.T) {
 	got, check = answer.PolicyOf(err)
 	if check != nil || got.Code != "remote_unavailable" || !got.Retryable {
 		t.Fatalf("stale TLS evidence crossed attempts: policy=%+v check=%v error=%v", got, check, err)
+	}
+}
+
+// The approved no-probe fallback must not turn a restart/drop into a
+// terminal TLS diagnosis. Neither peer accepts an RPC request stream.
+func TestPlaintextPrefaceFailureKeepsUnsentRetryAndTLSHint(t *testing.T) {
+	for _, secure := range []bool{false, true} {
+		t.Run(fmt.Sprint(secure), func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if secure {
+				ca := authtest.NewCA(t, "plaintext-test")
+				dir := t.TempDir()
+				cert, key := ca.Issue(t, "master", time.Now().Add(time.Hour)).WriteFiles(t, dir, "server")
+				option, err := link.ServerCredentials(link.TLSFiles{Cert: cert, Key: key, CA: ca.WriteCA(t, dir)})
+				if err != nil {
+					t.Fatal(err)
+				}
+				server := link.NewServer(link.ServerConfig{}, option)
+				grpc_health_v1.RegisterHealthServer(server, health.NewServer())
+				go server.Serve(listener)
+				t.Cleanup(server.Stop)
+			} else {
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					for {
+						conn, err := listener.Accept()
+						if err != nil {
+							return
+						}
+						conn.SetDeadline(time.Now().Add(5 * time.Second))
+						io.ReadFull(conn, make([]byte, 24)) // HTTP/2 connection preface, not an RPC
+						conn.Close()
+					}
+				}()
+				t.Cleanup(func() { listener.Close(); <-done })
+			}
+			conn, err := link.Dial(listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			_, err = grpc_health_v1.NewHealthClient(conn).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
+			policy, check := answer.PolicyOf(err, answer.Workspace)
+			if err == nil || check != nil || policy.Code != "remote_unavailable" || policy.Exit != 75 || !policy.Retryable || policy.Retry != answer.Resend || !strings.Contains(policy.Cure, "plaintext") || !strings.Contains(policy.Cure, "TLS") {
+				t.Fatalf("TLS=%t policy=%+v check=%v error=%v", secure, policy, check, err)
+			}
+		})
 	}
 }

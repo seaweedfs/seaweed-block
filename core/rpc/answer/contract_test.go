@@ -29,9 +29,9 @@ func TestCommandFamilyTransportGrid(t *testing.T) {
 			contract         answer.Contract
 			unsent, possible int
 		}{
-			{answer.Chunk, 75, 3}, {answer.Workspace, 75, 3},
+			{answer.Chunk, 75, 3}, {answer.ChunkVerify, 75, 1}, {answer.Workspace, 75, 3},
 			{answer.VolumeCreate, 75, 75}, {answer.VolumeResolve, 75, 75},
-			{answer.Cluster, 75, 3}, {answer.Restore, 75, 3}, {answer.Failover, 75, 3},
+			{answer.Cluster, 75, 3}, {answer.Restore, 75, 3}, {answer.Failover, 3, 3},
 			{answer.VolumeJob, 75, 3}, {answer.VolumeStop, 75, 3}, {answer.VolumePlacement, 75, 3}, {answer.Shell, 75, 3}, {answer.Ops, 75, 3},
 		} {
 			t.Run(string(family.contract)+"/"+row.name, func(t *testing.T) {

@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore"
 	"github.com/seaweedfs/seaweed-block/core/frontend/chunkstore/layout"
 	"github.com/seaweedfs/seaweed-block/core/ops"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 )
 
 // chunkVerify: sw-block ops chunk verify --master master:9180 --volume v --chunk-filer host:port
@@ -21,8 +22,9 @@ import (
 // (the current image and every snapshot), their segments and chunks
 // (chunkstore.VerifyLayout). --orphans also reports the volume's own names
 // that no reachable root names (it never deletes them). Exit 0: clean; 3:
-// the pass completed with findings; 1: it could not complete (the partial
-// result is printed with the reason); 2: usage.
+// the pass completed with findings. Incomplete failures retain their typed
+// class and partial result: unknown/operational 1, arguments 2, integrity 4,
+// auth 5, unsent/retryable remote 75, local configuration 78; never findings 3.
 func chunkVerify(args []string, stdout, stderr io.Writer) int {
 	fs := chunkFlagSet("verify", stderr)
 	var (
@@ -290,7 +292,7 @@ func verifyIncomplete(res layout.VerifyResult, err error, stdout, stderr io.Writ
 		chunkErrBody
 		Verify layout.VerifyResult `json:"verify"`
 	}{Verify: res}
-	policy, detail := chunkAnswer(err)
+	policy, detail := chunkAnswerFor(err, answer.ChunkVerify)
 	body.Code, body.Message, body.Retryable = policy.Code, detail, policy.Retryable
 	fmt.Fprintf(stderr, "sw-block ops chunk verify: %s: %s (incomplete)\n", body.Code, body.Message)
 	chunkResult("verify", body, nil, stdout, stderr)

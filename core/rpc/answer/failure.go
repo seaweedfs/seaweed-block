@@ -110,7 +110,7 @@ func RecordContext(ctx context.Context, phase Phase, err error) error {
 		return nil
 	}
 	kind, _ := ErrorKind(err)
-	if cause := context.Cause(ctx); cause != nil && (kind == Connection || kind == Timeout || kind == Canceled) {
+	if cause := context.Cause(ctx); cause != nil && (kind == Connection || kind == PlaintextConnection || kind == Timeout || kind == Canceled) {
 		kind = Canceled
 		if ctx.Err() == context.DeadlineExceeded {
 			kind = CallerDeadline

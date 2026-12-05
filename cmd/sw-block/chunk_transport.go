@@ -30,7 +30,7 @@ func chunkTransportFailure(err error) bool {
 		return false
 	}
 	kind, listed := answer.ErrorKind(err)
-	return listed && (kind == answer.Connection || kind == answer.DNS || kind == answer.Timeout)
+	return listed && (kind == answer.Connection || kind == answer.PlaintextConnection || kind == answer.DNS || kind == answer.Timeout)
 
 }
 

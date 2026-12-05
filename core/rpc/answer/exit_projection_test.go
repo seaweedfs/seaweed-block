@@ -41,10 +41,16 @@ func TestCanonicalExitProjectionGrid(t *testing.T) {
 		{"caller-deadline", answer.RecordContext(ctx, answer.Unsent, ctx.Err()), answer.Unsent, 1},
 		{"readout-unproven", status.Error(codes.DataLoss, "unproven"), answer.PossiblyAdmitted, 4},
 	} {
-		for _, contract := range []answer.Contract{"", answer.Chunk, answer.Workspace, answer.VolumeCreate, answer.VolumeResolve, answer.Cluster, answer.Restore, answer.Failover, answer.VolumeJob, answer.VolumeStop, answer.VolumePlacement, answer.Shell, answer.Ops} {
+		for _, contract := range []answer.Contract{"", answer.Chunk, answer.ChunkVerify, answer.Workspace, answer.VolumeCreate, answer.VolumeResolve, answer.Cluster, answer.Restore, answer.Failover, answer.VolumeJob, answer.VolumeStop, answer.VolumePlacement, answer.Shell, answer.Ops} {
 			t.Run(string(contract)+"/"+row.name, func(t *testing.T) {
 				got, check := answer.PolicyOf(answer.Record(row.phase, row.err), contract)
 				want := row.exit
+				if contract == answer.ChunkVerify && row.name == "unknown" {
+					want = 1
+				}
+				if contract == answer.Failover && row.name == "unsent" {
+					want = 3
+				}
 				if (contract == answer.VolumeCreate || contract == answer.VolumeResolve) && row.name == "unknown" {
 					want = 75
 				}
@@ -69,6 +75,8 @@ func TestEveryLegacyExitHasADocumentedGridRow(t *testing.T) {
 		phase    answer.Phase
 		exit     int
 	}{
+		{answer.Failover, answer.Record(answer.Unsent, refusedDial(t)), answer.Unsent, 3},
+		{answer.ChunkVerify, resetConnection(t), answer.PossiblyAdmitted, 1},
 		{answer.VolumeCreate, status.Error(codes.InvalidArgument, "server refused"), answer.PossiblyAdmitted, 78},
 		{answer.VolumeResolve, status.Error(codes.InvalidArgument, "server refused"), answer.PossiblyAdmitted, 78},
 		{answer.VolumeCreate, resetConnection(t), answer.PossiblyAdmitted, 75},
@@ -100,5 +108,31 @@ func TestEveryLegacyExitHasADocumentedGridRow(t *testing.T) {
 	}
 	if _, err := answer.PolicyOf(answer.Record(answer.Unsent, errors.New("unlisted")), answer.Ops); err == nil {
 		t.Fatal("projection invented an unlisted policy")
+	}
+}
+
+func TestTypedRemoteUnavailableRespectsRetryable(t *testing.T) {
+	for _, phase := range []answer.Phase{answer.Unsent, answer.PossiblyAdmitted} {
+		for _, retryable := range []bool{false, true} {
+			p, err := answer.Lookup(phase, answer.ForContract(answer.Chunk, answer.Domain("remote_unavailable", retryable, "definite server answer")))
+			want := 1
+			if retryable {
+				want = 75
+			}
+			if err != nil || p.Exit != want || p.Retryable != retryable {
+				t.Fatalf("phase=%s retryable=%t policy=%+v error=%v", phase, retryable, p, err)
+			}
+		}
+	}
+}
+
+func TestNonRetryableServerAnswerNeverInvitesTemporaryRetry(t *testing.T) {
+	for _, contract := range []answer.Contract{answer.Chunk, answer.ChunkVerify, answer.Workspace, answer.VolumeCreate, answer.VolumeResolve, answer.Cluster, answer.Restore, answer.Failover, answer.VolumeJob, answer.VolumeStop, answer.VolumePlacement, answer.Shell, answer.Ops} {
+		for _, code := range []string{"remote_unavailable", "outcome_unknown", "not_admitted"} {
+			p, err := answer.Lookup(answer.PossiblyAdmitted, answer.ForContract(contract, answer.Domain(code, false, "server refuses retry")))
+			if err != nil || p.Retryable || p.Exit == 75 {
+				t.Errorf("contract=%s code=%s policy=%+v error=%v", contract, code, p, err)
+			}
+		}
 	}
 }

@@ -33,6 +33,7 @@ type peerPool struct {
 	mu         sync.Mutex
 	generation uint64
 	ambiguous  bool
+	plaintext  bool
 	peers      map[string]*peerAttempt
 }
 type dialObservation struct {
@@ -51,7 +52,11 @@ func (b evidenceBuilder) ParseConfig(raw json.RawMessage) (serviceconfig.LoadBal
 	return nil, nil
 }
 func (b evidenceBuilder) Build(cc balancer.ClientConn, opts balancer.BuildOptions) balancer.Balancer {
-	pool := &peerPool{peers: map[string]*peerAttempt{}}
+	creds := opts.DialCreds
+	if creds == nil && opts.CredsBundle != nil {
+		creds = opts.CredsBundle.TransportCredentials()
+	}
+	pool := &peerPool{peers: map[string]*peerAttempt{}, plaintext: creds != nil && creds.Info().SecurityProtocol == "insecure"}
 	delegate := b.inner.Build(&evidenceClientConn{ClientConn: cc, pool: pool}, opts)
 	return &evidenceBalancer{Balancer: delegate, pool: pool}
 }
@@ -247,6 +252,9 @@ func (pool *peerPool) observe(started, generation uint64) *dialObservation {
 	}
 	if localKind.Name != "" {
 		kind = localKind
+	}
+	if kind == Connection && pool.plaintext {
+		kind = PlaintextConnection
 	}
 	return &dialObservation{kind: kind, cause: errors.New(strings.Join(descriptions, "; "))}
 }

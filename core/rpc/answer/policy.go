@@ -22,6 +22,7 @@ type Contract string
 
 const (
 	Chunk           Contract = "chunk"
+	ChunkVerify     Contract = "chunk_verify"
 	Workspace       Contract = "workspace"
 	VolumeCreate    Contract = "volume_create"
 	VolumeResolve   Contract = "volume_resolve"
@@ -53,16 +54,17 @@ func (kind Kind) String() string {
 func ForContract(contract Contract, kind Kind) Kind { kind.Contract = contract; return kind }
 
 var (
-	Connection     = Kind{Name: "connection"}
-	Certificate    = Kind{Name: "certificate"}
-	Trust          = Kind{Name: "trust"}
-	Name           = Kind{Name: "name"}
-	DNS            = Kind{Name: "dns"}
-	Timeout        = Kind{Name: "timeout"}
-	Canceled       = Kind{Name: "canceled"}
-	Credential     = Kind{Name: "local_credential"}
-	Configuration  = Kind{Name: "local_configuration"}
-	CallerDeadline = Kind{Name: "caller_deadline"}
+	Connection          = Kind{Name: "connection"}
+	PlaintextConnection = Kind{Name: "plaintext_connection"}
+	Certificate         = Kind{Name: "certificate"}
+	Trust               = Kind{Name: "trust"}
+	Name                = Kind{Name: "name"}
+	DNS                 = Kind{Name: "dns"}
+	Timeout             = Kind{Name: "timeout"}
+	Canceled            = Kind{Name: "canceled"}
+	Credential          = Kind{Name: "local_credential"}
+	Configuration       = Kind{Name: "local_configuration"}
+	CallerDeadline      = Kind{Name: "caller_deadline"}
 )
 
 // RetryRule describes recovery of this operation, never a new operation.
@@ -113,6 +115,8 @@ func buildRegistry() map[key]Policy {
 		{Unsent, Canceled}:                 {"canceled", false, Never, "operation interrupted by its caller", 0},
 		{PossiblyAdmitted, Canceled}:       {"outcome_unknown", true, Recover, "recover the same operation by its replay key or poll its existing handle; do not start another operation", 0},
 	}
+	base[key{Unsent, PlaintextConnection}] = base[key{Unsent, Connection}]
+	base[key{PossiblyAdmitted, PlaintextConnection}] = base[key{PossiblyAdmitted, Connection}]
 	for _, row := range []struct {
 		code   codes.Code
 		policy Policy
@@ -136,7 +140,7 @@ func buildRegistry() map[key]Policy {
 		}
 	}
 	addDomainCells(base)
-	for _, contract := range []Contract{Chunk, Workspace, VolumeCreate, VolumeResolve, Cluster, Restore, Failover, VolumeJob, VolumeStop, VolumePlacement, Shell, Ops} {
+	for _, contract := range []Contract{Chunk, ChunkVerify, Workspace, VolumeCreate, VolumeResolve, Cluster, Restore, Failover, VolumeJob, VolumeStop, VolumePlacement, Shell, Ops} {
 		for cell, policy := range base {
 			if cell.kind.Contract != "" {
 				continue
@@ -194,6 +198,9 @@ func Lookup(phase Phase, kind Kind) (Policy, error) {
 		policy.Cure = "recover this read-only inspection by polling the same record; this inspection does not mutate the volume"
 	}
 
+	if kind.Name == PlaintextConnection.Name && phase == Unsent {
+		policy.Cure += "; this client is configured for plaintext: check whether the endpoint requires a TLS-capable client (for blockmaster, configure SW_BLOCK_TLS_CERT, SW_BLOCK_TLS_KEY and SW_BLOCK_TLS_CA); a closed preface alone does not prove a TLS requirement"
+	}
 	policy.Exit = projectExit(kind, policy)
 	return policy, nil
 }

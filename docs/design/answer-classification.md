@@ -22,8 +22,8 @@ The registry is in `core/rpc/answer`. Classification precedes one global
 class-to-exit projection. A short explicit legacy list preserves documented
 v1.1.x exceptions; every row has a source, reason, test and v1.2 removal
 boundary. An undocumented exit is canonicalized.
-The common chunk contract is shown below. Twelve existing wire contracts
-(chunk, workspace, create, resolve, cluster, restore, failover, whole-job
+The common chunk contract is shown below. Thirteen wire contracts
+(chunk, incomplete verify, workspace, create, resolve, cluster, restore, failover, whole-job
 volume operations, stop, placement, shell and ops) remain explicit cells
 in that same registry. The legacy exit never changes class or authorizes unsafe retry.
 
@@ -74,7 +74,7 @@ kernel refusals and caller-owned deadline provenance. Workspace rendering,
 chunk catalog and partial verify errors, restore, volume create/resolve,
 cluster finalize/retire and failover use the shared policy. HTTP boundaries
 retain phase evidence, including snapshot polls and whole-job volume reads.
-A twelve-contract grid checks produced TCP refusal/reset, DNS and timeout
+A thirteen-contract grid checks produced TCP refusal/reset, DNS and timeout
 errors in both phases, with an unlisted-row negative for each contract.
 
 The transport semantics correction is `Unavailable` after a
@@ -113,7 +113,7 @@ and presentation do not change server admission, cleanup or authority guards.
 | RPC evidence | O(1) state per in-flight RPC and per TLS connection, plus O(P) peer-attempt state per channel | Missing provenance cannot prove unsent or certificate rejection | Calling RPC client |
 | Local credential validation | O(config bytes) parsing; runs before dialing, independent of stored S/C/N/V/H/T | Invalid or expired material is terminal with local provenance | Client constructor |
 | Error presentation | O(diagnostic bytes), with existing caller response limits | Unlisted code fails closed; diagnostic text never authorizes retry | Calling command |
-| Command-family policy grid | Twelve compatibility projections, two admission phases, produced failure controls | Linux/race qualification pending; source census does not prove alias/reflection coverage | CLI adapters |
+| Command-family policy grid | Thirteen compatibility projections, two admission phases, produced failure controls | Linux/race qualification pending; source census does not prove alias/reflection coverage | CLI adapters |
 
 ## Exit compatibility
 
@@ -124,7 +124,7 @@ server argument refusals remain distinct from credential validation.
 `LegacyExits()` is the complete exception inventory. The documented
 `ops volume create` and read-only `ops volume resolve` exceptions retain
 75 for UNKNOWN and 78 for definite refusal. Cluster finalize/retire typed
-precondition refusal retains 2. Every exception is removed in v1.2.
+precondition refusal retains 2. Incomplete verify UNKNOWN retains 1 (3 means completed findings); failover unsent remote failure retains 3 with read-before-another-move recovery. Every exception is removed in v1.2. Typed non-retryable remote-unavailable answers are definite refusals, never exit 75.
 
 The create exception is safe only for identical name, geometry and placement:
 `FileStore.CreateVolume` returns the existing compatible record and layout
@@ -160,3 +160,18 @@ causes. Unsupported custom policies lack this proof and remain conservative.
 | Peer attempt tracking | O(P) state per channel, P = resolved peers; fixed counters and last typed causes per peer, no history growing with retries | Resolver change, duplicate peer identity, multi-address SubConn or missing cause cannot prove every attempt was certificate-rejected | Resolver-owned peer set |
 | Picker observation | O(P) scan on a failed pick; O(1) retained evidence per RPC | No fresh complete set means retryable unsent failure | Waiting RPC |
 | Peer diagnostic | At most 8 peer causes plus omitted count; existing individual diagnostics retained | Truncation never authorizes terminal classification | Failing call |
+
+
+## Plaintext preface compatibility correction
+
+The configured gRPC transport supplies one additional fact: plaintext mode.
+An observed unsent connection failure in that mode retains `remote_unavailable`
+and same-operation retry. Its shared cure adds a conditional hint to configure
+`SW_BLOCK_TLS_CERT`, `SW_BLOCK_TLS_KEY` and `SW_BLOCK_TLS_CA` if the endpoint
+requires TLS. A closed preface cannot prove that requirement: a restarting or
+closing plaintext endpoint looks identical. Workspace's old heuristic terminal
+5 therefore becomes 75 when unsent is proven (3 without admission evidence).
+No handshake probe, string-based TLS diagnosis or extra network request is
+introduced. `TestPlaintextPrefaceFailureKeepsUnsentRetryAndTLSHint` exercises
+both a real TLS server and a closing plaintext peer. The channel retains one
+immutable transport-mode boolean; no per-attempt history or new cost bound.

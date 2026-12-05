@@ -377,7 +377,11 @@ func chunkDetach(args []string, stdout, stderr io.Writer) int {
 // chunkResult prints v as JSON, or err as "<code>: <message>".
 func chunkResult(name string, v any, err error, stdout, stderr io.Writer) int {
 	if err != nil {
-		policy, detail := chunkAnswer(err)
+		contract := answer.Chunk
+		if name == "verify" {
+			contract = answer.ChunkVerify
+		}
+		policy, detail := chunkAnswerFor(err, contract)
 		return chunkWriteFailure(name, stdout, stderr, policy.Exit, policy.Code, detail, policy.Retryable)
 	}
 	var buf bytes.Buffer
