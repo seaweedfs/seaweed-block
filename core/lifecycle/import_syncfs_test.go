@@ -241,6 +241,52 @@ func TestImportSyncfsChild(t *testing.T) {
 	}
 }
 
+// Returned-error controls complement the process-crash ordering controls:
+// the published view stays old while complete disk records may be old or new.
+func TestImportSyncfsReturnedFailurePolicyAndReplay(t *testing.T) {
+	for _, kind := range []string{"nodes", "placements"} {
+		for _, mode := range []string{"syncfs-failure", "syncfs-second-rename", "syncfs-directory"} {
+			t.Run(kind+"/"+mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRecordEqualityRecoveryChild$", "-test.timeout=8s")
+				cmd.Env = append(os.Environ(), "RECORD_RECOVERY_KIND="+kind, "RECORD_RECOVERY_MODE="+mode)
+				if out, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("returned syncfs failure control: %v context=%v\n%s", err, ctx.Err(), out)
+				}
+			})
+		}
+	}
+}
+
+func syncfsFailureReopenedView(old any, mode string) any {
+	changed := func(id string) bool {
+		return mode == "syncfs-directory" || (mode == "syncfs-second-rename" && id == "a")
+	}
+	switch records := old.(type) {
+	case []NodeRegistration:
+		out := make([]NodeRegistration, len(records))
+		for i, rec := range records {
+			out[i] = copyNodeRegistration(rec)
+			if changed(rec.ServerID) {
+				out[i].Addr = "127.0.0.1:19002"
+			}
+		}
+		return out
+	case []PlacementIntent:
+		out := make([]PlacementIntent, len(records))
+		for i, rec := range records {
+			out[i] = copyPlacementIntent(rec)
+			if changed(rec.VolumeID) {
+				out[i].Slots[0].ReplicaID = "r2"
+			}
+		}
+		return out
+	default:
+		panic("unexpected fixture records")
+	}
+}
+
 func TestSyncfsKernelGate(t *testing.T) {
 	for release, want := range map[string]bool{"5.7.19": false, "5.8.0": true, "6.8.0-azure": true, "4.19.0": false, "unknown": false, "5.x.0": false} {
 		if got := kernelHasSyncfsErrors(release); got != want {
