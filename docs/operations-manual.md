@@ -166,7 +166,7 @@ systemd and root access.
    The units run `/usr/local/bin/blockmaster` and `/usr/local/bin/blockvolume`, so keep that path. Use
    `install`, not `mv`: with SELinux, a file moved from a home directory keeps its home label and systemd may refuse
    to run it.
-
+
    blockvolume's volume locks are always in `/run/sw-block/locks` under the units. `--volume-lock-dir DIR` moves
    them only for a one-user trial (`sw-block demo` uses it); blockvolume refuses it under systemd.
 
