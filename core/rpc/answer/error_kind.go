@@ -22,6 +22,13 @@ func ErrorKind(err error) (Kind, bool) {
 	if errors.Is(err, ErrLocalCredential) {
 		return Credential, true
 	}
+	if errors.Is(err, ErrLocalConfiguration) {
+		return Configuration, true
+	}
+	var httpFailure *httpStatusFailure
+	if errors.As(err, &httpFailure) {
+		return httpStatusKind(httpFailure.status), true
+	}
 	if remote, ok := status.FromError(err); ok {
 		if remote.Code() == codes.FailedPrecondition && lifecycleclient.Reason(err) == lifecycleclient.ReasonRestoreSourceNotOwn {
 			return Guard("restore_source_not_own"), true

@@ -17,6 +17,11 @@ func chunkAnswer(err error) (answer.Policy, string) {
 	var domain *chunkstore.CatalogError
 	hasDomain := errors.As(err, &domain)
 	guard := layoutCode(err)
+	_, recordedPolicy := answer.PolicyOf(err, answer.Chunk)
+	if !hasDomain && guard == "" && recordedPolicy != nil && errors.Is(err, errVerifyStalled) {
+		policy, _ := answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, answer.Guard("deadline_exceeded")))
+		return policy, err.Error() + "; " + policy.Cure
+	}
 	if (!hasDomain || domain.Code == chunkstore.CodeRemoteUnavailable) && (guard == "" || errors.Is(err, layout.ErrHolderActive)) {
 		observed := err
 		if kind, listed := answer.ErrorKind(err); listed && kind == answer.Configuration {
@@ -27,11 +32,7 @@ func chunkAnswer(err error) (answer.Policy, string) {
 		}
 		var network *net.OpError
 		if errors.As(err, &network) {
-			phase := answer.PossiblyAdmitted
-			if network.Op == "dial" {
-				phase = answer.Unsent
-			}
-			observed = answer.EnsureEvidence(phase, observed)
+			observed = answer.EnsureEvidence(answer.PossiblyAdmitted, observed)
 		}
 		if policy, check := answer.PolicyOf(observed, answer.Chunk); check == nil {
 			if policy.Code == codeCanceledCLI {
@@ -59,7 +60,7 @@ func chunkAnswer(err error) (answer.Policy, string) {
 	}
 	policy, check := answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, kind))
 	if check != nil {
-		policy, _ = answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, answer.Guard("internal")))
+		policy, _ = answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, answer.Guard("unsupported_error_code")))
 		return policy, detail + "; " + check.Error()
 	}
 	if hasDomain || policy.Code == codeCanceledCLI {

@@ -224,12 +224,17 @@ func chunkPostUntil(name, statusAddr, route string, timeout time.Duration, waitU
 		return chunkFail(name, stdout, stderr, chunkExitFailed, codeInternalCLI, fmt.Sprintf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(out))), false)
 	}
 	// The route's error body is already the CLI's error body: relay it.
-	fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, e.Code, chunkErrorAdvice(e.Code, e.Retryable, e.Message))
+	policy, check := answer.Lookup(answer.PossiblyAdmitted, answer.ForContract(answer.Chunk, answer.Domain(e.Code, e.Retryable, e.Message)))
+	if check != nil {
+		policy, _ = answer.Lookup(answer.PossiblyAdmitted, answer.ForContract(answer.Chunk, answer.Guard("unsupported_error_code")))
+		return chunkWriteFailure(name, stdout, stderr, policy.Exit, policy.Code, check.Error()+"; "+policy.Cure, false)
+	}
+	fmt.Fprintf(stderr, "sw-block ops chunk %s: %s: %s\n", name, e.Code, policy.Cure)
 	if err := writeAll(stdout, out); err != nil {
 		fmt.Fprintf(stderr, "sw-block ops chunk %s: write the error: %v\n", name, err)
 		return chunkExitFailed
 	}
-	return chunkErrorExit(chunkExitFailed, e.Code, e.Retryable)
+	return policy.Exit
 }
 
 func chunkCut(args []string, stdout, stderr io.Writer) int {
@@ -440,13 +445,15 @@ func writeAll(w io.Writer, p []byte) error {
 // CLI temporary remote failures use EX_TEMPFAIL consistently across commands.
 func chunkErrorExit(exit int, code string, retryable bool) int {
 	if code == codeUnavailableCLI && retryable {
-		return 75
+		policy, _ := answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, answer.Domain(code, retryable, "")))
+		return policy.Exit
 	}
 	return exit
 }
 func chunkErrorAdvice(code string, retryable bool, message string) string {
 	if code == codeUnavailableCLI && retryable {
-		return message + "; retry the same operation when the remote is reachable"
+		policy, _ := answer.Lookup(answer.Unsent, answer.ForContract(answer.Chunk, answer.Domain(code, retryable, message)))
+		return policy.Cure
 	}
 	return message
 }

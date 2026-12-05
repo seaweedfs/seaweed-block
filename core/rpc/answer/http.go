@@ -14,7 +14,7 @@ func DoHTTP(client *http.Client, req *http.Request, phase Phase) (*http.Response
 	if err := req.Context().Err(); err != nil {
 		// Do not invoke even a custom transport after a preflight cancellation.
 		// An earlier admission still belongs to the operation, including polls.
-		return nil, recordContext(req.Context(), phase, err)
+		return nil, RecordContext(req.Context(), phase, err)
 	}
 	// Lack of trace support is not proof of an unsent request. GotConn is
 	// conservative: from that point a request write may have started, even
@@ -31,7 +31,7 @@ func DoHTTP(client *http.Client, req *http.Request, phase Phase) (*http.Response
 		observed = Unsent
 	}
 	if err != nil {
-		return resp, recordContext(req.Context(), observed, err)
+		return resp, RecordContext(req.Context(), observed, err)
 	}
 	if resp.Body != nil {
 		resp.Body = &responseBody{ReadCloser: resp.Body, ctx: req.Context()}
@@ -47,7 +47,7 @@ type responseBody struct {
 func (body *responseBody) Read(p []byte) (int, error) {
 	n, err := body.ReadCloser.Read(p)
 	if err != nil && err != io.EOF {
-		err = recordContext(body.ctx, PossiblyAdmitted, err)
+		err = RecordContext(body.ctx, PossiblyAdmitted, err)
 	}
 	return n, err
 }

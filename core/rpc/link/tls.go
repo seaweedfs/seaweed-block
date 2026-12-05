@@ -3,7 +3,6 @@ package link
 import (
 	"crypto/tls"
 	"crypto/x509"
-	"encoding/pem"
 	"fmt"
 	"os"
 	"time"
@@ -47,26 +46,9 @@ func (f TLSFiles) pool() (*x509.CertPool, error) {
 	if err != nil {
 		return nil, answer.LocalCredential(fmt.Errorf("TLS CA: %w", err))
 	}
-	for rest := raw; len(rest) > 0; {
-		block, remaining := pem.Decode(rest)
-		if block == nil {
-			break
-		}
-		rest = remaining
-		if block.Type != "CERTIFICATE" {
-			continue
-		}
-		cert, err := x509.ParseCertificate(block.Bytes)
-		if err != nil {
-			return nil, answer.LocalCredential(fmt.Errorf("TLS CA %s: %w", f.CA, err))
-		}
-		if err := certificateTime(cert, time.Now()); err != nil {
-			return nil, answer.LocalCredential(fmt.Errorf("TLS CA %s: %w", f.CA, err))
-		}
-	}
-	p := x509.NewCertPool()
-	if !p.AppendCertsFromPEM(raw) {
-		return nil, answer.LocalCredential(fmt.Errorf("TLS CA %s holds no PEM certificate", f.CA))
+	p, err := answer.CertificatePool(raw, time.Now())
+	if err != nil {
+		return nil, answer.LocalCredential(fmt.Errorf("TLS CA %s: %w", f.CA, err))
 	}
 	return p, nil
 }
@@ -83,21 +65,11 @@ func (f TLSFiles) loadPair() (*tls.Certificate, error) {
 		if err != nil {
 			return nil, answer.LocalCredential(fmt.Errorf("TLS certificate %s: %w", f.Cert, err))
 		}
-		if err := certificateTime(cert, time.Now()); err != nil {
+		if err := answer.ValidateCertificate(cert, time.Now()); err != nil {
 			return nil, answer.LocalCredential(fmt.Errorf("TLS certificate %s: %w", f.Cert, err))
 		}
 	}
 	return &c, nil
-}
-
-func certificateTime(cert *x509.Certificate, now time.Time) error {
-	if now.Before(cert.NotBefore) {
-		return fmt.Errorf("certificate is not yet valid (valid from %s)", cert.NotBefore.Format(time.RFC3339))
-	}
-	if now.After(cert.NotAfter) {
-		return fmt.Errorf("certificate has expired (valid until %s)", cert.NotAfter.Format(time.RFC3339))
-	}
-	return nil
 }
 
 // ServerCredentials is blockmaster's mutual-TLS server: every client must

@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
+	"google.golang.org/grpc/status"
 )
 
 type countedTransport struct{ calls atomic.Int64 }
@@ -66,6 +67,9 @@ func TestHTTPAdapterKeepsAdmissionEvidence(t *testing.T) {
 			t.Fatal(err)
 		}
 		_, err = answer.DoHTTP(&http.Client{Timeout: 5 * time.Second}, req, answer.Unsent)
+		if _, ok := status.FromError(err); ok {
+			t.Fatal("an HTTP dial failure became a typed gRPC server answer", err)
+		}
 		got, check := answer.PolicyOf(err)
 		if check != nil || got.Code != "remote_unavailable" || got.Exit != 75 || got.Retry != answer.Resend {
 			t.Fatalf("policy=%+v check=%v error=%v", got, check, err)

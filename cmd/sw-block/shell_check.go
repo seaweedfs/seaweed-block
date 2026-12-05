@@ -192,6 +192,11 @@ func (s inspectionShell) checkObservation(ctx context.Context, o *inspectionObse
 		}
 		o.filerErr = err
 	}
+	o.masterErr, o.lifecycleErr, o.filerErr = inspectionError(o.masterErr), inspectionError(o.lifecycleErr), inspectionError(o.filerErr)
+	for i := range o.volumes {
+		v := &o.volumes[i]
+		v.leaseErr, v.holderErr, v.durableErr = inspectionError(v.leaseErr), inspectionError(v.holderErr), inspectionError(v.durableErr)
+	}
 	rows := make([]inspectionResult, 0, len(inspectionChecks))
 	code := 0
 	for _, c := range inspectionChecks {

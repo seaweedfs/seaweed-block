@@ -32,6 +32,7 @@ func TestCommandFamilyTransportGrid(t *testing.T) {
 			{answer.Chunk, 75, 3}, {answer.Workspace, 3, 3},
 			{answer.VolumeCreate, 75, 75}, {answer.VolumeResolve, 75, 75},
 			{answer.Cluster, 75, 75}, {answer.Restore, 75, 3}, {answer.Failover, 3, 3},
+			{answer.VolumeJob, 1, 1}, {answer.VolumeStop, 2, 2}, {answer.VolumePlacement, 1, 1}, {answer.Shell, 1, 1}, {answer.Ops, 1, 1},
 		} {
 			t.Run(string(family.contract)+"/"+row.name, func(t *testing.T) {
 				for _, phase := range []answer.Phase{answer.Unsent, answer.PossiblyAdmitted} {

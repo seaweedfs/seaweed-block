@@ -157,7 +157,7 @@ func TestSnapshotDeleteWorkTransportUsesSharedClassifier(t *testing.T) {
 		return status.Error(codes.Unavailable, "filer stopped after admission")
 	}, false, &out, &diag)
 	answer := chunkErrorOut(t, out.String())
-	if exit != 75 || answer.Code != "remote_unavailable" || !answer.Retryable {
+	if exit != 3 || answer.Code != "outcome_unknown" || !answer.Retryable {
 		t.Fatalf("exit=%d answer=%+v", exit, answer)
 	}
 	retained, err := st.ReadSnapshotOperationHandle(ctx, op.ID, op.Verb, op.Instance, op.Sequence)
@@ -177,8 +177,8 @@ func TestVerifyIncompleteTransportPreservesPartialProgress(t *testing.T) {
 	if err := json.Unmarshal(out.Bytes(), &answer); err != nil {
 		t.Fatal(err)
 	}
-	const message = "rpc error: code = Unavailable desc = filer stopped; retry the same operation when the remote is reachable"
-	if exit != 75 || answer.Code != "remote_unavailable" || !answer.Retryable || answer.Message != message || !reflect.DeepEqual(answer.Verify, partial) || diag.String() != "sw-block ops chunk verify: remote_unavailable: "+message+" (incomplete)\n" {
+	const message = "rpc error: code = Unavailable desc = filer stopped; recover the same operation by its replay key or poll its existing handle; do not start another operation"
+	if exit != 3 || answer.Code != "outcome_unknown" || !answer.Retryable || answer.Message != message || !reflect.DeepEqual(answer.Verify, partial) || diag.String() != "sw-block ops chunk verify: outcome_unknown: "+message+" (incomplete)\n" {
 		t.Fatalf("exit=%d answer=%+v stderr=%q", exit, answer, diag.String())
 	}
 }

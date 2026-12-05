@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/seaweedfs/seaweed-block/core/rpc/answer"
 	"io"
 	"net/http"
 	"strings"
@@ -359,7 +360,7 @@ func (c *SWFS) getFrom(ctx context.Context, host, fid string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.http.Do(req)
+	resp, err := answer.DoHTTP(c.http, req, answer.Unsent)
 	if err != nil {
 		return nil, err
 	}
@@ -368,7 +369,7 @@ func (c *SWFS) getFrom(ctx context.Context, host, fid string) ([]byte, error) {
 		// Drain before close so the connection is reused: a 404 is an
 		// ordinary answer while a restore target hydrates.
 		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return nil, &blobStatusError{code: resp.StatusCode, host: host}
+		return nil, answer.HTTPStatusFailure(resp.StatusCode, &blobStatusError{code: resp.StatusCode, host: host})
 	}
 	return io.ReadAll(resp.Body)
 }
@@ -428,7 +429,7 @@ func (c *SWFS) DeleteBlob(ctx context.Context, fid string) error {
 			if err != nil {
 				return err
 			}
-			resp, err := c.http.Do(req)
+			resp, err := answer.DoHTTP(c.http, req, answer.Unsent)
 			if err != nil {
 				return err
 			}
@@ -436,10 +437,10 @@ func (c *SWFS) DeleteBlob(ctx context.Context, fid string) error {
 			_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusBadRequest {
-				return fmt.Errorf("%w: delete %s: http %d", ErrBlobDeleteRejected, fid, resp.StatusCode)
+				return answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("%w: delete %s: http %d", ErrBlobDeleteRejected, fid, resp.StatusCode))
 			}
 			if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent && resp.StatusCode != http.StatusNotFound {
-				return fmt.Errorf("chunkstore: delete %s: http %d", fid, resp.StatusCode)
+				return answer.HTTPStatusFailure(resp.StatusCode, fmt.Errorf("chunkstore: delete %s: http %d", fid, resp.StatusCode))
 			}
 		}
 		return nil

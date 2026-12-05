@@ -20,8 +20,10 @@ authority transition.
 
 The registry is in `core/rpc/answer`. A kind includes the existing output
 contract, so one registry preserves each command family's wire exit numbers.
-The common chunk contract is shown below; workspace, create, resolve, cluster
-and failover projections remain explicit cells in that same registry.
+The common chunk contract is shown below. Twelve existing wire contracts
+(chunk, workspace, create, resolve, cluster, restore, failover, whole-job
+volume operations, stop, placement, shell and ops) remain explicit cells
+in that same registry. Their exit numbers do not determine retry safety.
 
 | Kind | Unsent | Possibly admitted |
 | --- | --- | --- |
@@ -54,8 +56,9 @@ gRPC flattens them into `Unavailable`. Each dial gets its own evidence even
 when its credentials option is reused. Established RPCs use their own
 connection's late-alert evidence. An unsent call uses only a fresh attempt
 observed during that call, never a cached certificate diagnostic from an old
-attempt. Concurrent initial connections to different resolved peers still
-require an attribution control before all-peer qualification is claimed.
+attempt. A two-peer control holds a trusted RPC open while another peer fails TLS
+verification, then loses the trusted RPC answer. The trusted call remains
+UNKNOWN; substituting the channel-wide last TLS error makes the control fail.
 
 ## Evidence and remaining work
 
@@ -71,7 +74,7 @@ kernel refusals and caller-owned deadline provenance. Workspace rendering,
 chunk catalog and partial verify errors, restore, volume create/resolve,
 cluster finalize/retire and failover use the shared policy. HTTP boundaries
 retain phase evidence, including snapshot polls and whole-job volume reads.
-A seven-contract grid checks produced TCP refusal/reset, DNS and timeout
+A twelve-contract grid checks produced TCP refusal/reset, DNS and timeout
 errors in both phases, with an unlisted-row negative for each contract.
 
 The deliberate transport semantics correction is `Unavailable` after a
@@ -79,10 +82,27 @@ request stream may have been sent: it is UNKNOWN, never proof of safe resend.
 A bare status without evidence is conservative. TLS certificate rejection
 is a terminal, not-admitted exception even after a TLS 1.3 request write.
 
-Remaining work includes the whole-job volume/shell presentation paths,
-removal of legacy classification fallbacks, a full command-entry coverage
-census, concurrent initial-peer TLS attribution, and Linux/race qualification.
-This branch does not yet claim that all CLI failures use the new policy.
+Whole-job backup, restore, cut and stop presentation, shell inspection,
+and the older ops HTTP/RPC clients use the shared registry. All owned RPC
+constructors and HTTP request boundaries are inventoried by a source census;
+a raw-client bypass is a failing control. Generated code and explicitly
+inventoried non-network sync.Once callbacks are excluded. The inventory
+pins current entries; aliases, reflection and future transport libraries
+require a new entry and an admission-evidence control.
+
+Typed server codes have a finite registry inventory. A source census checks
+constant domain codes and an actual HTTP unlisted-code answer fails closed.
+Unknown errors, status codes and output contracts never acquire a safe-resend
+default. HTTP protocol callers retain their existing 404/409 state rules;
+only responses they already treat as failures enter the registry. The
+registered HTTP error statuses project definite rejection or conservative
+UNKNOWN according to [HTTP semantics](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.5);
+the retry rule follows the [non-idempotent retry constraint](https://www.rfc-editor.org/rfc/rfc9110.html#section-9.2.2).
+
+Native short tests cover the registry, RPC, ops, CSI and launcher packages.
+Linux/race and whole CLI qualification remain pending. Native Windows cannot
+qualify real-master fixtures that require directory Sync. Transport evidence
+and presentation do not change server admission, cleanup or authority guards.
 
 ## Cost cells
 
@@ -91,4 +111,6 @@ This branch does not yet claim that all CLI failures use the new policy.
 | Policy lookup | O(1) lookup and fixed registry space, independent of S/C/N/V/H/T | Unlisted key is an explicit check error; never a safe-resend default | Shared registry |
 | HTTP evidence | O(1) state per in-flight request, independent of S/C/N/V/H/T | Unsupported trace evidence remains possibly admitted | Calling command |
 | RPC evidence | O(1) state per in-flight RPC and per TLS connection; one fresh attempt fact per channel | Missing provenance cannot prove unsent or certificate rejection | Calling RPC client |
-| All-command policy grid | OWED until every command family is migrated and exercised | No all-command qualification claim | CLI adapters |
+| Local credential validation | O(config bytes) parsing; runs before dialing, independent of stored S/C/N/V/H/T | Invalid or expired material is terminal with local provenance | Client constructor |
+| Error presentation | O(diagnostic bytes), with existing caller response limits | Unlisted code fails closed; diagnostic text never authorizes retry | Calling command |
+| Command-family policy grid | Twelve compatibility projections, two admission phases, produced failure controls | Linux/race qualification pending; source census does not prove alias/reflection coverage | CLI adapters |

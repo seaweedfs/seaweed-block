@@ -43,7 +43,7 @@ func (e *rpcEvidence) record(ctx context.Context, err error) error {
 	if e.writeStarted.Load() {
 		phase = PossiblyAdmitted
 	}
-	return recordContext(ctx, phase, err)
+	return RecordContext(ctx, phase, err)
 }
 
 type observedStream struct {

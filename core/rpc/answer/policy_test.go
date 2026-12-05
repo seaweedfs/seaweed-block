@@ -358,3 +358,10 @@ func TestMalformedAddressIsConfigurationBeforeDial(t *testing.T) {
 		t.Fatalf("policy=%+v check=%v error=%T: %v", got, check, err, err)
 	}
 }
+
+func TestUnlistedServerDomainCodeFailsTheRegistryCheck(t *testing.T) {
+	_, err := answer.Lookup(answer.PossiblyAdmitted, answer.ForContract(answer.Chunk, answer.Domain("unlisted_server_code", true, "retry this new server error")))
+	if err == nil {
+		t.Fatal("an unlisted server code acquired a safe-resend policy")
+	}
+}

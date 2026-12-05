@@ -5,6 +5,7 @@ package answer
 import (
 	"fmt"
 	"google.golang.org/grpc/codes"
+	"time"
 )
 
 // Phase is admission evidence, not a guess based on an error message.
@@ -20,13 +21,18 @@ const (
 type Contract string
 
 const (
-	Chunk         Contract = "chunk"
-	Workspace     Contract = "workspace"
-	VolumeCreate  Contract = "volume_create"
-	VolumeResolve Contract = "volume_resolve"
-	Cluster       Contract = "cluster"
-	Restore       Contract = "restore"
-	Failover      Contract = "failover"
+	Chunk           Contract = "chunk"
+	Workspace       Contract = "workspace"
+	VolumeCreate    Contract = "volume_create"
+	VolumeResolve   Contract = "volume_resolve"
+	Cluster         Contract = "cluster"
+	Restore         Contract = "restore"
+	Failover        Contract = "failover"
+	VolumeJob       Contract = "volume_job"
+	VolumeStop      Contract = "volume_stop"
+	VolumePlacement Contract = "volume_placement"
+	Shell           Contract = "shell"
+	Ops             Contract = "ops"
 )
 
 type Kind struct {
@@ -37,7 +43,13 @@ type Kind struct {
 	ServerMessage   string
 }
 
-func (kind Kind) String() string                    { return string(kind.Contract) + "/" + kind.Name }
+func (kind Kind) String() string {
+	name := string(kind.Contract) + "/" + kind.Name
+	if kind.ServerCode != "" && len(kind.ServerCode) <= 64 {
+		name += "/" + kind.ServerCode
+	}
+	return name
+}
 func ForContract(contract Contract, kind Kind) Kind { kind.Contract = contract; return kind }
 
 var (
@@ -80,12 +92,12 @@ var registry = buildRegistry()
 
 func buildRegistry() map[key]Policy {
 	base := map[key]Policy{
-		{Unsent, Credential}:               {"bad_request", false, Never, "fix the local certificate, key or CA files before dialing again", 2},
+		{Unsent, Credential}:               {"bad_request", false, Never, "fix the local credential files (certificate, key, CA or token) before dialing again", 2},
 		{Unsent, Configuration}:            {"bad_request", false, Never, "correct the local address or transport configuration before dialing again", 2},
 		{PossiblyAdmitted, Configuration}:  {"bad_request", false, Never, "correct the local address or transport configuration, then recover the same operation", 2},
 		{Unsent, CallerDeadline}:           {"deadline_exceeded", true, Resend, "the caller's deadline passed before sending; retry the same operation with a sufficient caller window", 1},
 		{PossiblyAdmitted, CallerDeadline}: {"outcome_unknown", true, Recover, "recover the same operation by its replay key or poll its existing handle; do not start another operation", 3},
-		{PossiblyAdmitted, Credential}:     {"bad_request", false, Never, "fix the local certificate, key or CA files, then recover the same operation", 2},
+		{PossiblyAdmitted, Credential}:     {"bad_request", false, Never, "fix the local credential files (certificate, key, CA or token), then recover the same operation", 2},
 		{Unsent, Connection}:               {"remote_unavailable", true, Resend, "retry the same operation when the remote is reachable", 75},
 		{PossiblyAdmitted, Connection}:     {"outcome_unknown", true, Recover, "recover the same operation by its replay key or poll its existing handle; do not start another operation", 3},
 		{Unsent, DNS}:                      {"remote_unavailable", true, Resend, "check name resolution, then retry the same operation", 75},
@@ -139,6 +151,11 @@ func buildRegistry() map[key]Policy {
 		{Cluster, 75, 75, 1, 75, 1, 1, 1},
 		{Restore, 75, 3, 1, 2, 1, 1, 1},
 		{Failover, 3, 3, 1, 1, 3, 1, 3},
+		{VolumeJob, 1, 1, 1, 1, 1, 2, 1},
+		{VolumeStop, 2, 2, 2, 2, 2, 2, 2},
+		{VolumePlacement, 1, 1, 1, 1, 1, 2, 1},
+		{Shell, 1, 1, 1, 1, 1, 1, 1},
+		{Ops, 1, 1, 1, 1, 1, 1, 1},
 	} {
 		for cell, policy := range base {
 			if cell.kind.Contract != "" {
@@ -153,8 +170,11 @@ func buildRegistry() map[key]Policy {
 				if cell.kind == rpcKindKey(codes.InvalidArgument) && (wire.contract == Chunk || wire.contract == Restore) {
 					projected.Exit = 2
 				}
-				if cell.kind == rpcKindKey(codes.NotFound) && wire.contract == Restore {
+				if cell.kind == rpcKindKey(codes.NotFound) && (wire.contract == Restore || wire.contract == VolumeJob) {
 					projected.Code = "snapshot_not_found"
+				}
+				if cell.kind == rpcKindKey(codes.NotFound) && wire.contract == VolumePlacement {
+					projected.Exit = 1
 				}
 				if cell.kind == rpcKindKey(codes.FailedPrecondition) && wire.contract == Cluster {
 					projected.Exit = 2
@@ -167,6 +187,8 @@ func buildRegistry() map[key]Policy {
 				}
 			case Credential, Configuration:
 				projected.Exit = wire.credential
+			case LeaseBarrier(""):
+				projected.Exit = wire.unsent
 			case Canceled:
 				projected.Exit = wire.canceled
 				if cell.phase == PossiblyAdmitted {
@@ -186,7 +208,7 @@ func buildRegistry() map[key]Policy {
 					if cell.kind == Guard("readout_unproven") {
 						projected.Exit = wire.unproven
 					}
-					if cell.kind == Guard("outcome_unknown") {
+					if cell.kind == Guard("outcome_unknown") || cell.kind == Guard("unsupported_error_code") {
 						projected.Exit = wire.unknown
 					}
 					base[key{cell.phase, ForContract(wire.contract, cell.kind)}] = projected
@@ -218,9 +240,14 @@ func buildRegistry() map[key]Policy {
 			if wire.contract == Workspace && (cell.kind == rpcKindKey(codes.PermissionDenied) || cell.kind == rpcKindKey(codes.Unauthenticated)) {
 				projected.Cure = "not authorized by blockmaster: " + projected.Cure
 			}
+			if wire.contract == VolumePlacement && cell.kind == rpcKindKey(codes.PermissionDenied) {
+				projected.Exit = 2
+			}
+
 			base[key{cell.phase, ForContract(wire.contract, cell.kind)}] = projected
 		}
 	}
+	addHTTPStatusCells(base)
 	return base
 }
 
@@ -229,10 +256,19 @@ func buildRegistry() map[key]Policy {
 func Lookup(phase Phase, kind Kind) (Policy, error) {
 	lookup := kind
 	if kind.Name == "server_domain" {
-		if kind.ServerCode == "" {
-			return Policy{}, fmt.Errorf("answer: server domain answer has no code")
+		if kind.ServerCode == "" || len(kind.ServerCode) > 64 {
+			return Policy{}, fmt.Errorf("answer: server domain code must have 1..64 bytes")
 		}
-		lookup.ServerCode, lookup.ServerMessage, lookup.ServerRetryable = "", "", false
+		lookup.ServerMessage, lookup.ServerRetryable = "", false
+	}
+	if kind.Name == "delete_lease_barrier" {
+		if len(kind.ServerMessage) > 64 {
+			return Policy{}, fmt.Errorf("answer: invalid lease barrier stamp")
+		}
+		if _, err := time.Parse(time.RFC3339Nano, kind.ServerMessage); err != nil {
+			return Policy{}, fmt.Errorf("answer: invalid lease barrier stamp: %w", err)
+		}
+		lookup.ServerMessage = ""
 	}
 	policy, ok := registry[key{phase, lookup}]
 	if !ok {
@@ -241,5 +277,12 @@ func Lookup(phase Phase, kind Kind) (Policy, error) {
 	if kind.Name == "server_domain" {
 		policy = projectDomain(policy, kind)
 	}
+	if kind.Name == "delete_lease_barrier" {
+		policy.Cure = "retry the same --request-id after " + kind.ServerMessage
+	}
+	if kind.Contract == Shell && kind.Name != "server_domain" && kind.Name != "delete_lease_barrier" && kind.Name != CallerDeadline.Name && policy.Retryable {
+		policy.Cure = "recover this read-only inspection by polling the same record; this inspection does not mutate the volume"
+	}
+
 	return policy, nil
 }
