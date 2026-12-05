@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -41,61 +43,117 @@ func TestLifecyclePersistenceFailureStopsTheProcess(t *testing.T) {
 			if strings.Count(text, "exiting so the supervisor restarts from durable state") != 1 || !strings.Contains(text, "ERROR") || !strings.Contains(text, record) || !strings.Contains(text, filepath.Join(root, "lifecycle")) {
 				t.Fatalf("missing single record/store/error line: %s", text)
 			}
-			h, err := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: filepath.Join(root, "authority"), LifecycleStoreDir: filepath.Join(root, "lifecycle"), FailStopLifecycleWrites: true})
-			if err != nil {
-				t.Fatal("restart", err)
-			}
-			h.Start()
-			t.Cleanup(func() {
-				c, stop := context.WithTimeout(context.Background(), 5*time.Second)
-				defer stop()
-				if err := h.Close(c); err != nil {
-					t.Error(err)
-				}
-			})
-			kinds := []string{kind}
-			if kind == "concurrent" {
-				kinds = []string{"nodes", "placements"}
-			}
-			for _, part := range kinds {
-				raw, err := os.ReadFile(filepath.Join(root, "lifecycle", part, "kept.json"))
-				if err != nil {
-					t.Fatal(err)
-				}
-				want, err := os.ReadFile(filepath.Join(root, part+"-sha256"))
-				if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != string(want) {
-					t.Fatalf("restart changed committed %s: %v", part, err)
-				}
-				var kept, failed bool
-				switch part {
-				case "nodes":
-					_, kept = h.Lifecycle().Nodes.GetNodeSnapshot("kept")
-					_, failed = h.Lifecycle().Nodes.GetNodeSnapshot("new")
-				case "placements":
-					_, kept = h.Lifecycle().Placements.GetPlacementSnapshot("kept")
-					_, failed = h.Lifecycle().Placements.GetPlacementSnapshot("new")
-				case "volumes":
-					_, kept = h.Lifecycle().Volumes.GetVolumeSnapshot("kept")
-					_, failed = h.Lifecycle().Volumes.GetVolumeSnapshot("new")
-				}
-				if !kept || failed {
-					t.Fatalf("restart published wrong %s records", part)
-				}
-				entries, err := os.ReadDir(filepath.Join(root, "lifecycle", part))
-				if err != nil {
-					t.Fatal(err)
-				}
-				for _, entry := range entries {
-					if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
-						raw, err := os.ReadFile(filepath.Join(root, "lifecycle", part, entry.Name()))
-						if err != nil || !json.Valid(raw) {
-							t.Fatalf("partial record %s: %v", entry.Name(), err)
-						}
-					}
-				}
+			recovery := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLifecyclePersistenceRecoveryChild$", "-test.timeout=8s")
+			recovery.Env = append(os.Environ(), "LIFECYCLE_RECOVERY_ROOT="+root, "LIFECYCLE_EXIT_KIND="+kind)
+			if out, err := recovery.CombinedOutput(); err != nil {
+				t.Fatalf("bounded recovery: %v context=%v\n%s", err, ctx.Err(), out)
 			}
 		})
 	}
+}
+
+func TestLifecyclePersistenceRecoveryChild(t *testing.T) {
+	root := os.Getenv("LIFECYCLE_RECOVERY_ROOT")
+	if root == "" {
+		t.Skip("bounded recovery subprocess")
+	}
+	kind := os.Getenv("LIFECYCLE_EXIT_KIND")
+	h, err := New(Config{Listen: "127.0.0.1:0", AuthorityStoreDir: filepath.Join(root, "authority"), LifecycleStoreDir: filepath.Join(root, "lifecycle"), FailStopLifecycleWrites: true})
+	if err != nil {
+		t.Fatal("restart", err)
+	}
+	h.Start()
+	t.Cleanup(func() {
+		c, stop := context.WithTimeout(context.Background(), 5*time.Second)
+		defer stop()
+		if err := h.Close(c); err != nil {
+			t.Error(err)
+		}
+	})
+	kinds := []string{kind}
+	if kind == "concurrent" {
+		kinds = []string{"nodes", "placements"}
+	}
+	for _, part := range kinds {
+		raw, err := os.ReadFile(filepath.Join(root, "lifecycle", part, "kept.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want, err := os.ReadFile(filepath.Join(root, part+"-sha256"))
+		if err != nil || fmt.Sprintf("%x", sha256.Sum256(raw)) != string(want) {
+			t.Fatalf("restart changed committed %s: %v", part, err)
+		}
+		var kept, failed bool
+		switch part {
+		case "nodes":
+			_, kept = h.Lifecycle().Nodes.GetNodeSnapshot("kept")
+			_, failed = h.Lifecycle().Nodes.GetNodeSnapshot("new")
+		case "placements":
+			_, kept = h.Lifecycle().Placements.GetPlacementSnapshot("kept")
+			_, failed = h.Lifecycle().Placements.GetPlacementSnapshot("new")
+		case "volumes":
+			_, kept = h.Lifecycle().Volumes.GetVolumeSnapshot("kept")
+			_, failed = h.Lifecycle().Volumes.GetVolumeSnapshot("new")
+		}
+		if !kept || failed {
+			t.Fatalf("restart published wrong %s records", part)
+		}
+		entries, err := os.ReadDir(filepath.Join(root, "lifecycle", part))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range entries {
+			if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".json") {
+				raw, err := os.ReadFile(filepath.Join(root, "lifecycle", part, entry.Name()))
+				if err != nil || !json.Valid(raw) {
+					t.Fatalf("partial record %s: %v", entry.Name(), err)
+				}
+			}
+		}
+	}
+}
+
+type blockedLifecycleLog struct {
+	entered chan struct{}
+	once    sync.Once
+}
+
+func (w *blockedLifecycleLog) Write(p []byte) (int, error) {
+	w.once.Do(func() { close(w.entered) })
+	select {}
+}
+
+func TestLifecycleFailStopExitsWithBlockedLogger(t *testing.T) {
+	for _, mode := range []string{"writer", "held-lock"} {
+		t.Run(mode, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			defer cancel()
+			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLifecycleBlockedLoggerChild$", "-test.timeout=4s")
+			cmd.Env = append(os.Environ(), "LIFECYCLE_BLOCKED_LOG="+mode)
+			out, err := cmd.CombinedOutput()
+			var exit *exec.ExitError
+			if ctx.Err() != nil || !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				t.Fatalf("blocked logger prevented own exit1: %v context=%v\n%s", err, ctx.Err(), out)
+			}
+		})
+	}
+}
+
+func TestLifecycleBlockedLoggerChild(t *testing.T) {
+	mode := os.Getenv("LIFECYCLE_BLOCKED_LOG")
+	if mode == "" {
+		t.Skip("bounded blocked-sink child")
+	}
+	w := &blockedLifecycleLog{entered: make(chan struct{})}
+	logger := log.New(w, "", 0)
+	if mode == "held-lock" {
+		go logger.Print("earlier message")
+		<-w.entered
+	}
+	fail := lifecycleFailStop(logger)
+	go fail(&lifecycle.RecordPersistenceError{Store: "nodes", Record: "v.json", Err: errors.New("fixture")})
+	fail(&lifecycle.RecordPersistenceError{Store: "placements", Record: "v.json", Err: errors.New("fixture")})
+	os.Exit(91)
 }
 
 func TestLifecyclePersistenceExitChild(t *testing.T) {

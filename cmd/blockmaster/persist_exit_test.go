@@ -56,6 +56,27 @@ func TestMasterImportPersistenceFailureExitsAndRecovers(t *testing.T) {
 	if strings.Count(text, "exiting so the supervisor restarts from durable state") != 1 || !strings.Contains(text, "ERROR") || !strings.Contains(text, "new.json") || !strings.Contains(text, nodeDir) {
 		t.Fatalf("missing single persistence ERROR: %s", text)
 	}
+	oldRaw, err := json.Marshal(old)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recovery := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestMasterImportPersistenceRecoveryChild$", "-test.timeout=8s")
+	recovery.Env = append(os.Environ(), "MASTER_RECOVERY_ROOT="+root, "MASTER_RECOVERY_OLD="+string(oldRaw))
+	if out, err := recovery.CombinedOutput(); err != nil {
+		t.Fatalf("bounded recovery: %v context=%v\n%s", err, ctx.Err(), out)
+	}
+}
+
+func TestMasterImportPersistenceRecoveryChild(t *testing.T) {
+	root := os.Getenv("MASTER_RECOVERY_ROOT")
+	if root == "" {
+		t.Skip("bounded recovery subprocess")
+	}
+	nodeDir := filepath.Join(root, "lifecycle", "nodes")
+	var old lifecycle.NodeRegistration
+	if err := json.Unmarshal([]byte(os.Getenv("MASTER_RECOVERY_OLD")), &old); err != nil {
+		t.Fatal(err)
+	}
 	// A new master must load the complete committed record, not a speculative
 	// new registration or partial JSON from the failed write.
 	h, err := master.New(master.Config{Listen: "127.0.0.1:0", AuthorityStoreDir: filepath.Join(root, "authority"), LifecycleStoreDir: filepath.Join(root, "lifecycle")})

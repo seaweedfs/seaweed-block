@@ -243,9 +243,9 @@ blockmaster reads the cluster spec only when it starts. After editing the spec, 
 `sudo systemctl restart sw-blockmaster`. Serving volumes keep serving across that restart.
 
 blockmaster must run under systemd or an equivalent restart supervisor. A lifecycle
-record write or recovery-directory sync failure logs one `ERROR` naming the store,
+record write or recovery-directory sync failure attempts one `ERROR` naming the store,
 record and error, ending with `exiting so the supervisor restarts from durable state`,
-and exits with status 1. It does not remain alive with a failed store. The shipped
+and exits with status 1. Termination is armed before logging and occurs within one second even if the log writer or its lock is blocked; a blocked sink may lose that diagnostic. It does not remain alive with a failed store. The shipped
 `sw-blockmaster.service` has `Restart=on-failure` and `RestartSec=5s`; restart reloads
 complete records through the recovery barriers before serving again.
 
