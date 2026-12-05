@@ -2,6 +2,7 @@ package answer
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"sync/atomic"
 
@@ -10,6 +11,16 @@ import (
 )
 
 type observedTLSFailure struct{ kind Kind }
+
+// Source stamps belong to the actual TLS attempt, never to the later
+// asynchronous SubConn notification. Missing stamps cannot prove freshness.
+type attemptFailure struct {
+	started, completed uint64
+	cause              error
+}
+
+func (f *attemptFailure) Error() string { return f.cause.Error() }
+func (f *attemptFailure) Unwrap() error { return f.cause }
 
 // HandshakeEvidence reads the established connection's TLS cause. Initial
 // attempts are observed at the SubConn/Picker boundary, including TCP failures
@@ -30,17 +41,32 @@ func (c *observedCredentials) Clone() credentials.TransportCredentials {
 	return &observedCredentials{TransportCredentials: c.TransportCredentials.Clone()}
 }
 func (c *observedCredentials) ClientHandshake(ctx context.Context, authority string, raw net.Conn) (net.Conn, credentials.AuthInfo, error) {
+	started := attemptSequence.Add(1)
 	conn, info, err := c.TransportCredentials.ClientHandshake(ctx, authority, raw)
 	if err != nil {
+		kind, _ := ErrorKind(err)
+		if certificateKind(kind) || kind == Credential || kind == Configuration {
+			return conn, info, &attemptFailure{started: started, completed: attemptSequence.Add(1), cause: err}
+		}
 		return conn, info, err
 	}
-	local := &connectionTLSInfo{AuthInfo: info}
+	local := &connectionTLSInfo{AuthInfo: info, attempt: started}
 	return &observedTLSConn{Conn: conn, info: local}, local, nil
 }
 
 type connectionTLSInfo struct {
 	credentials.AuthInfo
-	late atomic.Pointer[observedTLSFailure]
+	attempt uint64
+	late    atomic.Pointer[observedTLSFailure]
+}
+
+// Keep the underlying credentials' authority check: observing the connection
+// must neither reject a valid per-call override nor authorize a mismatch.
+func (info *connectionTLSInfo) ValidateAuthority(authority string) error {
+	if validator, ok := info.AuthInfo.(credentials.AuthorityValidator); ok {
+		return validator.ValidateAuthority(authority)
+	}
+	return fmt.Errorf("credentials type %q cannot validate authority %q", info.AuthType(), authority)
 }
 
 func (info *connectionTLSInfo) GetCommonAuthInfo() credentials.CommonAuthInfo {
@@ -63,6 +89,9 @@ func (conn *observedTLSConn) Read(p []byte) (int, error) {
 		kind, _ := ErrorKind(err)
 		fact := &observedTLSFailure{kind: kind}
 		conn.info.late.Store(fact)
+		if certificateKind(kind) {
+			err = &attemptFailure{started: conn.info.attempt, completed: attemptSequence.Add(1), cause: err}
+		}
 	}
 	return n, err
 }

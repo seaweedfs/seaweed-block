@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -112,4 +113,42 @@ func TestHTTPAdapterKeepsAdmissionEvidence(t *testing.T) {
 			t.Fatalf("calls=%d policy=%+v check=%v error=%v", calls.Load(), got, check, err)
 		}
 	})
+}
+
+type getConnOnlyLostAnswerTransport struct{ inner http.RoundTripper }
+
+func (tr getConnOnlyLostAnswerTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	// A custom transport supports one trace event but omits GotConn. Its real
+	// request uses another context so native tracing cannot fill the gap.
+	if trace := httptrace.ContextClientTrace(req.Context()); trace != nil && trace.GetConn != nil {
+		trace.GetConn(req.URL.Host)
+	}
+	resp, err := tr.inner.RoundTrip(req.WithContext(context.Background()))
+	if err != nil {
+		return nil, err
+	}
+	io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	return nil, io.EOF // server answered; custom transport lost the answer
+}
+
+func TestHTTPPartialCustomTraceCannotProveUnsentAfterReceivedPOST(t *testing.T) {
+	var received atomic.Int64
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, err := io.ReadAll(r.Body)
+		if err != nil || r.Method != http.MethodPost || string(raw) != "admit-once" {
+			t.Errorf("receipt: method=%s body=%q error=%v", r.Method, raw, err)
+		}
+		received.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer server.Close()
+	native := http.DefaultTransport.(*http.Transport).Clone()
+	defer native.CloseIdleConnections()
+	req, _ := http.NewRequest(http.MethodPost, server.URL, strings.NewReader("admit-once"))
+	_, err := answer.DoHTTP(&http.Client{Transport: getConnOnlyLostAnswerTransport{inner: native}, Timeout: 5 * time.Second}, req, answer.Unsent)
+	policy, check := answer.PolicyOf(err, answer.Chunk)
+	if received.Load() != 1 || check != nil || policy.Code != "outcome_unknown" || policy.Exit != 3 || policy.Retry != answer.Recover {
+		t.Fatalf("received=%d policy=%+v check=%v error=%v", received.Load(), policy, check, err)
+	}
 }

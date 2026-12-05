@@ -47,6 +47,68 @@ func TestCallerDeadlineBeforeSendKeepsItsCause(t *testing.T) {
 	}
 }
 
+func TestObservedTLSForwardsPerCallAuthorityValidation(t *testing.T) {
+	ca := authtest.NewCA(t, "authority")
+	leaf := ca.Issue(t, "master", time.Now().Add(time.Hour))
+	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{leaf.TLS}})))
+	var received atomic.Int64
+	grpc_health_v1.RegisterHealthServer(server, &authorityHealth{received: &received})
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	dir := t.TempDir()
+	cert, key := ca.Issue(t, "operator", time.Now().Add(time.Hour)).WriteFiles(t, dir, "operator")
+	option, err := link.ClientCredentials(link.TLSFiles{Cert: cert, Key: key, CA: ca.WriteCA(t, dir)}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := link.DialMaster(listener.Addr().String(), option)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	client := grpc_health_v1.NewHealthClient(conn)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if _, err := client.Check(ctx, &grpc_health_v1.HealthCheckRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range []struct {
+		authority string
+		wantOK    bool
+	}{
+		{"localhost", true}, {"mismatch.invalid", false}, {"127.0.0.1", true},
+	} {
+		t.Run(row.authority, func(t *testing.T) {
+			before := received.Load()
+			_, err := client.Check(ctx, &grpc_health_v1.HealthCheckRequest{}, grpc.CallAuthority(row.authority))
+			if (err == nil) != row.wantOK {
+				t.Fatalf("authority=%s err=%v wantOK=%t", row.authority, err, row.wantOK)
+			}
+			want := before
+			if row.wantOK {
+				want++
+			}
+			if got := received.Load(); got != want {
+				t.Fatalf("server receipts=%d want=%d", got, want)
+			}
+		})
+	}
+}
+
+type authorityHealth struct {
+	grpc_health_v1.UnimplementedHealthServer
+	received *atomic.Int64
+}
+
+func (s *authorityHealth) Check(context.Context, *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
+	s.received.Add(1)
+	return &grpc_health_v1.HealthCheckResponse{}, nil
+}
+
 func TestLocalCredentialsFailBeforeDialWithTypedPolicy(t *testing.T) {
 	ca := authtest.NewCA(t, "local")
 	dir := t.TempDir()

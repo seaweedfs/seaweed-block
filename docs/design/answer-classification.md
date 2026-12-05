@@ -143,7 +143,11 @@ cluster and failover. See the [v1.1.2 corrections](../releases/v1.1.2.md).
 ## Multi-peer attempt evidence
 
 Connection-attempt facts come from the public gRPC SubConn state listener,
-including the typed Origin of TCP/TLS failures before a stream exists. A
+including the typed Origin of TCP/TLS failures before a stream exists. Its
+notifications are asynchronous, so delivery time never proves freshness.
+The TLS credential/read boundary stamps the actual attempt start and failure;
+a terminal certificate proof requires that attempt to have started after
+the RPC. An older attempt or a missing source stamp stays conservative. A
 Picker associates that peer set with the RPC that is waiting for it. The
 observer delegates the existing pick-first algorithm; it does not replace
 the dialer, proxy handling, backoff or admission. Established RPCs continue
@@ -175,3 +179,36 @@ No handshake probe, string-based TLS diagnosis or extra network request is
 introduced. `TestPlaintextPrefaceFailureKeepsUnsentRetryAndTLSHint` exercises
 both a real TLS server and a closing plaintext peer. The channel retains one
 immutable transport-mode boolean; no per-attempt history or new cost bound.
+
+
+## Trusting HTTP trace evidence
+
+Only the concrete standard `*http.Transport` supplies the GetConn/GotConn
+ordering used as positive no-send evidence. A custom RoundTripper can emit
+GetConn alone after sending or receiving an answer. Its incomplete trace
+never proves UNSENT; errors stay possibly admitted, even if its underlying
+connection looked healthy. Pre-dispatch caller cancellation still avoids
+any dispatch. The native refused-dial and received-POST/lost-answer controls
+run alongside a real received POST through a GetConn-only custom transport.
+Redirect connection evidence stays monotone.
+
+`TestDelayedPeerNotificationCannotRefreshAnOldTLSFailure` queues the
+SubConn notifications of a failed TLS attempt until after a new RPC starts;
+the delayed failure cannot become a terminal answer for that RPC. A fresh
+attempt remains eligible, while an unobserved failure lacks proof. This
+projects the existing admission/recovery obligation with no new state
+machine or request. Source stamps add only fixed counters per TLS attempt
+and connection, preserving O(1) connection/RPC state and O(P) peer state.
+
+The observed TLS auth info forwards the underlying `AuthorityValidator`.
+A matching per-RPC authority override still reaches the server; a mismatching
+name is refused by the original certificate validator before any RPC receipt.
+No validator means refusal, never an implicit authorization.
+`TestObservedTLSForwardsPerCallAuthorityValidation` exercises the wrapped
+master link with matching DNS/IP names and a mismatching name.
+
+An already-ended single-filer preflight records UNSENT and both the context's
+completion and its opaque caller cause. No census request starts. The owned
+verify-silence sentinel retains its documented deadline mapping.
+`TestChunkCensusPreflightPreservesOpaqueContextCause` covers custom cancellation
+and deadline causes with zero census calls.

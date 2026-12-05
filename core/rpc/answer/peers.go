@@ -136,7 +136,7 @@ func (cc *evidenceClientConn) NewSubConn(addrs []resolver.Address, opts balancer
 		if cc.pool.peers[peer] == item {
 			item.singleAddress = len(addrs) == 1
 			if state.ConnectivityState == connectivity.Connecting {
-				item.attempt = attemptSequence.Add(1)
+				item.attempt = 0 // notification delivery is not attempt-start evidence
 				item.completed = 0
 				item.cause = nil
 				item.kind = Kind{}
@@ -145,6 +145,10 @@ func (cc *evidenceClientConn) NewSubConn(addrs []resolver.Address, opts balancer
 				item.completed = attemptSequence.Add(1)
 				item.cause = connectionOrigin(state.ConnectionError)
 				item.kind, _ = ErrorKind(item.cause)
+				var actual *attemptFailure
+				if errors.As(item.cause, &actual) && actual.started > 0 && actual.completed >= actual.started {
+					item.attempt, item.completed = actual.started, actual.completed
+				}
 				if !certificateKind(item.kind) {
 					item.nonCertificate = item.completed
 				}
@@ -217,12 +221,12 @@ func (pool *peerPool) observe(started, generation uint64) *dialObservation {
 			names[len(names)-1] = peer
 			sort.Strings(names)
 		}
-		if !item.singleAddress || item.completed <= started || item.nonCertificate > started || item.state != connectivity.TransientFailure || !certificateKind(item.kind) {
+		if !item.singleAddress || item.attempt <= started || item.completed <= started || item.nonCertificate > started || item.state != connectivity.TransientFailure || !certificateKind(item.kind) {
 			all = false
 		}
 		hasTrust = hasTrust || item.kind == Trust
 		hasName = hasName || item.kind == Name
-		if pool.generation == generation && item.completed > started && (item.kind == Credential || item.kind == Configuration) {
+		if pool.generation == generation && item.attempt > started && item.completed > started && (item.kind == Credential || item.kind == Configuration) {
 			localKind = item.kind
 		}
 	}

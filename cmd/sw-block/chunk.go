@@ -70,6 +70,11 @@ func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunks
 	defer cancel()
 	if cause := context.Cause(ctx); cause != nil {
 		// No census call was started. Preserve the caller's own completion.
+		// The pass's silence sentinel and the historical explicit deadline
+		// signal keep their owned mappings; opaque caller causes need Err too.
+		if !errors.Is(cause, errVerifyStalled) && !errors.Is(cause, context.DeadlineExceeded) {
+			cause = answer.RecordContext(ctx, answer.Unsent, errors.Join(ctx.Err(), cause))
+		}
 		return chunkResult(name, nil, cause, stdout, stderr)
 	}
 	err := checkSingleFiler(ctx, f)
