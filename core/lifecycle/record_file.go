@@ -20,6 +20,32 @@ var durableRecordHooksForTest atomic.Pointer[durableRecordHooks]
 // writeRecordDurably implements INV-LIFECYCLE-STORE-DURABLE-001 for puts and
 // replacements. A post-rename error may leave the new record on disk.
 func writeRecordDurably(dir, name string, raw []byte) error {
+	if err := writeRecordBeforeDirectorySync(dir, name, raw); err != nil {
+		return err
+	}
+	return syncRecordDirectory(dir)
+}
+
+type recordWrite struct {
+	name string
+	raw  []byte
+}
+
+// A startup import publishes only after every changed file and the shared
+// directory barrier complete. A failed step can leave complete old/new names.
+func writeRecordBatchDurably(dir string, records []recordWrite) error {
+	if len(records) == 0 {
+		return nil
+	}
+	for _, record := range records {
+		if err := writeRecordBeforeDirectorySync(dir, record.name, record.raw); err != nil {
+			return err
+		}
+	}
+	return syncRecordDirectory(dir)
+}
+
+func writeRecordBeforeDirectorySync(dir, name string, raw []byte) error {
 	f, err := os.CreateTemp(dir, name+".*.tmp")
 	if err != nil {
 		return fmt.Errorf("lifecycle: temp record %s: %w", name, err)
@@ -50,12 +76,17 @@ func writeRecordDurably(dir, name string, raw []byte) error {
 	if hooks != nil && hooks.crash != nil {
 		hooks.crash("after-rename")
 	}
+	return nil
+}
+
+func syncRecordDirectory(dir string) error {
+	hooks := durableRecordHooksForTest.Load()
 	dirSync := syncBindingParent
 	if hooks != nil && hooks.dirSync != nil {
 		dirSync = hooks.dirSync
 	}
 	if err := dirSync(dir); err != nil {
-		return fmt.Errorf("lifecycle: sync record directory %s: %w", name, err)
+		return fmt.Errorf("lifecycle: sync record directory %s: %w", dir, err)
 	}
 	return nil
 }

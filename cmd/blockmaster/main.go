@@ -478,10 +478,8 @@ func importLifecycleNodeInventory(h *master.Host, nodes []lifecycle.NodeRegistra
 	if stores == nil {
 		return fmt.Errorf("lifecycle node import requires --lifecycle-store")
 	}
-	for _, node := range nodes {
-		if _, err := stores.Nodes.RegisterNode(node); err != nil {
-			return fmt.Errorf("register lifecycle node %s: %w", node.ServerID, err)
-		}
+	if err := stores.Nodes.ImportNodes(nodes); err != nil {
+		return fmt.Errorf("import lifecycle nodes: %w", err)
 	}
 	return nil
 }
@@ -510,6 +508,7 @@ func importLifecyclePlacementIntents(h *master.Host, intents []lifecycle.Placeme
 	if stores == nil {
 		return fmt.Errorf("lifecycle placement import requires --lifecycle-store")
 	}
+	plans := make([]lifecycle.PlacementPlan, 0, len(intents))
 	for _, intent := range intents {
 		if stores.Deletions.Reserved(intent.VolumeID) {
 			continue // never placed again (see importLifecycleVolumes)
@@ -528,9 +527,10 @@ func importLifecyclePlacementIntents(h *master.Host, intents []lifecycle.Placeme
 				Source:    slot.Source,
 			})
 		}
-		if _, err := stores.Placements.ApplyPlan(plan); err != nil {
-			return fmt.Errorf("apply lifecycle placement seed %s: %w", intent.VolumeID, err)
-		}
+		plans = append(plans, plan)
+	}
+	if err := stores.Placements.ImportPlans(plans); err != nil {
+		return fmt.Errorf("import lifecycle placement seeds: %w", err)
 	}
 	return nil
 }

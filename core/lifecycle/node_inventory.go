@@ -147,19 +147,9 @@ func (s *NodeInventoryStore) RegisterNode(reg NodeRegistration) (NodeRegistratio
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Retain an independent value: a caller may reuse its pool slices.
-	reg = copyNodeRegistration(reg)
-	if old, ok := s.records[reg.ServerID]; ok {
-		unchanged := reg
-		unchanged.SeenAt = old.SeenAt
-		if reflect.DeepEqual(old, unchanged) {
-			// Declarative replay is not a new observation. Heartbeats supply
-			// freshness independently of this durable registration.
-			return copyNodeRegistration(old), nil
-		}
-	}
-	if reg.SeenAt.IsZero() {
-		reg.SeenAt = time.Now().UTC()
+	reg, changed := s.registrationLocked(reg)
+	if !changed {
+		return copyNodeRegistration(reg), nil
 	}
 	if err := s.putLocked(reg); err != nil {
 		return NodeRegistration{}, err
@@ -338,4 +328,75 @@ func copyStringMap(in map[string]string) map[string]string {
 		out[k] = v
 	}
 	return out
+}
+
+// ImportNodes replays one startup node step. All changed files are synced
+// separately; their directory is synced once before any snapshot is published.
+func (s *NodeInventoryStore) ImportNodes(nodes []NodeRegistration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := make(map[string]NodeRegistration)
+	seen := make(map[string]bool)
+	order := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		if err := validateNodeRegistration(node); err != nil {
+			return err
+		}
+		reg, differs := s.registrationLocked(node)
+		if !seen[reg.ServerID] {
+			order = append(order, reg.ServerID)
+			seen[reg.ServerID] = true
+		}
+		if !differs {
+			delete(changed, reg.ServerID)
+			continue
+		}
+		changed[reg.ServerID] = reg
+	}
+	writes := make([]recordWrite, 0, len(order))
+	for _, id := range order {
+		if _, ok := changed[id]; !ok {
+			continue
+		}
+		if s.failWrite != nil {
+			if err := s.failWrite(); err != nil {
+				return err
+			}
+		}
+		raw, err := json.MarshalIndent(changed[id], "", "  ")
+		if err != nil {
+			return fmt.Errorf("lifecycle: marshal node %s: %w", id, err)
+		}
+		writes = append(writes, recordWrite{name: id + ".json", raw: raw})
+	}
+	if err := writeRecordBatchDurably(s.dir, writes); err != nil {
+		return err
+	}
+	for _, id := range order {
+		if _, ok := changed[id]; !ok {
+			continue
+		}
+		reg := changed[id]
+		s.records[id] = reg
+		s.published.Store(id, copyNodeRegistration(reg))
+	}
+	return nil
+}
+
+func (s *NodeInventoryStore) registrationLocked(reg NodeRegistration) (NodeRegistration, bool) {
+	// Retain an independent value: a caller may reuse its pool slices.
+	reg = copyNodeRegistration(reg)
+	if old, ok := s.records[reg.ServerID]; ok {
+		unchanged := reg
+		unchanged.SeenAt = old.SeenAt
+		if reflect.DeepEqual(old, unchanged) {
+			// Declarative replay is not a new observation. Heartbeats supply
+			// freshness independently of this durable registration.
+			return copyNodeRegistration(old), false
+		}
+	}
+	if reg.SeenAt.IsZero() {
+		reg.SeenAt = time.Now().UTC()
+	}
+	return reg, true
 }
