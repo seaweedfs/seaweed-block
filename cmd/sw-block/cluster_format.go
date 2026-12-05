@@ -16,7 +16,6 @@ import (
 	"github.com/seaweedfs/seaweed-block/core/rpc/lifecycleclient"
 	"github.com/seaweedfs/seaweed-block/core/rpc/link"
 	"google.golang.org/grpc"
-	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
@@ -153,7 +152,8 @@ func runClusterFinalizeFormat(args []string, stdout, stderr io.Writer) (code int
 	}
 	c, closeFn, err := clusterLifecycleDial(*master)
 	if err != nil {
-		return fail("unavailable", codes.Unavailable.String(), err.Error(), finalizeExitTempFail)
+		p, detail := operatorAnswer(err, policy.Cluster)
+		return fail("failed", p.Code, detail.Error(), p.Exit)
 	}
 	defer closeFn()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
@@ -290,7 +290,8 @@ func runClusterRetireHost(args []string, stdout, stderr io.Writer) (code int) {
 	answer.Server = *server
 	c, closeFn, err := clusterLifecycleDial(*master)
 	if err != nil {
-		return fail("unavailable", codes.Unavailable.String(), err.Error(), finalizeExitTempFail)
+		p, detail := operatorAnswer(err, policy.Cluster)
+		return fail("failed", p.Code, detail.Error(), p.Exit)
 	}
 	defer closeFn()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)

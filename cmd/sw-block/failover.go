@@ -91,11 +91,13 @@ func runOpsFailover(args []string, stdout, stderr io.Writer) int {
 	}
 	// An admin command never falls back to a plaintext link.
 	if tls, err := link.MasterTLSFromEnv(); err != nil {
-		fmt.Fprintf(stderr, "%s: client identity: %v\n", opsFailoverName, err)
-		return 2
+		p, detail := operatorAnswer(err, answer.Failover)
+		fmt.Fprintf(stderr, "%s: client identity: %v\n", opsFailoverName, detail)
+		return p.Exit
 	} else if tls == nil {
 		fmt.Fprintf(stderr, "%s: needs an admin client certificate: set %s, %s and %s\n", opsFailoverName, link.EnvTLSCert, link.EnvTLSKey, link.EnvTLSCA)
-		return 2
+		p, _ := operatorAnswer(answer.LocalCredential(fmt.Errorf("admin client certificate is required")), answer.Failover)
+		return p.Exit
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()

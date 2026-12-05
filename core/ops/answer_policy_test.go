@@ -39,7 +39,7 @@ func TestKubernetesCredentialsFailTypedBeforeClientConstruction(t *testing.T) {
 				t.Fatalf("constructed=%t typed=%t error=%v", client != nil, errors.Is(err, answer.ErrLocalCredential), err)
 			}
 			p, check := answer.PolicyOf(err, answer.Ops)
-			if check != nil || p.Code != "bad_request" || p.Retryable || p.Exit != 1 {
+			if check != nil || p.Code != "bad_request" || p.Retryable || p.Exit != 78 {
 				t.Fatalf("policy=%+v check=%v", p, check)
 			}
 		})

@@ -33,9 +33,9 @@ snapshot_exists snapshot_generation_mismatch snapshot_generation_unavailable sna
 snapshot_limit snapshot_name_taken snapshot_not_found snapshot_operations_unsupported target_exists
 unknown_cut_id volume_not_served volume_not_found restore_source_not_own not_admitted target_live
 identity_mismatch volume_deleting conflict unsupported_api_version unsupported_error_code`) {
-			registry[key{phase, Kind{Name: "server_domain", ServerCode: code}}] = Policy{Exit: 1, Retry: Never}
+			registry[key{phase, Kind{Name: "server_domain", ServerCode: code}}] = Policy{Retry: Never}
 		}
-		registry[key{phase, LeaseBarrier("")}] = Policy{"not_admitted", true, Recover, "", 75}
+		registry[key{phase, LeaseBarrier("")}] = Policy{"not_admitted", true, Recover, "", 0}
 	}
 	for _, row := range []struct {
 		code  string
@@ -65,16 +65,6 @@ identity_mismatch volume_deleting conflict unsupported_api_version unsupported_e
 		{"conflict", true, "read the current state and retry the same operation"},
 		{"invalid_policy", false, "correct the retention policy before retrying"},
 	} {
-		exit := 1
-		if row.code == "bad_request" {
-			exit = 2
-		}
-		if row.code == "readout_unproven" {
-			exit = 4
-		}
-		if row.code == "outcome_unknown" || row.code == "unsupported_error_code" {
-			exit = 3
-		}
 		rule := Never
 		if row.retry {
 			rule = Resend
@@ -87,7 +77,7 @@ identity_mismatch volume_deleting conflict unsupported_api_version unsupported_e
 			if code == "delete_live_holder" {
 				code = "not_admitted"
 			}
-			registry[key{phase, Guard(row.code)}] = Policy{code, row.retry, rule, row.cure, exit}
+			registry[key{phase, Guard(row.code)}] = Policy{code, row.retry, rule, row.cure, 0}
 		}
 	}
 }
@@ -102,13 +92,11 @@ func projectDomain(policy Policy, kind Kind) Policy {
 	}
 	if kind.ServerCode == "remote_unavailable" && kind.ServerRetryable {
 		remote := registry[key{Unsent, ForContract(kind.Contract, Connection)}]
-		policy.Exit = remote.Exit
 		if !strings.HasSuffix(policy.Cure, remote.Cure) {
 			policy.Cure += "; " + remote.Cure
 		}
 	}
 	if kind.ServerCode == "not_admitted" && kind.ServerRetryable && kind.Contract == Chunk {
-		policy.Exit = 75
 		policy.Retry = Recover
 	}
 	return policy

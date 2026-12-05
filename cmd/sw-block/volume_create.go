@@ -54,8 +54,9 @@ func runOpsVolumeCreate(args []string, stdout, stderr io.Writer) int {
 	}
 	conn, err := link.DialMasterFromEnv(*master)
 	if err != nil {
-		fmt.Fprintf(stderr, "sw-block ops volume create: connection configuration: %v\n", err)
-		return 2
+		policy, detail := operatorAnswer(err, answer.VolumeCreate)
+		fmt.Fprintf(stderr, "sw-block ops volume create: connection configuration: %v\n", detail)
+		return policy.Exit
 	}
 	defer conn.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)

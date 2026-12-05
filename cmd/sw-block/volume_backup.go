@@ -432,8 +432,9 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 	resp, err := restoreCreateRPC(rctx, master, &control.CreateVolumeRequest{VolumeId: v.VolumeID, SourceVolume: o.Source, SourceSnapshot: o.Snapshot, CreateRequestId: id})
 	cancel()
 	if err != nil {
-		if code := restoreRefusal(err); code != "" {
-			return refuse("restore", code+": "+err.Error())
+		if policy, detail := operatorAnswer(err, answer.VolumeJob); !policy.Retryable {
+			fmt.Fprintf(stderr, "sw-block volume restore: restore: %v\n", detail)
+			return policy.Exit
 		}
 		return unknown("restore", err)
 	}
@@ -484,7 +485,7 @@ func volumeRestore(ctx context.Context, env verbEnv, o restoreOpts, args []strin
 				}
 			}
 			policy, detail := operatorAnswer(err, answer.VolumePlacement)
-			if policy.Exit == ops.VolumeStatusExitInvalid && !policy.Retryable {
+			if policy.Retry == answer.Never && !policy.Retryable {
 				fmt.Fprintf(stderr, "sw-block volume restore: %s: refused: %v; the new volume exists but is not placed; to undo it: %s\n", step, detail, abort)
 				return policy.Exit
 			}
@@ -637,16 +638,6 @@ var (
 	runOpsVolumeDelete = chunkVolumeDelete
 	runOpsRelease      = chunkRelease
 )
-
-// restoreRefusal maps a refused restore create to its JSON code (the codes
-// ops chunk restore reports); "" for an outcome a re-run may change.
-func restoreRefusal(err error) string {
-	policy, _ := operatorAnswer(err, answer.VolumeJob)
-	if !policy.Retryable && policy.Exit == ops.VolumeStatusExitInvalid {
-		return policy.Code
-	}
-	return ""
-}
 
 // restorePlaced reads the volume's published authority line at the master
 // (QueryVolumeStatus: the publisher's line itself, which exists before any

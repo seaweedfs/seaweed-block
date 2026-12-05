@@ -228,7 +228,7 @@ func TestTLS13CertificateRejectionAfterWriteIsTerminal(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got.Code != "not_authorized" || got.Retryable || got.Retry != answer.Never || got.Exit != 78 {
+	if got.Code != "not_authorized" || got.Retryable || got.Retry != answer.Never || got.Exit != 5 {
 		t.Fatalf("certificate rejection after write: %+v", got)
 	}
 }
@@ -308,7 +308,7 @@ func TestProducedTLSValidationPolicies(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				if got.Code != "not_authorized" || got.Retryable || got.Exit != 78 || got.Retry != answer.Never || got.Cure != row.cure {
+				if got.Code != "not_authorized" || got.Retryable || got.Exit != 5 || got.Retry != answer.Never || got.Cure != row.cure {
 					t.Fatalf("%s: %+v", phase, got)
 				}
 			}
@@ -354,7 +354,7 @@ func TestMalformedAddressIsConfigurationBeforeDial(t *testing.T) {
 		t.Fatal("malformed address was accepted")
 	}
 	got, check := answer.PolicyOf(answer.Record(answer.Unsent, err), answer.Chunk)
-	if check != nil || got.Code != "bad_request" || got.Retryable || got.Exit != 2 {
+	if check != nil || got.Code != "bad_request" || got.Retryable || got.Exit != 78 {
 		t.Fatalf("policy=%+v check=%v error=%T: %v", got, check, err, err)
 	}
 }

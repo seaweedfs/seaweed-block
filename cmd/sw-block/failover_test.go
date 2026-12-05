@@ -202,8 +202,8 @@ func TestOpsFailoverRequiresAClientIdentity(t *testing.T) {
 			if len(f.calls) != c.calls {
 				t.Fatalf("calls=%d; want %d (rc=%d stderr %q)", len(f.calls), c.calls, rc, errb.String())
 			}
-			if c.calls == 0 && rc != 2 {
-				t.Fatalf("rc=%d; want 2", rc)
+			if c.calls == 0 && rc != 78 {
+				t.Fatalf("rc=%d; want 78", rc)
 			}
 			if c.calls == 1 && rc != 0 {
 				t.Fatalf("rc=%d stderr %q; want 0", rc, errb.String())

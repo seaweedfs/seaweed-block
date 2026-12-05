@@ -22,14 +22,22 @@ func Dial(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	all = append(all, grpc.WithTransportCredentials(insecure.NewCredentials()))
 	all = append(all, answer.ClientOptions()...)
 	all = append(all, observeClientTLS(opts)...)
-	return grpc.NewClient(target, all...)
+	conn, err := grpc.NewClient(target, all...)
+	if err != nil {
+		return nil, answer.LocalConfiguration(err)
+	}
+	return conn, nil
 }
 
 // DialWith opens a lazy client connection to target with exactly opts: the
 // caller supplies the transport credentials (no default is added). It is the
 // one place a link with caller-chosen options is built.
 func DialWith(target string, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
-	return grpc.NewClient(target, append(answer.ClientOptions(), observeClientTLS(opts)...)...)
+	conn, err := grpc.NewClient(target, append(answer.ClientOptions(), observeClientTLS(opts)...)...)
+	if err != nil {
+		return nil, answer.LocalConfiguration(err)
+	}
+	return conn, nil
 }
 
 // ServerConfig is a server's interceptor chain; the zero value has none.

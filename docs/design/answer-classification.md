@@ -18,12 +18,14 @@ authority transition.
 
 ## Transport registry
 
-The registry is in `core/rpc/answer`. A kind includes the existing output
-contract, so one registry preserves each command family's wire exit numbers.
+The registry is in `core/rpc/answer`. Classification precedes one global
+class-to-exit projection. A short explicit legacy list preserves documented
+v1.1.x exceptions; every row has a source, reason, test and v1.2 removal
+boundary. An undocumented exit is canonicalized.
 The common chunk contract is shown below. Twelve existing wire contracts
 (chunk, workspace, create, resolve, cluster, restore, failover, whole-job
 volume operations, stop, placement, shell and ops) remain explicit cells
-in that same registry. Their exit numbers do not determine retry safety.
+in that same registry. The legacy exit never changes class or authorizes unsafe retry.
 
 | Kind | Unsent | Possibly admitted |
 | --- | --- | --- |
@@ -31,11 +33,11 @@ in that same registry. Their exit numbers do not determine retry safety.
 | DNS failure | `remote_unavailable`, retryable, check resolution and resend the same operation, 75 | `outcome_unknown`, recover by replay key or poll, 3 |
 | Timeout | `remote_unavailable`, retryable, resend the same operation, 75 | `outcome_unknown`, recover by replay key or poll, 3 |
 | Caller-owned deadline | `deadline_exceeded`, resend the same operation with a sufficient caller window, 1 | `outcome_unknown`, recover by replay key or poll, 3 |
-| Local credential load, parse or validity failure | `bad_request`, terminal until local credentials are fixed, 2 | The same local configuration provenance, with the wire contract preserved |
+| Local credential load, parse or validity failure | `bad_request`, terminal until local credentials are fixed, 78 | The same local configuration provenance, with the wire contract preserved |
 | Caller cancellation | `canceled`, no automatic retry, 1 | `outcome_unknown`, recover by replay key or poll, 3 |
-| Certificate rejected or invalid | `not_authorized`, terminal until certificate configuration is fixed, 1 | The same terminal certificate policy, 1 |
-| Unknown certificate authority | `not_authorized`, terminal until the CA is fixed, 1 | The same terminal CA policy, 1 |
-| Certificate name mismatch | `not_authorized`, terminal until the address or names are fixed, 1 | The same terminal name policy, 1 |
+| Certificate rejected or invalid | `not_authorized`, terminal until certificate configuration is fixed, 5 | The same terminal certificate policy, 5 |
+| Unknown certificate authority | `not_authorized`, terminal until the CA is fixed, 5 | The same terminal CA policy, 5 |
+| Certificate name mismatch | `not_authorized`, terminal until the address or names are fixed, 5 | The same terminal name policy, 5 |
 
 TLS 1.3 can deliver a server's client-certificate rejection on the first
 read after the client has written its request. That certificate-family
@@ -77,7 +79,7 @@ retain phase evidence, including snapshot polls and whole-job volume reads.
 A twelve-contract grid checks produced TCP refusal/reset, DNS and timeout
 errors in both phases, with an unlisted-row negative for each contract.
 
-The deliberate transport semantics correction is `Unavailable` after a
+The transport semantics correction is `Unavailable` after a
 request stream may have been sent: it is UNKNOWN, never proof of safe resend.
 A bare status without evidence is conservative. TLS certificate rejection
 is a terminal, not-admitted exception even after a TLS 1.3 request write.
@@ -114,3 +116,28 @@ and presentation do not change server admission, cleanup or authority guards.
 | Local credential validation | O(config bytes) parsing; runs before dialing, independent of stored S/C/N/V/H/T | Invalid or expired material is terminal with local provenance | Client constructor |
 | Error presentation | O(diagnostic bytes), with existing caller response limits | Unlisted code fails closed; diagnostic text never authorizes retry | Calling command |
 | Command-family policy grid | Twelve compatibility projections, two admission phases, produced failure controls | Linux/race qualification pending; source census does not prove alias/reflection coverage | CLI adapters |
+
+## Exit compatibility
+
+`exit_projection.go` maps unsent remote failure to 75, possibly-admitted
+UNKNOWN to 3, certificate/trust/name rejection to 5, and typed local
+credential/configuration failure to 78. Local command syntax and definite
+server argument refusals remain distinct from credential validation.
+`LegacyExits()` is the complete exception inventory. The documented
+`ops volume create` and read-only `ops volume resolve` exceptions retain
+75 for UNKNOWN and 78 for definite refusal. Cluster finalize/retire typed
+precondition refusal retains 2. Every exception is removed in v1.2.
+
+The create exception is safe only for identical name, geometry and placement:
+`FileStore.CreateVolume` returns the existing compatible record and layout
+identity or refuses a conflict. `RegisterWorkspaceBinding` and placement
+preserve conflicting assignments. `TestOpsVolumeCreateAndPlaceRetriesAgainstRunningMaster`
+loses each of the three replies and proves a same-input rerun converges;
+its Linux qualification remains required. This is not permission to change
+settings or issue a different operation as a retry.
+
+`TestCanonicalExitProjectionGrid` covers every changed transport class across
+the command contracts; `TestEveryLegacyExitHasADocumentedGridRow` covers each
+legacy row and its source/removal metadata. Actual credential-file failures
+also traverse command entry points, including workspace, create/resolve,
+cluster and failover. See the [v1.1.2 corrections](../releases/v1.1.2.md).

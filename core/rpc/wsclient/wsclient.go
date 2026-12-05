@@ -47,6 +47,8 @@ const (
 	// certificate, one not in its role file, or a role that may not do this);
 	// nothing was done.
 	OutcomeNotAuthorized
+	// OutcomeUnsent: transport proves no request was sent.
+	OutcomeUnsent
 )
 
 // ErrConfirmation refuses a forced move locally: the confirmation must be
@@ -55,11 +57,12 @@ var ErrConfirmation = errors.New("forced move confirmation")
 
 // Error carries a classified failure.
 type Error struct {
-	Outcome Outcome
-	Code    string // original gRPC status code, when a remote call supplied one
-	Reason  string // the master's typed refusal reason (its ErrorInfo detail), when it sent one
-	Op      string
-	Err     error
+	PolicyExit int // shared projection; zero for older local outcome-only errors
+	Outcome    Outcome
+	Code       string // original gRPC status code, when a remote call supplied one
+	Reason     string // the master's typed refusal reason (its ErrorInfo detail), when it sent one
+	Op         string
+	Err        error
 }
 
 func (e *Error) Error() string { return e.Op + ": " + e.Err.Error() }
@@ -75,6 +78,15 @@ func OutcomeOf(err error) Outcome {
 		return e.Outcome
 	}
 	return OutcomeUnknown
+}
+
+// ExitOf returns an exit assigned by the shared policy projection.
+func ExitOf(err error) (int, bool) {
+	var e *Error
+	if errors.As(err, &e) && e.PolicyExit != 0 {
+		return e.PolicyExit, true
+	}
+	return 0, false
 }
 
 // CodeOf preserves a remote status even when the operator-facing error text
@@ -146,14 +158,16 @@ func policyError(op string, err error, policy answer.Policy, code string) error 
 	switch policy.Exit {
 	case 1:
 		outcome = OutcomeRefused
-	case 2:
+	case 2, 78:
 		outcome = OutcomeRefusedLocally
 	case 4:
 		outcome = OutcomeReadoutUnproven
 	case 5:
 		outcome = OutcomeNotAuthorized
+	case 75:
+		outcome = OutcomeUnsent
 	}
-	return &Error{Outcome: outcome, Code: code, Op: op, Err: fmt.Errorf("%w; %s", err, policy.Cure)}
+	return &Error{PolicyExit: policy.Exit, Outcome: outcome, Code: code, Op: op, Err: fmt.Errorf("%w; %s", err, policy.Cure)}
 }
 
 // ParseConfirmation checks that confirm is exactly "<volume>@<epoch>" for
@@ -198,7 +212,7 @@ func New(rpc control.WorkspaceServiceClient) *Client { return &Client{rpc: rpc} 
 func Dial(addr string) (*Client, error) {
 	conn, err := link.DialMasterFromEnv(addr)
 	if err != nil {
-		return nil, err
+		return nil, classify("workspace dial", err)
 	}
 	return &Client{rpc: control.NewWorkspaceServiceClient(conn), conn: conn}, nil
 }

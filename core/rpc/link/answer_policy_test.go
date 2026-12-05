@@ -70,7 +70,7 @@ func TestLocalCredentialsFailBeforeDialWithTypedPolicy(t *testing.T) {
 				t.Fatalf("invalid local credentials accepted: %v", err)
 			}
 			got, check := answer.PolicyOf(err)
-			if check != nil || got.Code != "bad_request" || got.Retryable || got.Retry != answer.Never || got.Exit != 2 {
+			if check != nil || got.Code != "bad_request" || got.Retryable || got.Retry != answer.Never || got.Exit != 78 {
 				t.Fatalf("policy=%+v check=%v error=%v", got, check, err)
 			}
 		})

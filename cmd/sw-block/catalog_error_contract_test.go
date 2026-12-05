@@ -115,11 +115,14 @@ func TestCatalogTransportClassificationKeepsDefiniteAnswers(t *testing.T) {
 			if tc.code == codeUnavailableCLI {
 				wantExit = 75
 			}
-			if tc.code == "outcome_unknown" && tc.name != "catalog" {
+			if tc.code == "outcome_unknown" {
 				wantExit = 3
 			}
 			if tc.code == "bad_request" {
-				wantExit = 2
+				wantExit = 78
+			}
+			if tc.code == "not_authorized" {
+				wantExit = 5
 			}
 			if exit != wantExit || e.Code != tc.code || e.Retryable != tc.retry {
 				t.Fatalf("exit=%d answer=%+v", exit, e)

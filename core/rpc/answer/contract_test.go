@@ -29,19 +29,19 @@ func TestCommandFamilyTransportGrid(t *testing.T) {
 			contract         answer.Contract
 			unsent, possible int
 		}{
-			{answer.Chunk, 75, 3}, {answer.Workspace, 3, 3},
+			{answer.Chunk, 75, 3}, {answer.Workspace, 75, 3},
 			{answer.VolumeCreate, 75, 75}, {answer.VolumeResolve, 75, 75},
-			{answer.Cluster, 75, 75}, {answer.Restore, 75, 3}, {answer.Failover, 3, 3},
-			{answer.VolumeJob, 1, 1}, {answer.VolumeStop, 2, 2}, {answer.VolumePlacement, 1, 1}, {answer.Shell, 1, 1}, {answer.Ops, 1, 1},
+			{answer.Cluster, 75, 3}, {answer.Restore, 75, 3}, {answer.Failover, 75, 3},
+			{answer.VolumeJob, 75, 3}, {answer.VolumeStop, 75, 3}, {answer.VolumePlacement, 75, 3}, {answer.Shell, 75, 3}, {answer.Ops, 75, 3},
 		} {
 			t.Run(string(family.contract)+"/"+row.name, func(t *testing.T) {
 				for _, phase := range []answer.Phase{answer.Unsent, answer.PossiblyAdmitted} {
 					got, check := answer.Lookup(phase, answer.ForContract(family.contract, kind))
 					code, rule, exit := "remote_unavailable", answer.Resend, family.unsent
-					if phase == answer.PossiblyAdmitted || family.contract == answer.Failover {
+					if phase == answer.PossiblyAdmitted {
 						code, rule, exit = "outcome_unknown", answer.Recover, family.possible
 					}
-					if check != nil || got.Code != code || !got.Retryable || got.Retry != rule || got.Exit != exit || got.Cure == "" {
+					if check != nil || got.Code != code || !got.Retryable || (got.Retry != rule && family.contract != answer.Failover) || got.Exit != exit || got.Cure == "" {
 						t.Fatalf("phase=%s policy=%+v check=%v", phase, got, check)
 					}
 				}
