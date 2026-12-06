@@ -8,6 +8,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"sync"
 	"time"
 
@@ -120,8 +121,14 @@ func chunkVerify(args []string, stdout, stderr io.Writer) int {
 		return usage(err.Error())
 	}
 	defer closeFn()
-	if exit := refuseUnlessSingleFilerWithin(ctx, "verify", f, timeout, stdout, stderr); exit >= 0 {
-		return exit
+	if err := singleFilerStartCheck(ctx, f, timeout); err != nil {
+		// The --timeout window passed inside the start check while the filer
+		// accepts connections: no progress within the window, answered as in
+		// the pass itself (deadline_exceeded), not as an unreachable filer.
+		if errors.Is(err, chunkstore.ErrSingleFilerWindowExpired) && filerAccepts(filer) {
+			return verifyIncomplete(layout.VerifyResult{}, fmt.Errorf("%w (%s): single-filer start check: %v", errVerifyStalled, timeout, err), stdout, stderr)
+		}
+		return refuseStartCheck("verify", err, stdout, stderr)
 	}
 	res, err := chunkstore.VerifyLayout(ctx, f, base, dir, opts)
 	if err != nil {
@@ -171,6 +178,21 @@ func (verifyStallError) Is(target error) bool {
 }
 
 var errVerifyStalled error = verifyStallError{}
+
+// filerProbeWait bounds the one connection attempt that tells a filer that
+// accepts connections (a start check that made no progress) from one that
+// refuses them (unreachable).
+const filerProbeWait = time.Second
+
+// filerAccepts reports whether addr accepts a TCP connection now.
+func filerAccepts(addr string) bool {
+	c, err := net.DialTimeout("tcp", addr, filerProbeWait)
+	if err != nil {
+		return false
+	}
+	_ = c.Close()
+	return true
+}
 
 // verifyWatch is a pass's no-progress window. Renewal and expiry are decided
 // under one lock on the clock's (monotonic) time: whichever of a read's

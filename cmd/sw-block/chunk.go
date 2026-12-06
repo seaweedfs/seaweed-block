@@ -65,6 +65,13 @@ func refuseUnlessSingleFiler(name string, f chunkstore.Filer, timeout time.Durat
 // too (a caller's whole-pass deadline or cancellation); a refusal names the
 // parent's cancellation cause.
 func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunkstore.Filer, timeout time.Duration, stdout, stderr io.Writer) int {
+	return refuseStartCheck(name, singleFilerStartCheck(parent, f, timeout), stdout, stderr)
+}
+
+// singleFilerStartCheck runs the start check within timeout and parent; a
+// failure names the parent's cancellation cause. A failure that wraps
+// chunkstore.ErrSingleFilerWindowExpired ended at the window.
+func singleFilerStartCheck(parent context.Context, f chunkstore.Filer, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeoutCause(parent, timeout, chunkstore.ErrSingleFilerWindowExpired)
 	defer cancel()
 	err := checkSingleFiler(ctx, f)
@@ -73,6 +80,11 @@ func refuseUnlessSingleFilerWithin(parent context.Context, name string, f chunks
 			err = fmt.Errorf("%w (%w)", err, c)
 		}
 	}
+	return err
+}
+
+// refuseStartCheck answers a failed start check; -1 when it passed.
+func refuseStartCheck(name string, err error, stdout, stderr io.Writer) int {
 	switch {
 	case err == nil:
 		return -1
