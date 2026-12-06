@@ -67,6 +67,7 @@ type durableInspection struct {
 				PassesOK       *uint64 `json:"passesOk"`
 				InProgress     *bool   `json:"inProgress"`
 				CurrentStartNs *int64  `json:"currentStartNs"`
+				FirstDueNs     *int64  `json:"firstDueNs"`
 				LastPass       *struct {
 					AtNs            *int64  `json:"atNs"`
 					Planned         *uint64 `json:"planned"`
@@ -334,7 +335,7 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 		return checkElsewhere("no selected volume evidence")
 	}
 	state := "ok"
-	allNotApplicable, allStopped := true, true
+	allNotApplicable, allStopped, allNotYetDue := true, true, true
 	allDeleting, allDeleted := true, true
 	cure, plain := "", false // the failing volumes' cause-specific cure; plain: one failed for the check's own reason
 	parts := []string{}
@@ -357,6 +358,9 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 		}
 		if f.Status != "not applicable" {
 			allNotApplicable = false
+		}
+		if f.Status != "not yet due" {
+			allNotYetDue = false
 		}
 		if f.Status != "stopped" {
 			allStopped = false
@@ -381,6 +385,8 @@ func (o *inspectionObservation) each(local bool, run func(inspectedVolume) check
 	}
 	if state == "ok" && allNotApplicable {
 		state = "not applicable"
+	} else if state == "ok" && allNotYetDue {
+		state = "not yet due"
 	} else if state == "ok" && allStopped {
 		state = "stopped"
 	} else if state == "ok" && allDeleting {
@@ -563,6 +569,11 @@ func (o *inspectionObservation) cut() checkFinding {
 		return checkFail("selected volume absent from durable status")
 	})
 }
+
+// cleaningFirstPassGrace is how long after its scheduled time the first cleaning
+// pass may still be starting before cluster.check reports it overdue.
+const cleaningFirstPassGrace = 5 * time.Minute
+
 func (o *inspectionObservation) cleaning() checkFinding {
 	return o.each(true, func(v inspectedVolume) checkFinding {
 		if v.holderErr != nil {
@@ -593,7 +604,17 @@ func (o *inspectionObservation) cleaning() checkFinding {
 			}
 			p := m.LastPass
 			if p == nil {
-				return checkFail("no cleaning pass completed since start")
+				// The first pass is due an interval after the holder starts. Until
+				// then (and a short grace for its scheduling) no pass is not a fault.
+				// A holder that does not report when it is due keeps the old answer.
+				if m.FirstDueNs == nil || *m.FirstDueNs <= 0 {
+					return checkFail("no cleaning pass completed since start")
+				}
+				due := time.Unix(0, *m.FirstDueNs).UTC()
+				if o.ended.Before(due.Add(cleaningFirstPassGrace)) {
+					return checkFinding{"not yet due", "no cleaning pass since start; the first is due at " + due.Format(time.RFC3339), ""}
+				}
+				return checkFail("no cleaning pass completed since start; the first was due at " + due.Format(time.RFC3339))
 			}
 			if p.AtNs == nil || p.Planned == nil || p.Removed == nil || p.HeadGen == nil || p.Error == nil || p.PlannedChunks == nil || p.PlannedRoots == nil || p.PlannedSegments == nil || p.RemovedChunks == nil || p.RemovedRoots == nil || p.RemovedSegments == nil {
 				return checkElsewhere("last cleaning result fields unavailable")

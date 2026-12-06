@@ -16,6 +16,10 @@ type MaintenanceStatus struct {
 	InProgress     bool                   `json:"inProgress"`         // a maintenance callback is running
 	CurrentStartNs int64                  `json:"currentStartNs"`     // unix ns start of the running pass; zero when idle
 	LastPass       *MaintenancePassStatus `json:"lastPass,omitempty"` // absent until a pass ends
+	// FirstDueNs is when the first pass is scheduled (unix ns): the loop's start
+	// plus --chunk-maintenance-interval, or its staggered phase. Zero once a
+	// pass has ended, and before the loop has scheduled it.
+	FirstDueNs int64 `json:"firstDueNs,omitempty"`
 }
 
 // MaintenancePassStatus describes the last completed or failed pass.
@@ -58,6 +62,15 @@ func ReportMaintenance(ctx context.Context, result MaintenancePassStatus) {
 	result.Processed = slot.result.Processed
 	slot.result = result
 }
+
+// scheduled records when the loop's first pass is due, until a pass ends.
+func (m *maintenanceSlot) scheduled(due time.Time) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.s.LastPass == nil {
+		m.s.FirstDueNs = due.UnixNano()
+	}
+}
 func (m *maintenanceSlot) begin() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -79,7 +92,7 @@ func (m *maintenanceSlot) end(err error) {
 	m.result.Error = strings.Join(strings.Fields(m.result.Error), " ")
 	m.result.HeadGenError = strings.Join(strings.Fields(m.result.HeadGenError), " ")
 	last := m.result
-	m.s.LastPass, m.s.InProgress, m.s.CurrentStartNs = &last, false, 0
+	m.s.LastPass, m.s.InProgress, m.s.CurrentStartNs, m.s.FirstDueNs = &last, false, 0, 0
 }
 func (m *maintenanceSlot) status() MaintenanceStatus {
 	m.mu.Lock()
