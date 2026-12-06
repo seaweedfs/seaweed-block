@@ -506,8 +506,20 @@ PVC delete answers `delete pending` and the PV stays `Released`. After
 `helm uninstall` its generated blockvolume Deployment keeps running with no
 blockmaster left, and the verifier reports `k8s_residue_count` and
 `process_residue_count` above 0. v1.1.x has no command that removes such a
-volume. Removing one by hand discards its data: do it one volume at a time,
-and only after each check below passes.
+volume. Removing one discards its data: do it one volume at a time, and only
+after each check below passes. Two scripts run these checks and change nothing
+when one fails:
+
+```bash
+# in the cluster, after helm uninstall, once per PV; it prints the node and the
+# state path of the volume's generated pods
+bash scripts/k8s-remove-released-volume.sh kube-system <pv>
+# as root on each node it printed, and on blockmaster's node (add
+# --master-state <blockmaster.stateHostPath> there, after every volume)
+sudo bash scripts/k8s-node-cleanup.sh --volume <pv> --volume-state <printed state path>
+```
+
+The steps they take, to run by hand where the scripts cannot:
 
 1. The release is uninstalled: `kubectl -n kube-system get deploy sw-blockmaster`
    answers `NotFound`.
