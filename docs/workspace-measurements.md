@@ -124,8 +124,26 @@ In the same proxy, a cut that writes 64 dirty chunks (256 MiB) took a median
 - Everything still referenced read back byte-identical, including the moved
   workspace's digest before and after GC.
 
-**Fault injection on the release candidate** (v1.0.0-rc.3, 2026-11-28; five
-runs on one lab host, single-replica volumes, the same holder and object store;
+**Fault injection on v1.1.1** (release candidate v1.1.1-rc.2, 2026-12-04; the
+same experiment as the v1.0.0-rc.3 run below: five seeded runs of 300 operations on
+one host used for nothing else, 512 MiB single-replica volumes; in every run a process
+kill during a write, a kill during a snapshot and a bounded pause of the object store
+around a snapshot, plus process kills between operations and restarts of blockmaster;
+process faults only, not a power-loss test):
+
+- The durability checker judged 258 writes across the five runs: acknowledged
+  writes lost = 0.
+- No check failed. Every other check, of operation outcomes and of the stored
+  state after each operation, passed in every run, except the one outcome below.
+- One outcome is reported as unknown, not as a pass: in one run, a refused delete
+  of an attached volume coincided with a background cleaning pass that wrote the
+  volume's HEAD 8 times. The holder counted exactly 8 writes, but the product does
+  not yet record which writer produced each HEAD generation, so the checker cannot
+  rule out one write by another party in place of one of the holder's. Recording
+  the writer of each HEAD generation is planned.
+
+**Fault injection on the release candidate** (v1.0.0-rc.3, 2026-11-28, kept as
+history; five runs on one lab host, single-replica volumes, the same holder and object store;
 each run injected a process kill during a snapshot, a kill during a write, and a
 pause of the object store during a snapshot; process faults only, not a
 power-loss test):
