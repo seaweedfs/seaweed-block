@@ -5,6 +5,7 @@ import (
 	"log"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -27,8 +28,10 @@ import (
 // rebuild hook so the host can re-synthesize reactively
 // (sketch §11).
 type ObservationStore struct {
-	config    FreshnessConfig
-	now       func() time.Time
+	config FreshnessConfig
+	// now is published atomically so SetNowForTest can swap the clock while
+	// ObservationHost.run reads it concurrently (race under -race).
+	now       atomic.Pointer[func() time.Time]
 	startedAt time.Time
 
 	mu           sync.Mutex
@@ -136,7 +139,7 @@ func (s *ObservationStore) slotFactWhere(volumeID, replicaID string, match func(
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
+	now := s.Now()
 	var (
 		best      SlotFact
 		bestObsAt time.Time
@@ -189,7 +192,7 @@ func (s *ObservationStore) ServerOfSlotAt(volumeID, replicaID, dataAddr, ctrlAdd
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
+	now := s.Now()
 	var (
 		server    string
 		bestObsAt time.Time
@@ -228,7 +231,7 @@ func (s *ObservationStore) SlotFactOnServer(serverID, volumeID, replicaID string
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	obs, ok := s.observations[serverID]
-	now := s.now()
+	now := s.Now()
 	if !ok || (!obs.ExpiresAt.IsZero() && now.After(obs.ExpiresAt)) {
 		return SlotFact{}, false
 	}
@@ -250,7 +253,7 @@ func (s *ObservationStore) ReplicaIDsForVolume(volumeID string) []string {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := s.now()
+	now := s.Now()
 	seen := map[string]struct{}{}
 	for _, obs := range s.observations {
 		if !obs.ExpiresAt.IsZero() && now.After(obs.ExpiresAt) {
@@ -280,9 +283,12 @@ func (s *ObservationStore) ReplicaIDsForVolume(volumeID string) []string {
 // MUST NOT call this; a boundary-guard test enforces that the
 // identifier appears only in _test.go files.
 func (s *ObservationStore) SetNowForTest(now func() time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.now = now
+	s.now.Store(&now)
+}
+
+// Now returns the current time from the store's clock source.
+func (s *ObservationStore) Now() time.Time {
+	return (*s.now.Load())()
 }
 
 // NewObservationStore constructs a store with the given freshness
@@ -295,12 +301,12 @@ func NewObservationStore(config FreshnessConfig, now func() time.Time) *Observat
 	cfg := config.withDefaults()
 	s := &ObservationStore{
 		config:          cfg,
-		now:             now,
 		startedAt:       now(),
 		observations:    map[string]Observation{},
 		supersededSlots: make(map[[3]string]uint64),
 		receivedAt:      make(map[[3]string]time.Time),
 	}
+	s.now.Store(&now)
 	s.lastIngest = s.startedAt
 	return s
 }
@@ -448,7 +454,7 @@ func (s *ObservationStore) ingest(obs Observation) ([]SlotHealthTransition, erro
 			obs.ObservedAt, obs.ExpiresAt, obs.Server = prev.ObservedAt, prev.ExpiresAt, prev.Server
 		}
 	}
-	now := s.now()
+	now := s.Now()
 	// An accepted report, a slotless one included, is ingest; the first after
 	// a gap of the freshness window or more is a resume.
 	if now.Sub(s.lastIngest) >= s.config.FreshnessWindow {
@@ -588,7 +594,7 @@ func (s *ObservationStore) Snapshot() storeSnapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := s.now()
+	now := s.Now()
 	obsCopy := make(map[string]Observation, len(s.observations))
 	freshness := make(map[string]ServerFreshness, len(s.observations))
 	received := make(map[[3]string]time.Time, len(s.receivedAt))
@@ -687,7 +693,7 @@ func (s *ObservationStore) GC(retain time.Duration) int {
 	var fn func()
 	var removed int
 	s.mu.Lock()
-	now := s.now()
+	now := s.Now()
 	for id, obs := range s.observations {
 		if now.Sub(obs.ObservedAt) > retain {
 			delete(s.observations, id)
