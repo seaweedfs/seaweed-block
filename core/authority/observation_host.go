@@ -258,7 +258,7 @@ func (h *ObservationHost) run(ctx context.Context) {
 		var deadlineC <-chan time.Time
 		var timer *time.Timer
 		if at := h.store.NextDeadline(); !at.IsZero() {
-			d := at.Sub(h.store.now())
+			d := at.Sub(h.store.Now())
 			if d < 10*time.Millisecond {
 				d = 10 * time.Millisecond
 			}
